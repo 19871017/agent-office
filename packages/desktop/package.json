@@ -1,0 +1,9 @@
+{
+  "name": "@agent-office/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "typecheck": "echo desktop-placeholder",
+    "build": "echo desktop-placeholder"
+  }
+}

@@ -1,0 +1,400 @@
+@import '@xyflow/react/dist/style.css';
+@import '@xterm/xterm/css/xterm.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer utilities {
+  .bg-ao-canvas {
+    background-color: var(--ao-bg-canvas);
+  }
+  .bg-ao-rail {
+    background-color: var(--ao-bg-rail);
+  }
+  .bg-ao-surface {
+    background-color: var(--ao-bg-surface);
+  }
+  .bg-ao-elevated {
+    background-color: var(--ao-bg-elevated);
+  }
+  .bg-ao-terminal {
+    background-color: var(--ao-bg-terminal);
+  }
+  .bg-ao-subtle {
+    background-color: var(--ao-bg-subtle);
+  }
+  .bg-ao-hover {
+    background-color: var(--ao-bg-hover);
+  }
+  .bg-ao-active {
+    background-color: var(--ao-bg-active);
+  }
+  .bg-ao-glass {
+    background-color: var(--ao-bg-glass);
+  }
+  .bg-ao-btn {
+    background-color: var(--ao-btn-bg);
+  }
+  .bg-ao-btn-hover {
+    background-color: var(--ao-btn-bg-hover);
+  }
+  .bg-ao-scrim {
+    background-color: var(--ao-scrim);
+  }
+  .bg-ao-hairline {
+    background-color: var(--ao-border-hairline);
+  }
+  .bg-ao-strong {
+    background-color: var(--ao-border-strong);
+  }
+  .bg-ao-primary {
+    background-color: var(--ao-text-primary);
+  }
+
+  .text-ao-primary {
+    color: var(--ao-text-primary);
+  }
+  .text-ao-secondary {
+    color: var(--ao-text-secondary);
+  }
+  .text-ao-muted {
+    color: var(--ao-text-muted);
+  }
+  .text-ao-accent {
+    color: var(--ao-accent);
+  }
+  .text-ao-btn-text {
+    color: var(--ao-btn-text);
+  }
+
+  .border-ao-hairline {
+    border-color: var(--ao-border-hairline);
+  }
+  .border-ao-strong {
+    border-color: var(--ao-border-strong);
+  }
+  .border-ao-accent {
+    border-color: var(--ao-border-accent);
+  }
+  .border-ao-primary {
+    border-color: var(--ao-text-primary);
+  }
+
+  .divide-ao-hairline > :not([hidden]) ~ :not([hidden]) {
+    border-color: var(--ao-border-hairline);
+  }
+
+  .ring-ao-strong {
+    --tw-ring-color: var(--ao-border-strong);
+  }
+
+  .shadow-ao-card {
+    box-shadow: var(--ao-card-shadow);
+  }
+  .shadow-ao-drawer {
+    box-shadow: var(--ao-drawer-shadow);
+  }
+  .ao-telemetry-glow {
+    box-shadow:
+      0 0 0 1px var(--ao-border-accent),
+      0 10px 28px -12px rgba(56, 189, 248, 0.28);
+  }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@keyframes ao-dash-flow {
+  from {
+    stroke-dashoffset: 20;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.ao-rework-dash {
+  animation: ao-dash-flow 1.1s linear infinite;
+}
+
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+  --ao-bg-canvas: #f4f6f9;
+  --ao-bg-rail: #eceff4;
+  --ao-bg-surface: #ffffff;
+  --ao-bg-elevated: #f1f5f9;
+  --ao-bg-terminal: #0f172a;
+  --ao-bg-subtle: #e2e8f0;
+  --ao-bg-hover: rgba(15, 23, 42, 0.045);
+  --ao-bg-active: rgba(15, 23, 42, 0.085);
+  --ao-bg-glass: rgba(255, 255, 255, 0.92);
+  --ao-border-hairline: rgba(15, 23, 42, 0.09);
+  --ao-border-strong: rgba(15, 23, 42, 0.2);
+  --ao-border-accent: rgba(2, 132, 199, 0.42);
+  --ao-text-primary: #0f172a;
+  --ao-text-secondary: #334155;
+  --ao-text-muted: #64748b;
+  --ao-accent: #0284c7;
+  --ao-btn-bg: #0f172a;
+  --ao-btn-bg-hover: #1e293b;
+  --ao-btn-text: #ffffff;
+  --ao-scrim: rgba(15, 23, 42, 0.32);
+  --ao-card-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
+  --ao-drawer-shadow: -12px 0 32px rgba(15, 23, 42, 0.08);
+  --ao-scroll-thumb: rgba(15, 23, 42, 0.16);
+  --ao-scroll-thumb-hover: rgba(15, 23, 42, 0.3);
+  --ao-focus-ring: rgba(2, 132, 199, 0.45);
+  --ao-xterm-bg: #0f172a;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+  --ao-bg-canvas: #08090c;
+  --ao-bg-rail: #0b0d12;
+  --ao-bg-surface: #0f1219;
+  --ao-bg-elevated: #151a24;
+  --ao-bg-terminal: #06070a;
+  --ao-bg-subtle: #111520;
+  --ao-bg-hover: rgba(255, 255, 255, 0.055);
+  --ao-bg-active: rgba(255, 255, 255, 0.1);
+  --ao-bg-glass: rgba(11, 13, 18, 0.92);
+  --ao-border-hairline: rgba(255, 255, 255, 0.08);
+  --ao-border-strong: rgba(255, 255, 255, 0.18);
+  --ao-border-accent: rgba(56, 189, 248, 0.45);
+  --ao-text-primary: #f1f5f9;
+  --ao-text-secondary: #cbd5e1;
+  --ao-text-muted: #64748b;
+  --ao-accent: #38bdf8;
+  --ao-btn-bg: #f1f5f9;
+  --ao-btn-bg-hover: #ffffff;
+  --ao-btn-text: #08090c;
+  --ao-scrim: rgba(0, 0, 0, 0.62);
+  --ao-card-shadow: 0 14px 40px rgba(0, 0, 0, 0.56);
+  --ao-drawer-shadow: -16px 0 40px rgba(0, 0, 0, 0.58);
+  --ao-scroll-thumb: rgba(255, 255, 255, 0.12);
+  --ao-scroll-thumb-hover: rgba(255, 255, 255, 0.24);
+  --ao-focus-ring: rgba(56, 189, 248, 0.45);
+  --ao-xterm-bg: #06070a;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--ao-bg-canvas);
+  color: var(--ao-text-primary);
+  font-family:
+    'Inter',
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    Roboto,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow: hidden;
+  transition:
+    background-color 180ms ease,
+    color 180ms ease;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--ao-focus-ring);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* 等宽数字与标识符强制规则（防止数字跳动导致布局抖动） */
+.font-mono-tabular {
+  font-family:
+    'JetBrains Mono',
+    'SF Mono',
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Monaco,
+    Consolas,
+    monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 极简精密滚动条 */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--ao-scroll-thumb);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ao-scroll-thumb-hover);
+}
+
+/* React Flow 语义双主题覆盖 */
+.react-flow {
+  background-color: var(--ao-bg-canvas) !important;
+}
+
+.react-flow__node {
+  border-radius: 6px;
+  box-shadow: none !important;
+}
+
+.react-flow__handle {
+  width: 6px !important;
+  height: 6px !important;
+  background: var(--ao-text-muted) !important;
+  border: 1px solid var(--ao-border-strong) !important;
+}
+
+.react-flow__attribution {
+  display: none !important;
+}
+
+/* xterm.js 双主题终端背景覆盖 */
+.xterm {
+  padding: 10px 12px;
+  background-color: var(--ao-xterm-bg) !important;
+}
+
+.xterm-viewport {
+  background-color: var(--ao-xterm-bg) !important;
+}
+
+.xterm-viewport::-webkit-scrollbar {
+  width: 4px;
+}
+
+.xterm-viewport::-webkit-scrollbar-thumb {
+  background: var(--ao-scroll-thumb);
+}
+
+/* 方案确认单 Markdown 精密排版 */
+.ao-markdown {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--ao-text-secondary);
+}
+
+.ao-markdown h1,
+.ao-markdown h2,
+.ao-markdown h3,
+.ao-markdown h4 {
+  color: var(--ao-text-primary);
+  font-weight: 600;
+  margin-top: 0.9em;
+  margin-bottom: 0.45em;
+  letter-spacing: -0.015em;
+}
+
+.ao-markdown h1 {
+  font-size: 14.5px;
+}
+
+.ao-markdown h2 {
+  font-size: 13.5px;
+}
+
+.ao-markdown h3 {
+  font-size: 13px;
+}
+
+.ao-markdown p {
+  margin: 0.45em 0;
+}
+
+.ao-markdown ul,
+.ao-markdown ol {
+  margin: 0.45em 0;
+  padding-left: 1.35em;
+}
+
+.ao-markdown li {
+  margin: 0.22em 0;
+}
+
+.ao-markdown code {
+  font-family: 'JetBrains Mono', 'SF Mono', monospace;
+  font-size: 11.5px;
+  background: var(--ao-bg-elevated);
+  border: 1px solid var(--ao-border-hairline);
+  border-radius: 4px;
+  padding: 1px 5px;
+  color: var(--ao-text-primary);
+}
+
+.ao-markdown pre {
+  background: var(--ao-bg-canvas);
+  border: 1px solid var(--ao-border-hairline);
+  border-radius: 6px;
+  padding: 10px 12px;
+  overflow-x: auto;
+  margin: 0.6em 0;
+}
+
+.ao-markdown pre code {
+  border: none;
+  background: transparent;
+  padding: 0;
+}
+
+.ao-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.65em 0;
+  font-size: 12px;
+}
+
+.ao-markdown th,
+.ao-markdown td {
+  border: 1px solid var(--ao-border-hairline);
+  padding: 5px 9px;
+  text-align: left;
+}
+
+.ao-markdown th {
+  background: var(--ao-bg-elevated);
+  color: var(--ao-text-secondary);
+  font-weight: 500;
+}
+
+.ao-markdown blockquote {
+  border-left: 2px solid var(--ao-border-strong);
+  margin: 0.55em 0;
+  padding-left: 10px;
+  color: var(--ao-text-muted);
+}

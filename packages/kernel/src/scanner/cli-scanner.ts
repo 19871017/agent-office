@@ -1,0 +1,351 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type {
+  AgentInfo,
+  AgentStatus,
+  CliStoreItem,
+  CustomAgentConfig,
+  ProviderConfig,
+} from '@agent-office/shared';
+import type { ModelQuotaTracker } from './model-quota-tracker.js';
+
+const execFileAsync = promisify(execFile);
+
+export interface BuiltinCliDefinition {
+  id: string;
+  name: string;
+  displayName: string;
+  packageName: string;
+  installCommand: string;
+  binaryName: string;
+  description: string;
+  roleTag: string;
+}
+
+/**
+ * 内置 CLI 商店与探针清单
+ */
+export const BUILTIN_CLI_LIST: readonly BuiltinCliDefinition[] = [
+  {
+    id: 'claude',
+    name: 'claude',
+    displayName: 'Claude Code',
+    packageName: '@anthropic-ai/claude-code',
+    installCommand: 'npm install -g @anthropic-ai/claude-code',
+    binaryName: 'claude',
+    description: 'Anthropic 官方终端智能体，擅长架构规划、长上下文重构与多文件协同',
+    roleTag: '全栈架构师',
+  },
+  {
+    id: 'codex',
+    name: 'codex',
+    displayName: 'Codex CLI',
+    packageName: '@openai/codex',
+    installCommand: 'npm install -g @openai/codex',
+    binaryName: 'codex',
+    description: 'OpenAI 官方终端编码助手，擅长快速代码实现、单元测试与问题排查',
+    roleTag: '核心编码工程师',
+  },
+  {
+    id: 'opencode',
+    name: 'opencode',
+    displayName: 'OpenCode',
+    packageName: 'opencode-ai',
+    installCommand: 'npm install -g opencode-ai',
+    binaryName: 'opencode',
+    description: '开源多模型终端编码 CLI，支持灵活切换底层大模型供应商',
+    roleTag: '系统重构专家',
+  },
+  {
+    id: 'aider',
+    name: 'aider',
+    displayName: 'Aider',
+    packageName: 'aider-chat',
+    installCommand: 'pip install -U aider-chat',
+    binaryName: 'aider',
+    description: 'Git 深度集成结对编程 CLI，自动生成整洁提交与代码补丁',
+    roleTag: '结对编程助手',
+  },
+];
+
+export interface AgentRuntimeOverlay {
+  status: AgentStatus;
+  progress: number;
+  currentTaskTitle?: string;
+}
+
+/**
+ * 跨平台本地 CLI 探测与智能体状态聚合器
+ */
+export class CliScanner {
+  private cachedCliItems: CliStoreItem[] = [];
+  private readonly installingState = new Map<string, { installing: boolean; progress: number }>();
+  private readonly runtimeOverlays = new Map<string, AgentRuntimeOverlay>();
+
+  constructor(private readonly quotaTracker?: ModelQuotaTracker) {}
+
+  setInstallingProgress(cliId: string, installing: boolean, progress: number): void {
+    if (!installing) {
+      this.installingState.delete(cliId);
+    } else {
+      this.installingState.set(cliId, { installing: true, progress });
+    }
+  }
+
+  setAgentRuntimeOverlay(agentId: string, overlay: AgentRuntimeOverlay | null): void {
+    if (!overlay) {
+      this.runtimeOverlays.delete(agentId);
+    } else {
+      this.runtimeOverlays.set(agentId, overlay);
+    }
+  }
+
+  getAgentRuntimeOverlay(agentId: string): AgentRuntimeOverlay | undefined {
+    return this.runtimeOverlays.get(agentId);
+  }
+
+  clearAllRuntimeOverlays(): void {
+    this.runtimeOverlays.clear();
+  }
+
+  /**
+   * 构造跨平台候选可执行文件目录列表
+   */
+  private getUnixCandidateDirs(): string[] {
+    const home = os.homedir();
+    const dirs = new Set<string>();
+
+    const envPath = process.env.PATH ?? '';
+    for (const seg of envPath.split(path.delimiter)) {
+      if (seg.trim()) dirs.add(seg.trim());
+    }
+
+    dirs.add('/opt/homebrew/bin');
+    dirs.add('/usr/local/bin');
+    dirs.add(path.join(home, '.local', 'bin'));
+    dirs.add(path.join(home, '.npm-global', 'bin'));
+    dirs.add(path.join(home, 'Library', 'pnpm'));
+    dirs.add(path.join(home, '.local', 'share', 'pnpm'));
+
+    // 探测 nvm 安装的各版本 node bin 目录
+    const nvmDir = path.join(home, '.nvm', 'versions', 'node');
+    if (fs.existsSync(nvmDir)) {
+      try {
+        const entries = fs.readdirSync(nvmDir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (entry.isDirectory()) {
+            dirs.add(path.join(nvmDir, entry.name, 'bin'));
+          }
+        }
+      } catch {
+        // 忽略权限错误
+      }
+    }
+
+    return Array.from(dirs);
+  }
+
+  private isExecutableFile(filePath: string): boolean {
+    try {
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) return false;
+      if (process.platform === 'win32') return true;
+      fs.accessSync(filePath, fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async findBinaryWindows(binaryName: string): Promise<string | undefined> {
+    const candidates = [`${binaryName}.exe`, `${binaryName}.cmd`, `${binaryName}.ps1`, binaryName];
+    for (const candidate of candidates) {
+      try {
+        const { stdout } = await execFileAsync('where', [candidate], { timeout: 2500 });
+        const firstLine = stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean);
+        if (firstLine && fs.existsSync(firstLine)) {
+          return firstLine;
+        }
+      } catch {
+        // 继续尝试下一个后缀
+      }
+    }
+    const appDataNpm = process.env.APPDATA ? path.join(process.env.APPDATA, 'npm') : '';
+    if (appDataNpm) {
+      for (const ext of ['.cmd', '.exe', '.ps1', '']) {
+        const full = path.join(appDataNpm, `${binaryName}${ext}`);
+        if (fs.existsSync(full)) return full;
+      }
+    }
+    return undefined;
+  }
+
+  private async findBinaryUnix(binaryName: string): Promise<string | undefined> {
+    const dirs = this.getUnixCandidateDirs();
+    for (const dir of dirs) {
+      const candidate = path.join(dir, binaryName);
+      if (this.isExecutableFile(candidate)) {
+        return candidate;
+      }
+    }
+
+    // 兜底使用 which
+    try {
+      const { stdout } = await execFileAsync('which', [binaryName], { timeout: 2000 });
+      const found = stdout.trim().split(/\r?\n/)[0]?.trim();
+      if (found && this.isExecutableFile(found)) {
+        return found;
+      }
+    } catch {
+      // 未找到
+    }
+    return undefined;
+  }
+
+  private async probeBinaryVersion(executablePath: string): Promise<string | undefined> {
+    try {
+      const { stdout, stderr } = await execFileAsync(executablePath, ['--version'], {
+        timeout: 3000,
+      });
+      const text = (stdout || stderr || '').trim();
+      const firstLine = text.split(/\r?\n/)[0]?.trim();
+      if (!firstLine) return undefined;
+      const versionMatch = firstLine.match(/v?\d+\.\d+\.\d+(?:[-+][\w.]+)?/);
+      return versionMatch ? versionMatch[0] : firstLine.slice(0, 48);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * 扫描所有内置 CLI 工具状态
+   */
+  async scanCliTools(): Promise<CliStoreItem[]> {
+    const results = await Promise.all(
+      BUILTIN_CLI_LIST.map(async (def): Promise<CliStoreItem> => {
+        const executablePath =
+          process.platform === 'win32'
+            ? await this.findBinaryWindows(def.binaryName)
+            : await this.findBinaryUnix(def.binaryName);
+
+        const installed = Boolean(executablePath);
+        const version = executablePath ? await this.probeBinaryVersion(executablePath) : undefined;
+        const installMeta = this.installingState.get(def.id);
+
+        return {
+          id: def.id,
+          name: def.name,
+          displayName: def.displayName,
+          packageName: def.packageName,
+          installCommand: def.installCommand,
+          binaryName: def.binaryName,
+          description: def.description,
+          installed,
+          executablePath,
+          version,
+          installing: installMeta?.installing ?? false,
+          installProgress: installMeta?.progress,
+        };
+      })
+    );
+
+    this.cachedCliItems = results;
+    return results;
+  }
+
+  getCachedCliStore(): CliStoreItem[] {
+    if (this.cachedCliItems.length > 0) {
+      return this.cachedCliItems.map((item) => {
+        const installMeta = this.installingState.get(item.id);
+        return {
+          ...item,
+          installing: installMeta?.installing ?? false,
+          installProgress: installMeta?.progress,
+        };
+      });
+    }
+    return BUILTIN_CLI_LIST.map((def) => ({
+      id: def.id,
+      name: def.name,
+      displayName: def.displayName,
+      packageName: def.packageName,
+      installCommand: def.installCommand,
+      binaryName: def.binaryName,
+      description: def.description,
+      installed: false,
+    }));
+  }
+
+  /**
+   * 聚合生成包含 CLI 工具和自定义 API 成员的完整 AgentInfo[]
+   */
+  buildAgentsList(params: {
+    cliStore: CliStoreItem[];
+    customAgents: CustomAgentConfig[];
+    providers: ProviderConfig[];
+    supervisorAgentId: string;
+  }): AgentInfo[] {
+    const defById = new Map(BUILTIN_CLI_LIST.map((item) => [item.id, item]));
+    const providerById = new Map(params.providers.map((p) => [p.id, p]));
+
+    const cliAgents: AgentInfo[] = params.cliStore.map((cli) => {
+      const def = defById.get(cli.id);
+      const overlay = this.runtimeOverlays.get(cli.id);
+      const defaultStatus: AgentStatus = cli.installed ? 'IDLE' : 'OFFLINE';
+
+      const quota = this.quotaTracker?.getAgentQuota(cli.id);
+      const modelId = quota?.modelId ?? this.quotaTracker?.getAgentModelId(cli.id);
+
+      return {
+        id: cli.id,
+        name: cli.name,
+        displayName: cli.displayName,
+        kind: 'cli',
+        installed: cli.installed,
+        executablePath: cli.executablePath,
+        version: cli.version,
+        modelId,
+        quota,
+        status: overlay ? overlay.status : defaultStatus,
+        isSupervisor: params.supervisorAgentId === cli.id,
+        progress: overlay ? overlay.progress : 0,
+        currentTaskTitle: overlay?.currentTaskTitle,
+        roleTag: def?.roleTag ?? 'CLI 智能体',
+        cliPackage: cli.packageName,
+      };
+    });
+
+    const apiAgents: AgentInfo[] = params.customAgents.map((custom) => {
+      const provider = providerById.get(custom.providerId);
+      const ready = Boolean(provider && (provider.apiKey.length > 0 || provider.isVerified));
+      const overlay = this.runtimeOverlays.get(custom.id);
+      const defaultStatus: AgentStatus = ready ? 'IDLE' : 'OFFLINE';
+      const resolvedModelId = custom.modelId || provider?.selectedModel;
+      const quota = this.quotaTracker?.getAgentQuota(custom.id);
+
+      return {
+        id: custom.id,
+        name: custom.name,
+        displayName: custom.displayName,
+        kind: 'api',
+        installed: ready,
+        providerId: custom.providerId,
+        modelId: quota?.modelId ?? resolvedModelId,
+        quota,
+        status: overlay ? overlay.status : defaultStatus,
+        isSupervisor: params.supervisorAgentId === custom.id,
+        progress: overlay ? overlay.progress : 0,
+        currentTaskTitle: overlay?.currentTaskTitle,
+        roleTag: custom.roleTag ?? 'API 智能体',
+      };
+    });
+
+    return [...cliAgents, ...apiAgents];
+  }
+}

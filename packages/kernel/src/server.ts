@@ -1,0 +1,1065 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type http from 'node:http';
+import type { Duplex } from 'node:stream';
+import { serve } from '@hono/node-server';
+import { Hono, type Context } from 'hono';
+import { cors } from 'hono/cors';
+import { WebSocket, WebSocketServer } from 'ws';
+import {
+  DEFAULT_KERNEL_PORT,
+  simulateWorkerRoutingCascade,
+  summarizeRoutingPool,
+  type ApiErrorResponse,
+  type Attachment,
+  type BootstrapPayload,
+  type CreateCustomAgentRequest,
+  type CreateSessionRequest,
+  type ImportLocalRelayRequest,
+  type InterveneThreadRequest,
+  type ImportSkillRequest,
+  type PlanApproveRequest,
+  type PlanCancelRequest,
+  type PlanReviseRequest,
+  type RoutingPoolSummary,
+  type SendMessageRequest,
+  type SetCliModelOverrideRequest,
+  type SimulateRoutingRequest,
+  type TestProviderRequest,
+  type UpdateModelRoutingPolicyRequest,
+  type UpdateSessionRequest,
+  type UpsertProviderRequest,
+  type UpsertSkillRequest,
+  type WsClientEvent,
+  type WsServerEvent,
+} from '@agent-office/shared';
+import { initDatabase } from './db/database.js';
+import { KernelRepository } from './db/repository.js';
+import { AgentOfficeMcpServer } from './mcp/mcp-server.js';
+import { ProviderRouter } from './providers/provider-router.js';
+import { PtyManager } from './pty/pty-manager.js';
+import { WorktreeManager } from './pty/worktree-manager.js';
+import { CliInstaller } from './scanner/cli-installer.js';
+import { CliScanner } from './scanner/cli-scanner.js';
+import { LocalRelayScanner } from './scanner/local-relay-scanner.js';
+import { ModelQuotaTracker } from './scanner/model-quota-tracker.js';
+import { Orchestrator } from './supervisor/orchestrator.js';
+import { SkillManager } from './supervisor/skill-manager.js';
+import { UploadManager } from './uploads/upload-manager.js';
+
+interface WsClientContext {
+  socket: WebSocket;
+  subscribedSessionId?: string;
+}
+
+export interface KernelServerInstance {
+  app: Hono;
+  port: number;
+  repo: KernelRepository;
+  mcpServer: AgentOfficeMcpServer;
+  orchestrator: Orchestrator;
+  close: () => Promise<void>;
+}
+
+function errorJson(
+  c: Context,
+  status: 400 | 403 | 404 | 409 | 500,
+  error: string,
+  code?: string
+) {
+  const body: ApiErrorResponse = { error, code };
+  return c.json(body, status);
+}
+
+interface WorkspaceTreeNodeDto {
+  name: string;
+  path: string;
+  type: 'dir' | 'file';
+  children?: WorkspaceTreeNodeDto[];
+}
+
+const IGNORED_TREE_NAMES = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  '.next',
+  '.turbo',
+  '.cache',
+  '.DS_Store',
+]);
+
+function isSensitiveRelPath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, '/').toLowerCase();
+  const base = path.posix.basename(normalized);
+  if (base === '.env' || base.startsWith('.env.')) return true;
+  if (base.endsWith('.pem') || base.endsWith('.key') || base.endsWith('.p12')) return true;
+  if (
+    base.includes('credentials') ||
+    base.includes('id_rsa') ||
+    base.includes('id_ed25519') ||
+    (base.includes('secret') && !base.endsWith('.md') && !base.endsWith('.ts'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function buildWorkspaceTree(
+  rootDir: string,
+  maxDepth = 4,
+  maxEntries = 300
+): WorkspaceTreeNodeDto[] {
+  if (!rootDir || !fs.existsSync(rootDir)) return [];
+  let counter = 0;
+
+  const walk = (dir: string, relPrefix: string, depth: number): WorkspaceTreeNodeDto[] => {
+    if (depth > maxDepth || counter >= maxEntries) return [];
+    let dirents: fs.Dirent[];
+    try {
+      dirents = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+
+    const sorted = dirents
+      .filter((d) => !IGNORED_TREE_NAMES.has(d.name) && !d.isSymbolicLink())
+      .sort((a, b) => {
+        if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+
+    const result: WorkspaceTreeNodeDto[] = [];
+    for (const entry of sorted) {
+      if (counter >= maxEntries) break;
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (isSensitiveRelPath(rel)) continue;
+      counter += 1;
+
+      if (entry.isDirectory()) {
+        result.push({
+          name: entry.name,
+          path: rel,
+          type: 'dir',
+          children: walk(path.join(dir, entry.name), rel, depth + 1),
+        });
+      } else if (entry.isFile()) {
+        result.push({
+          name: entry.name,
+          path: rel,
+          type: 'file',
+        });
+      }
+    }
+    return result;
+  };
+
+  return walk(rootDir, '', 1);
+}
+
+/**
+ * 启动 AgentOffice 后端调度内核（Hono HTTP + WebSocket + SQLite + MCP）
+ */
+export async function startKernelServer(options?: {
+  port?: number;
+  workspacePath?: string;
+  dbPath?: string;
+  mcpEntryPath?: string;
+}): Promise<KernelServerInstance> {
+  const port = options?.port ?? Number(process.env.PORT || DEFAULT_KERNEL_PORT);
+  const defaultWorkspacePath = options?.workspacePath ?? process.cwd();
+
+  const db = initDatabase(options?.dbPath);
+  const repo = new KernelRepository(db);
+  const uploadManager = new UploadManager(repo);
+  const quotaTracker = new ModelQuotaTracker();
+  const scanner = new CliScanner(quotaTracker);
+  const ptyManager = new PtyManager();
+  const worktreeManager = new WorktreeManager();
+  const providerRouter = new ProviderRouter(uploadManager);
+  const skillManager = new SkillManager();
+  const cliInstaller = new CliInstaller(scanner, ptyManager);
+  const localRelayScanner = new LocalRelayScanner();
+
+  // 启动时执行一次全量本地 CLI 扫描与模型/额度配置探测
+  const initialCliStore = await scanner.scanCliTools();
+  await quotaTracker.refreshAll(repo.listProviders(false), repo.listCustomAgents());
+  const firstInstalledCli = initialCliStore.find((c) => c.installed)?.id ?? 'claude';
+  repo.ensureDefaultSession(defaultWorkspacePath, firstInstalledCli);
+
+  // WebSocket 客户端注册表与广播函数
+  const wsClients = new Set<WsClientContext>();
+  const broadcast = (event: WsServerEvent): void => {
+    const payload = JSON.stringify(event);
+    for (const client of wsClients) {
+      if (client.socket.readyState !== WebSocket.OPEN) continue;
+
+      if (
+        event.type === 'PTY_DATA' &&
+        client.subscribedSessionId &&
+        client.subscribedSessionId !== event.sessionId
+      ) {
+        continue;
+      }
+      client.socket.send(payload);
+    }
+  };
+
+  let supervisorMcpConfigPath: string | undefined;
+
+  const orchestrator = new Orchestrator({
+    repo,
+    uploadManager,
+    scanner,
+    quotaTracker,
+    ptyManager,
+    worktreeManager,
+    providerRouter,
+    skillManager,
+    broadcast,
+    getSupervisorMcpConfigPath: () => supervisorMcpConfigPath,
+  });
+
+  const mcpServer = new AgentOfficeMcpServer(orchestrator);
+  if (options?.mcpEntryPath) {
+    supervisorMcpConfigPath = mcpServer.ensureSupervisorMcpConfigFile(options.mcpEntryPath);
+  }
+
+  const app = new Hono();
+  app.use('*', cors());
+
+  const resolveActiveSession = (requestedSessionId?: string) => {
+    if (requestedSessionId) {
+      const found = repo.getSessionById(requestedSessionId);
+      if (found) return found;
+    }
+    return repo.ensureDefaultSession(defaultWorkspacePath, firstInstalledCli);
+  };
+
+  const getSupervisorIdFallback = (): string => {
+    return repo.listSessions()[0]?.supervisorAgentId ?? firstInstalledCli;
+  };
+
+  const buildCurrentRoutingPool = (
+    supervisorId: string = getSupervisorIdFallback()
+  ): RoutingPoolSummary => {
+    const policy = repo.getModelRoutingPolicy();
+    const providers = repo.listProviders(true);
+    const agents = orchestrator.getAgents(supervisorId);
+    return summarizeRoutingPool({
+      supervisorAgentId: supervisorId,
+      agents,
+      providers,
+      policy,
+    });
+  };
+
+  // ==========================================================================
+  // 健康检查与全量初始化
+  // ==========================================================================
+
+  app.get('/api/health', (c) => {
+    return c.json({ ok: true, timestamp: Date.now() });
+  });
+
+  app.get('/api/bootstrap', (c) => {
+    const requestedId = c.req.query('sessionId');
+    const summary = resolveActiveSession(requestedId);
+    const activeSession = repo.getSessionDetail(summary.id);
+    if (!activeSession) {
+      return errorJson(c, 500, '无法初始化激活会话');
+    }
+
+    const cliStore = scanner.getCachedCliStore();
+    const providers = repo.listProviders(true);
+    const customAgents = repo.listCustomAgents();
+    const agents = scanner.buildAgentsList({
+      cliStore,
+      customAgents,
+      providers,
+      supervisorAgentId: summary.supervisorAgentId,
+    });
+
+    const routingPolicy = repo.getModelRoutingPolicy();
+    const routingPool = summarizeRoutingPool({
+      supervisorAgentId: summary.supervisorAgentId,
+      agents,
+      providers,
+      policy: routingPolicy,
+    });
+
+    const payload: BootstrapPayload = {
+      activeSession,
+      sessions: repo.listSessions(),
+      agents,
+      cliStore,
+      skills: skillManager.listSkills(),
+      providers,
+      customAgents,
+      memories: repo.listMemoriesByWorkspace(summary.workspacePath),
+      workspacePath: summary.workspacePath,
+      routingPolicy,
+      routingPool,
+    };
+    return c.json(payload);
+  });
+
+  // ==========================================================================
+  // 智能体扫描与 CLI 一键安装商店
+  // ==========================================================================
+
+  app.get('/api/agents', (c) => {
+    const cliStore = scanner.getCachedCliStore();
+    const agents = orchestrator.getAgents(getSupervisorIdFallback());
+    return c.json({ agents, cliStore });
+  });
+
+  app.post('/api/agents/scan', async (c) => {
+    const cliStore = await scanner.scanCliTools();
+    await quotaTracker.refreshAll(repo.listProviders(false), repo.listCustomAgents());
+    const agents = orchestrator.getAgents(getSupervisorIdFallback());
+    broadcast({ type: 'AGENTS_UPDATED', agents, cliStore });
+    return c.json({ agents, cliStore });
+  });
+
+  app.post('/api/agents/quota/refresh', async (c) => {
+    await quotaTracker.refreshAll(repo.listProviders(false), repo.listCustomAgents());
+    const cliStore = scanner.getCachedCliStore();
+    const agents = orchestrator.getAgents(getSupervisorIdFallback());
+    broadcast({ type: 'AGENTS_UPDATED', agents, cliStore });
+    return c.json({ ok: true, agents });
+  });
+
+  app.get('/api/cli-store', (c) => {
+    return c.json({ cliStore: scanner.getCachedCliStore() });
+  });
+
+  app.post('/api/cli-store/:id/install', (c) => {
+    const cliId = c.req.param('id');
+    void cliInstaller.installCli(cliId, {
+      onProgress: (progress) => {
+        broadcast({ type: 'CLI_INSTALL_PROGRESS', payload: progress });
+      },
+      onCompleted: (cliStore) => {
+        const agents = orchestrator.getAgents(getSupervisorIdFallback());
+        broadcast({ type: 'AGENTS_UPDATED', agents, cliStore });
+      },
+    });
+    return c.json({ ok: true, cliId });
+  });
+
+  // ==========================================================================
+  // 会话管理 (Sessions)
+  // ==========================================================================
+
+  app.get('/api/sessions', (c) => {
+    return c.json({ sessions: repo.listSessions() });
+  });
+
+  app.post('/api/sessions', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as CreateSessionRequest;
+    const summary = repo.createSession(body, defaultWorkspacePath, firstInstalledCli);
+    const detail = repo.getSessionDetail(summary.id);
+    if (!detail) {
+      return errorJson(c, 500, '创建会话失败');
+    }
+    broadcast({ type: 'SESSION_UPDATED', session: summary });
+    return c.json({ session: detail }, 201);
+  });
+
+  app.get('/api/sessions/:id', (c) => {
+    const sessionId = c.req.param('id');
+    const detail = repo.getSessionDetail(sessionId);
+    if (!detail) {
+      return errorJson(c, 404, '会话不存在', 'SESSION_NOT_FOUND');
+    }
+    return c.json({ session: detail });
+  });
+
+  app.patch('/api/sessions/:id', async (c) => {
+    const sessionId = c.req.param('id');
+    const body = (await c.req.json().catch(() => ({}))) as UpdateSessionRequest;
+    const updated = repo.updateSession(sessionId, body);
+    if (!updated) {
+      return errorJson(c, 404, '会话不存在', 'SESSION_NOT_FOUND');
+    }
+    broadcast({ type: 'SESSION_UPDATED', session: updated });
+
+    if (body.supervisorAgentId !== undefined) {
+      const agents = orchestrator.getAgents(updated.supervisorAgentId);
+      broadcast({
+        type: 'AGENTS_UPDATED',
+        agents,
+        cliStore: scanner.getCachedCliStore(),
+      });
+    }
+    return c.json({ session: updated });
+  });
+
+  app.delete('/api/sessions/:id', (c) => {
+    const sessionId = c.req.param('id');
+    const deleted = repo.deleteSession(sessionId);
+    if (!deleted) {
+      return errorJson(c, 404, '会话不存在', 'SESSION_NOT_FOUND');
+    }
+    return c.json({ ok: true });
+  });
+
+  // ==========================================================================
+  // 群聊消息、附件上传与文件下载
+  // ==========================================================================
+
+  app.post('/api/sessions/:id/messages', async (c) => {
+    const sessionId = c.req.param('id');
+    const body = (await c.req.json().catch(() => null)) as SendMessageRequest | null;
+    if (!body || typeof body.content !== 'string' || !body.content.trim()) {
+      return errorJson(c, 400, '消息内容不能为空', 'INVALID_MESSAGE');
+    }
+    if (!repo.getSessionById(sessionId)) {
+      return errorJson(c, 404, '会话不存在', 'SESSION_NOT_FOUND');
+    }
+    const message = await orchestrator.handleUserMessage(sessionId, body);
+    return c.json({ message }, 201);
+  });
+
+  app.post('/api/sessions/:id/uploads', async (c) => {
+    const sessionId = c.req.param('id');
+    if (!repo.getSessionById(sessionId)) {
+      return errorJson(c, 404, '会话不存在', 'SESSION_NOT_FOUND');
+    }
+
+    const formData = await c.req.formData().catch(() => null);
+    if (!formData) {
+      return errorJson(c, 400, '无效的 multipart/form-data 请求', 'INVALID_FORM_DATA');
+    }
+
+    const uploadedFiles: File[] = [];
+    for (const [, value] of formData.entries()) {
+      if (value instanceof File) {
+        uploadedFiles.push(value);
+      }
+    }
+
+    if (uploadedFiles.length === 0) {
+      return errorJson(c, 400, '未接收到上传文件', 'NO_FILE_UPLOADED');
+    }
+
+    const savedAttachments: Attachment[] = [];
+    for (const file of uploadedFiles) {
+      const arrayBuf = await file.arrayBuffer();
+      const buffer = Buffer.from(arrayBuf);
+      const saved = await uploadManager.saveUploadedFile({
+        sessionId,
+        originalName: file.name,
+        mimeType: file.type,
+        buffer,
+      });
+      savedAttachments.push(saved);
+    }
+
+    return c.json(
+      {
+        attachment: savedAttachments[0],
+        attachments: savedAttachments,
+      },
+      201
+    );
+  });
+
+  app.get('/api/uploads/:sessionId/:filename', async (c) => {
+    const sessionId = c.req.param('sessionId');
+    const filename = c.req.param('filename');
+    const resolved = uploadManager.resolveUploadFilePath(sessionId, filename);
+    if (!resolved) {
+      return errorJson(c, 404, '附件不存在或路径非法', 'FILE_NOT_FOUND');
+    }
+
+    const data = await fs.promises.readFile(resolved.filePath);
+    return new Response(data, {
+      status: 200,
+      headers: {
+        'Content-Type': resolved.mimeType,
+        'Content-Length': String(data.length),
+        'Cache-Control': 'private, max-age=3600',
+      },
+    });
+  });
+
+  // ==========================================================================
+  // 两阶段方案审批门禁 & 线程干预
+  // ==========================================================================
+
+  app.post('/api/sessions/:id/plan/approve', async (c) => {
+    const sessionId = c.req.param('id');
+    const body = (await c.req.json().catch(() => null)) as PlanApproveRequest | null;
+    if (!body?.planId) {
+      return errorJson(c, 400, '缺少 planId', 'INVALID_PLAN_REQUEST');
+    }
+    try {
+      await orchestrator.approvePlan(sessionId, body);
+      return c.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return errorJson(c, 404, msg);
+    }
+  });
+
+  app.post('/api/sessions/:id/plan/revise', async (c) => {
+    const sessionId = c.req.param('id');
+    const body = (await c.req.json().catch(() => null)) as PlanReviseRequest | null;
+    if (!body?.planId || !body.feedback?.trim()) {
+      return errorJson(c, 400, '请提供有效的修改意见', 'INVALID_REVISE_REQUEST');
+    }
+    try {
+      await orchestrator.revisePlan(sessionId, body);
+      return c.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return errorJson(c, 404, msg);
+    }
+  });
+
+  app.post('/api/sessions/:id/plan/cancel', async (c) => {
+    const sessionId = c.req.param('id');
+    const body = (await c.req.json().catch(() => null)) as PlanCancelRequest | null;
+    if (!body?.planId) {
+      return errorJson(c, 400, '缺少 planId', 'INVALID_CANCEL_REQUEST');
+    }
+    try {
+      await orchestrator.cancelPlan(sessionId, body);
+      return c.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return errorJson(c, 404, msg);
+    }
+  });
+
+  app.post('/api/sessions/:id/stop-all', async (c) => {
+    const sessionId = c.req.param('id');
+    await orchestrator.stopAll(sessionId);
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/threads/:id/intervene', async (c) => {
+    const threadId = c.req.param('id');
+    const body = (await c.req.json().catch(() => null)) as InterveneThreadRequest | null;
+    if (!body?.action) {
+      return errorJson(c, 400, '缺少干预动作 action', 'INVALID_INTERVENE');
+    }
+    try {
+      const thread = await orchestrator.interveneThread(threadId, body);
+      return c.json({ ok: true, thread });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return errorJson(c, 404, msg);
+    }
+  });
+
+  // ==========================================================================
+  // Skill 技能库管理
+  // ==========================================================================
+
+  app.get('/api/skills', (c) => {
+    return c.json({ skills: skillManager.listSkills() });
+  });
+
+  app.post('/api/skills', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as UpsertSkillRequest | null;
+    if (!body || !body.name?.trim() || typeof body.content !== 'string') {
+      return errorJson(c, 400, '技能名称和内容不能为空', 'INVALID_SKILL');
+    }
+    const skill = skillManager.upsertSkill(body);
+    const skills = skillManager.listSkills();
+    broadcast({ type: 'SKILLS_UPDATED', skills });
+    return c.json({ skill, skills });
+  });
+
+  app.post('/api/skills/import', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as ImportSkillRequest | null;
+    if (!body?.filename?.trim() || typeof body.content !== 'string') {
+      return errorJson(c, 400, '请提供有效的 Markdown 文件名与内容', 'INVALID_IMPORT_SKILL');
+    }
+    const skill = skillManager.importSkill(body);
+    const skills = skillManager.listSkills();
+    broadcast({ type: 'SKILLS_UPDATED', skills });
+    return c.json({ skill, skills });
+  });
+
+  app.delete('/api/skills/:id', (c) => {
+    const skillId = c.req.param('id');
+    const ok = skillManager.deleteSkill(skillId);
+    if (!ok) {
+      return errorJson(c, 404, 'Skill 不存在', 'SKILL_NOT_FOUND');
+    }
+    const skills = skillManager.listSkills();
+    broadcast({ type: 'SKILLS_UPDATED', skills });
+    return c.json({ ok: true, skills });
+  });
+
+  // ==========================================================================
+  // 第三方模型服务商 & 自定义 API 虚拟群成员
+  // ==========================================================================
+
+  app.get('/api/providers', (c) => {
+    return c.json({
+      providers: repo.listProviders(true),
+      customAgents: repo.listCustomAgents(),
+    });
+  });
+
+  app.post('/api/providers', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as
+      | (UpsertProviderRequest & { isVerified?: boolean })
+      | null;
+    if (!body?.name?.trim() || !body.baseUrl?.trim()) {
+      return errorJson(c, 400, '服务商名称与 Base URL 不能为空', 'INVALID_PROVIDER');
+    }
+    const provider = repo.upsertProvider(body);
+    const providers = repo.listProviders(true);
+    const customAgents = repo.listCustomAgents();
+    await quotaTracker.refreshProviders(repo.listProviders(false), customAgents);
+
+    broadcast({ type: 'PROVIDERS_UPDATED', providers, customAgents });
+    broadcast({
+      type: 'AGENTS_UPDATED',
+      agents: orchestrator.getAgents(getSupervisorIdFallback()),
+      cliStore: scanner.getCachedCliStore(),
+    });
+    return c.json({ provider, providers });
+  });
+
+  app.delete('/api/providers/:id', async (c) => {
+    const providerId = c.req.param('id');
+    const ok = repo.deleteProvider(providerId);
+    if (!ok) {
+      return errorJson(c, 404, '服务商不存在', 'PROVIDER_NOT_FOUND');
+    }
+    const providers = repo.listProviders(true);
+    const customAgents = repo.listCustomAgents();
+    await quotaTracker.refreshProviders(repo.listProviders(false), customAgents);
+
+    broadcast({ type: 'PROVIDERS_UPDATED', providers, customAgents });
+    broadcast({
+      type: 'AGENTS_UPDATED',
+      agents: orchestrator.getAgents(getSupervisorIdFallback()),
+      cliStore: scanner.getCachedCliStore(),
+    });
+    return c.json({ ok: true, providers, customAgents });
+  });
+
+  app.post('/api/providers/test', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as TestProviderRequest | null;
+    if (!body?.baseUrl?.trim()) {
+      return errorJson(c, 400, 'Base URL 不能为空', 'INVALID_TEST_REQUEST');
+    }
+
+    let resolvedApiKey = body.apiKey;
+    if (body.providerId && (!resolvedApiKey || resolvedApiKey.includes('****'))) {
+      const stored = repo.getProviderRawById(body.providerId);
+      if (stored) {
+        resolvedApiKey = stored.apiKey;
+      }
+    }
+
+    const result = await providerRouter.testAndFetchModels(body, resolvedApiKey);
+    return c.json(result);
+  });
+
+  app.post('/api/custom-agents', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as CreateCustomAgentRequest | null;
+    if (!body?.name?.trim() || !body.displayName?.trim() || !body.providerId || !body.modelId) {
+      return errorJson(c, 400, '自定义成员信息不完整', 'INVALID_CUSTOM_AGENT');
+    }
+    if (!repo.getProviderRawById(body.providerId)) {
+      return errorJson(c, 404, '关联的模型服务商不存在', 'PROVIDER_NOT_FOUND');
+    }
+
+    const customAgent = repo.upsertCustomAgent(body);
+    const providers = repo.listProviders(true);
+    const customAgents = repo.listCustomAgents();
+    await quotaTracker.refreshProviders(repo.listProviders(false), customAgents);
+
+    broadcast({ type: 'PROVIDERS_UPDATED', providers, customAgents });
+    broadcast({
+      type: 'AGENTS_UPDATED',
+      agents: orchestrator.getAgents(getSupervisorIdFallback()),
+      cliStore: scanner.getCachedCliStore(),
+    });
+    return c.json({ customAgent, customAgents });
+  });
+
+  app.delete('/api/custom-agents/:id', (c) => {
+    const agentId = c.req.param('id');
+    const ok = repo.deleteCustomAgent(agentId);
+    if (!ok) {
+      return errorJson(c, 404, '自定义成员不存在', 'CUSTOM_AGENT_NOT_FOUND');
+    }
+    const providers = repo.listProviders(true);
+    const customAgents = repo.listCustomAgents();
+
+    broadcast({ type: 'PROVIDERS_UPDATED', providers, customAgents });
+    broadcast({
+      type: 'AGENTS_UPDATED',
+      agents: orchestrator.getAgents(getSupervisorIdFallback()),
+      cliStore: scanner.getCachedCliStore(),
+    });
+    return c.json({ ok: true, customAgents });
+  });
+
+  // ==========================================================================
+  // 成本感知分层模型路由策略与三级仿真演练 (Model Routing Policy & Simulation)
+  // ==========================================================================
+
+  app.get('/api/routing-policy', (c) => {
+    const supervisorId = getSupervisorIdFallback();
+    const policy = repo.getModelRoutingPolicy();
+    const pool = buildCurrentRoutingPool(supervisorId);
+    return c.json({ policy, pool });
+  });
+
+  app.put('/api/routing-policy', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as UpdateModelRoutingPolicyRequest | null;
+    if (!body || typeof body !== 'object') {
+      return errorJson(c, 400, '无效的路由策略请求载荷', 'INVALID_ROUTING_POLICY');
+    }
+
+    if (body.manualFallback) {
+      const fb = body.manualFallback;
+      if (!fb.modelId?.trim()) {
+        return errorJson(c, 400, '手工兜底模型 ID 不能为空', 'INVALID_MANUAL_FALLBACK');
+      }
+      if (fb.targetKind === 'api' && (!fb.providerId || !repo.getProviderRawById(fb.providerId))) {
+        return errorJson(c, 404, '手工兜底关联的模型服务商不存在', 'PROVIDER_NOT_FOUND');
+      }
+    }
+
+    const policy = repo.saveModelRoutingPolicy(body);
+    const pool = buildCurrentRoutingPool();
+    broadcast({ type: 'ROUTING_POLICY_UPDATED', policy, pool });
+    return c.json({ policy, pool });
+  });
+
+  app.post('/api/routing-policy/simulate', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as SimulateRoutingRequest | null;
+    const supervisorId = getSupervisorIdFallback();
+    const stored = repo.getModelRoutingPolicy();
+    const effectivePolicy = body?.policy
+      ? {
+          ...stored,
+          ...body.policy,
+          ...(body.policy.manualFallback !== undefined
+            ? { manualFallback: body.policy.manualFallback }
+            : {}),
+        }
+      : stored;
+
+    const providers = repo.listProviders(true);
+    const agents = orchestrator.getAgents(supervisorId);
+    const pool = summarizeRoutingPool({
+      supervisorAgentId: supervisorId,
+      agents,
+      providers,
+      policy: effectivePolicy,
+    });
+    const report = simulateWorkerRoutingCascade({
+      supervisorAgentId: supervisorId,
+      agents,
+      providers,
+      policy: effectivePolicy,
+    });
+
+    return c.json({ report, policy: effectivePolicy, pool });
+  });
+
+  // ==========================================================================
+  // 本地智能代理 / 中转程序扫描与受控导入 (Magpie / CC Switch / 本地代理)
+  // ==========================================================================
+
+  app.get('/api/local-relays', async (c) => {
+    const snapshot = await localRelayScanner.scan({
+      providers: repo.listProviders(true),
+      cliModelOverrides: repo.getCliModelOverrides(),
+      force: !localRelayScanner.getCachedSnapshot(),
+    });
+    return c.json(snapshot);
+  });
+
+  app.post('/api/local-relays/scan', async (c) => {
+    const snapshot = await localRelayScanner.scan({
+      providers: repo.listProviders(true),
+      cliModelOverrides: repo.getCliModelOverrides(),
+      force: true,
+    });
+    return c.json(snapshot);
+  });
+
+  app.post('/api/local-relays/import', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as ImportLocalRelayRequest | null;
+    if (!body?.relayId?.trim()) {
+      return errorJson(c, 400, '缺少本地中转程序 ID', 'INVALID_LOCAL_RELAY_IMPORT');
+    }
+
+    const upsertPayload = await localRelayScanner.resolveImportPayload({
+      relayId: body.relayId.trim(),
+      channelId: body.channelId?.trim(),
+      providerName: body.providerName?.trim(),
+      selectedModel: body.selectedModel?.trim(),
+    });
+    if (!upsertPayload) {
+      return errorJson(c, 404, '未找到可导入的本地中转通道或端点配置', 'LOCAL_RELAY_NOT_FOUND');
+    }
+
+    const provider = repo.upsertProvider({
+      ...upsertPayload,
+      isVerified: true,
+    });
+    const providers = repo.listProviders(true);
+    const customAgents = repo.listCustomAgents();
+    await quotaTracker.refreshProviders(repo.listProviders(false), customAgents);
+
+    if (body.setAsManualFallback) {
+      const fbModel = provider.selectedModel || provider.models[0] || '';
+      if (fbModel) {
+        repo.saveModelRoutingPolicy({
+          manualFallback: {
+            targetKind: 'api',
+            providerId: provider.id,
+            modelId: fbModel,
+            label: provider.name,
+          },
+        });
+      }
+    }
+
+    const routingPolicy = repo.getModelRoutingPolicy();
+    const routingPool = buildCurrentRoutingPool();
+    const agents = orchestrator.getAgents(getSupervisorIdFallback());
+
+    broadcast({ type: 'PROVIDERS_UPDATED', providers, customAgents });
+    broadcast({ type: 'AGENTS_UPDATED', agents, cliStore: scanner.getCachedCliStore() });
+    broadcast({ type: 'ROUTING_POLICY_UPDATED', policy: routingPolicy, pool: routingPool });
+
+    const snapshot = await localRelayScanner.scan({
+      providers,
+      cliModelOverrides: repo.getCliModelOverrides(),
+      force: false,
+    });
+    return c.json({
+      provider,
+      providers,
+      routingPolicy,
+      routingPool,
+      snapshot,
+    });
+  });
+
+  app.put('/api/local-relays/cli-override', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as SetCliModelOverrideRequest | null;
+    if (!body?.agentId?.trim()) {
+      return errorJson(c, 400, '缺少目标 CLI 智能体 ID', 'INVALID_CLI_OVERRIDE');
+    }
+
+    const cliModelOverrides = repo.setCliModelOverride(
+      body.agentId.trim(),
+      body.modelId === null ? null : body.modelId?.trim() || null
+    );
+    if (!body.modelId || !body.modelId.trim()) {
+      quotaTracker.probeLocalCliModels();
+    }
+
+    const supervisorId = getSupervisorIdFallback();
+    const agents = orchestrator.getAgents(supervisorId);
+    const pool = buildCurrentRoutingPool(supervisorId);
+    broadcast({ type: 'AGENTS_UPDATED', agents, cliStore: scanner.getCachedCliStore() });
+    broadcast({
+      type: 'ROUTING_POLICY_UPDATED',
+      policy: repo.getModelRoutingPolicy(),
+      pool,
+    });
+
+    const snapshot = await localRelayScanner.scan({
+      providers: repo.listProviders(true),
+      cliModelOverrides,
+      force: false,
+    });
+    return c.json({ cliModelOverrides, agents, pool, snapshot });
+  });
+
+  // ==========================================================================
+  // 只读代码工作树与文件预览 (Workspace Tree & File Preview)
+  // ==========================================================================
+
+  const resolveWorkspaceRootForQuery = (sessionId?: string, threadId?: string): {
+    rootPath: string;
+    changedFiles: unknown[];
+  } => {
+    if (threadId) {
+      const thr = repo.getThreadById(threadId);
+      if (thr) {
+        const sess = repo.getSessionById(thr.sessionId);
+        const candidate =
+          thr.worktreePath && fs.existsSync(thr.worktreePath)
+            ? thr.worktreePath
+            : sess?.workspacePath || defaultWorkspacePath;
+        return {
+          rootPath: candidate,
+          changedFiles: thr.receipt?.files ?? [],
+        };
+      }
+    }
+    if (sessionId) {
+      const sess = repo.getSessionById(sessionId);
+      if (sess?.workspacePath) {
+        return { rootPath: sess.workspacePath, changedFiles: [] };
+      }
+    }
+    const fallbackSess = repo.listSessions()[0];
+    return {
+      rootPath: fallbackSess?.workspacePath || defaultWorkspacePath,
+      changedFiles: [],
+    };
+  };
+
+  app.get('/api/workspace/tree', (c) => {
+    const sessionId = c.req.query('sessionId');
+    const threadId = c.req.query('threadId');
+    const { rootPath, changedFiles } = resolveWorkspaceRootForQuery(sessionId, threadId);
+    const nodes = buildWorkspaceTree(rootPath, 4, 300);
+    return c.json({
+      rootPath,
+      nodes,
+      changedFiles,
+    });
+  });
+
+  app.get('/api/workspace/file', async (c) => {
+    const relPath = (c.req.query('path') ?? '').trim();
+    const sessionId = c.req.query('sessionId');
+    const threadId = c.req.query('threadId');
+    if (!relPath) {
+      return errorJson(c, 400, '缺少文件路径参数 path', 'MISSING_PATH');
+    }
+    if (path.isAbsolute(relPath) || relPath.split(/[\\/]/).includes('..')) {
+      return errorJson(c, 403, '禁止越权访问工作区之外的路径', 'PATH_FORBIDDEN');
+    }
+    if (isSensitiveRelPath(relPath)) {
+      return errorJson(c, 403, '安全策略禁止读取敏感配置文件', 'SENSITIVE_FILE_BLOCKED');
+    }
+
+    const { rootPath } = resolveWorkspaceRootForQuery(sessionId, threadId);
+    const resolvedRoot = path.resolve(rootPath);
+    const targetPath = path.resolve(resolvedRoot, relPath);
+    const relCheck = path.relative(resolvedRoot, targetPath);
+    if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+      return errorJson(c, 403, '禁止越权访问工作区之外的路径', 'PATH_FORBIDDEN');
+    }
+
+    try {
+      const lstat = await fs.promises.lstat(targetPath);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        return errorJson(c, 404, '目标文件不存在或不可预览', 'FILE_NOT_FOUND');
+      }
+      const maxBytes = 40 * 1024;
+      const buf = await fs.promises.readFile(targetPath);
+      const truncated = buf.length > maxBytes;
+      const content = buf.subarray(0, maxBytes).toString('utf8');
+      return c.json({
+        path: relPath.replace(/\\/g, '/'),
+        content,
+        truncated,
+      });
+    } catch {
+      return errorJson(c, 404, '文件不存在或无法读取', 'FILE_NOT_FOUND');
+    }
+  });
+
+  // ==========================================================================
+  // 项目长期记忆 (Memories)
+  // ==========================================================================
+
+  app.get('/api/memories', (c) => {
+    const workspacePath = c.req.query('workspacePath');
+    const memories = workspacePath
+      ? repo.listMemoriesByWorkspace(workspacePath)
+      : repo.listAllMemories();
+    return c.json({ memories });
+  });
+
+  app.delete('/api/memories/:id', (c) => {
+    const memoryId = c.req.param('id');
+    const ok = repo.deleteMemory(memoryId);
+    if (!ok) {
+      return errorJson(c, 404, '记忆条目不存在', 'MEMORY_NOT_FOUND');
+    }
+    return c.json({ ok: true });
+  });
+
+  // ==========================================================================
+  // HTTP Server & /ws WebSocket 网关启动
+  // ==========================================================================
+
+  const server = serve({
+    fetch: app.fetch,
+    port,
+  });
+
+  const wss = new WebSocketServer({ noServer: true });
+
+  wss.on('connection', (socket: WebSocket) => {
+    const clientCtx: WsClientContext = { socket };
+    wsClients.add(clientCtx);
+
+    socket.on('message', (raw) => {
+      try {
+        const parsed = JSON.parse(raw.toString('utf8')) as WsClientEvent;
+        if (parsed.type === 'SUBSCRIBE_SESSION') {
+          clientCtx.subscribedSessionId = parsed.sessionId;
+        } else if (parsed.type === 'PTY_INPUT') {
+          orchestrator.handlePtyInput(parsed.threadId, parsed.data);
+        } else if (parsed.type === 'PTY_RESIZE') {
+          orchestrator.handlePtyResize(parsed.threadId, parsed.cols, parsed.rows);
+        }
+      } catch {
+        // 忽略非法客户端帧
+      }
+    });
+
+    socket.on('close', () => {
+      wsClients.delete(clientCtx);
+    });
+  });
+
+  const httpServer = server as unknown as http.Server;
+  httpServer.on('upgrade', (request: http.IncomingMessage, socket: Duplex, head: Buffer) => {
+    const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
+    if (url.pathname === '/ws') {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+    } else {
+      socket.destroy();
+    }
+  });
+
+  return {
+    app,
+    port,
+    repo,
+    mcpServer,
+    orchestrator,
+    close: async () => {
+      await orchestrator.shutdown();
+      for (const client of wsClients) {
+        client.socket.close();
+      }
+      wsClients.clear();
+      await new Promise<void>((resolve) => {
+        wss.close(() => resolve());
+      });
+      await new Promise<void>((resolve) => {
+        httpServer.close(() => resolve());
+      });
+      db.close();
+    },
+  };
+}

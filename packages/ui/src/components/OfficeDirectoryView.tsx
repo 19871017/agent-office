@@ -1,0 +1,586 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AtSign,
+  Cpu,
+  Crown,
+  FileDiff,
+  ListChecks,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  Terminal,
+  Users,
+} from 'lucide-react';
+import type { AgentInfo, ThreadNode } from '@agent-office/shared';
+import { useOfficeStore } from '../store/useOfficeStore';
+import { CliBrandIcon, getCliTheme } from '../utils/cliTheme';
+import {
+  formatDuration,
+  formatTimeHms,
+  getAgentStatusMeta,
+  getThreadStatusMeta,
+} from '../utils/format';
+import {
+  formatShortModelName,
+  formatTokenCount,
+  formatUsedTokensLabel,
+  getQuotaSourceLabel,
+  getUsageVisualTone,
+  resolveAgentQuota,
+} from '../utils/modelQuota';
+import { groupThreadsIntoRuns } from '../utils/threadBatches';
+
+type RosterFilter = 'all' | 'ready' | 'busy' | 'offline';
+type LedgerScope = 'latest' | 'all';
+type LedgerStatus = 'all' | 'active' | 'done' | 'failed';
+
+const ACTIVE_AGENT_STATUSES = new Set([
+  'RUNNING',
+  'REWORKING',
+  'PLANNING',
+  'AWAITING_PLAN_APPROVAL',
+]);
+
+const ACTIVE_THREAD_STATUSES = new Set([
+  'PENDING',
+  'DISPATCHING',
+  'RUNNING',
+  'REVIEWING',
+  'REWORKING',
+]);
+
+/**
+ * 办公室「完整列表」独立功能视图：
+ * - 上区：完整智能体花名册（含 CLI / API 成员、当前模型与剩余额度、状态、@点名、切换主控）
+ * - 下区：完整工作流任务明细台账（支持当前轮次 / 全部历史 / 状态筛选、直达终端 / Diff / 重试）
+ */
+export const OfficeDirectoryView: React.FC = () => {
+  const activeSession = useOfficeStore((s) => s.activeSession);
+  const agents = useOfficeStore((s) => s.agents);
+  const threads = useOfficeStore((s) => s.threads);
+  const providers = useOfficeStore((s) => s.providers);
+  const customAgents = useOfficeStore((s) => s.customAgents);
+  const ptyBuffers = useOfficeStore((s) => s.ptyBuffers);
+  const scanningAgents = useOfficeStore((s) => s.scanningAgents);
+  const refreshingQuotas = useOfficeStore((s) => s.refreshingQuotas);
+
+  const scanAgents = useOfficeStore((s) => s.scanAgents);
+  const refreshAgentQuotas = useOfficeStore((s) => s.refreshAgentQuotas);
+  const updateActiveSession = useOfficeStore((s) => s.updateActiveSession);
+  const requestInsertMention = useOfficeStore((s) => s.requestInsertMention);
+  const selectThread = useOfficeStore((s) => s.selectThread);
+  const interveneThread = useOfficeStore((s) => s.interveneThread);
+  const closeStageFloat = useOfficeStore((s) => s.closeStageFloat);
+  const openSettings = useOfficeStore((s) => s.openSettings);
+
+  const [rosterFilter, setRosterFilter] = useState<RosterFilter>('all');
+  const [ledgerScope, setLedgerScope] = useState<LedgerScope>('latest');
+  const [ledgerStatus, setLedgerStatus] = useState<LedgerStatus>('all');
+
+  const supervisorId = activeSession?.supervisorAgentId;
+  const runBatches = useMemo(() => groupThreadsIntoRuns(threads), [threads]);
+
+  const threadRunLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const batch of runBatches) {
+      for (const thr of batch.threads) {
+        map.set(thr.id, `第 ${batch.index} 轮`);
+      }
+    }
+    return map;
+  }, [runBatches]);
+
+  const enrichedAgents = useMemo(() => {
+    const list = agents.map((agent) => {
+      const agentThreads = threads
+        .filter((t) => t.agentId === agent.id)
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      const activeThread = agentThreads.find((t) => ACTIVE_THREAD_STATUSES.has(t.status));
+      const latestThread = agentThreads[0];
+      const isBusy = ACTIVE_AGENT_STATUSES.has(agent.status) || Boolean(activeThread);
+      const isSupervisor = agent.id === supervisorId || agent.isSupervisor;
+      const quota = resolveAgentQuota({
+        agent,
+        thread: activeThread ?? latestThread,
+        providers,
+        customAgents,
+        threads,
+        ptyBuffers,
+      });
+      return {
+        agent,
+        activeThread,
+        latestThread,
+        isBusy,
+        isSupervisor,
+        quota,
+      };
+    });
+
+    return list.sort((a, b) => {
+      if (a.isSupervisor !== b.isSupervisor) return a.isSupervisor ? -1 : 1;
+      if (a.isBusy !== b.isBusy) return a.isBusy ? -1 : 1;
+      if (a.agent.installed !== b.agent.installed) return a.agent.installed ? -1 : 1;
+      return a.agent.displayName.localeCompare(b.agent.displayName);
+    });
+  }, [agents, customAgents, providers, ptyBuffers, supervisorId, threads]);
+
+  const rosterCounts = useMemo(() => {
+    return {
+      all: enrichedAgents.length,
+      ready: enrichedAgents.filter((i) => i.agent.installed).length,
+      busy: enrichedAgents.filter((i) => i.isBusy).length,
+      offline: enrichedAgents.filter((i) => !i.agent.installed).length,
+    };
+  }, [enrichedAgents]);
+
+  const filteredAgents = useMemo(() => {
+    switch (rosterFilter) {
+      case 'ready':
+        return enrichedAgents.filter((i) => i.agent.installed);
+      case 'busy':
+        return enrichedAgents.filter((i) => i.isBusy);
+      case 'offline':
+        return enrichedAgents.filter((i) => !i.agent.installed);
+      default:
+        return enrichedAgents;
+    }
+  }, [enrichedAgents, rosterFilter]);
+
+  const scopedThreads = useMemo<ThreadNode[]>(() => {
+    const base =
+      ledgerScope === 'latest'
+        ? (runBatches[0]?.threads ?? [])
+        : [...threads].sort((a, b) => b.createdAt - a.createdAt);
+
+    if (ledgerStatus === 'active') {
+      return base.filter((t) => ACTIVE_THREAD_STATUSES.has(t.status));
+    }
+    if (ledgerStatus === 'done') {
+      return base.filter((t) => t.status === 'DONE');
+    }
+    if (ledgerStatus === 'failed') {
+      return base.filter((t) => t.status === 'FAILED');
+    }
+    return base;
+  }, [ledgerScope, ledgerStatus, runBatches, threads]);
+
+  const handleSetSupervisor = async (agent: AgentInfo) => {
+    if (!agent.installed) return;
+    await updateActiveSession({ supervisorAgentId: agent.id });
+  };
+
+  const handleMentionAndReturn = (agentName: string) => {
+    requestInsertMention(agentName);
+    closeStageFloat();
+  };
+
+  return (
+    <div
+      data-testid="office-directory-view"
+      className="w-full h-full overflow-y-auto bg-ao-canvas p-4 sm:p-5 space-y-6"
+    >
+      {/* 1. 完整智能体花名册 */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Users className="w-4 h-4 text-ao-accent" />
+            <h3 className="text-[13px] font-semibold text-ao-primary">
+              办公室全量智能体花名册
+            </h3>
+            <span className="text-[11px] font-mono-tabular text-ao-muted">
+              在岗 {rosterCounts.ready} / 共 {rosterCounts.all}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'all', label: `全部 (${rosterCounts.all})` },
+                { id: 'ready', label: `在岗 (${rosterCounts.ready})` },
+                { id: 'busy', label: `执行中 (${rosterCounts.busy})` },
+                { id: 'offline', label: `未安装 (${rosterCounts.offline})` },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setRosterFilter(tab.id)}
+                className={`h-6 px-2 rounded text-[11px] font-mono-tabular border transition-colors cursor-pointer ${
+                  rosterFilter === tab.id
+                    ? 'bg-ao-active border-ao-accent text-ao-primary font-medium'
+                    : 'bg-ao-surface border-ao-hairline text-ao-secondary hover:text-ao-primary'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+
+            <button
+              type="button"
+              onClick={() => void scanAgents()}
+              disabled={scanningAgents}
+              className="h-6 px-2 rounded bg-ao-surface hover:bg-ao-hover border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${scanningAgents ? 'animate-spin' : ''}`} />
+              <span>扫描</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void refreshAgentQuotas()}
+              disabled={refreshingQuotas}
+              className="h-6 px-2 rounded bg-ao-surface hover:bg-ao-hover border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <Cpu className={`w-3 h-3 ${refreshingQuotas ? 'animate-spin text-ao-accent' : ''}`} />
+              <span>刷新用量</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+          {filteredAgents.map(({ agent, activeThread, latestThread, isBusy, isSupervisor, quota }) => {
+            const theme = getCliTheme(agent.id || agent.name, agent.kind);
+            const statusMeta = getAgentStatusMeta(agent.status);
+            const tone = getUsageVisualTone(quota.usedTokens, isBusy);
+            const usedLabel = formatUsedTokensLabel(quota.usedTokens);
+
+            return (
+              <div
+                key={agent.id}
+                data-testid={`directory-agent-card-${agent.id}`}
+                className="rounded-lg bg-ao-surface border border-ao-hairline hover:border-ao-strong transition-colors overflow-hidden flex flex-col justify-between"
+              >
+                <div>
+                  <div className="h-[2.5px] w-full" style={{ backgroundColor: theme.brandColor }} />
+                  <div className="p-3 space-y-2.5">
+                    {/* 头部：品牌图标 + 名称 + 主控角标 + 状态 */}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className="w-7 h-7 rounded-md border flex items-center justify-center shrink-0"
+                          style={{
+                            backgroundColor: theme.softBg,
+                            borderColor: theme.borderTint,
+                          }}
+                        >
+                          <CliBrandIcon
+                            agentIdOrName={agent.id || agent.name}
+                            kind={agent.kind}
+                            size={14}
+                          />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[12.5px] font-semibold text-ao-primary truncate">
+                              {agent.displayName}
+                            </span>
+                            {isSupervisor && (
+                              <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-[9.5px] text-amber-600 dark:text-amber-300 font-medium shrink-0">
+                                <Crown className="w-2.5 h-2.5" />
+                                主控
+                              </span>
+                            )}
+                            <span
+                              className="text-[9.5px] px-1 py-0.2 rounded font-mono-tabular uppercase border shrink-0"
+                              style={{
+                                color: theme.brandColor,
+                                backgroundColor: theme.softBg,
+                                borderColor: theme.borderTint,
+                              }}
+                            >
+                              {theme.badgeLabel}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-ao-muted truncate">
+                            {agent.roleTag || (agent.kind === 'cli' ? 'CLI 智能体' : 'API 智能体')}
+                            {agent.version ? ` · v${agent.version}` : ''}
+                          </div>
+                        </div>
+                      </div>
+
+                      <span
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-ao-canvas border border-ao-hairline text-[10px] font-medium shrink-0"
+                        style={{ color: statusMeta.color }}
+                      >
+                        {isBusy ? (
+                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                        ) : (
+                          <span
+                            className="w-1.5 h-1.5 rounded-full"
+                            style={{ backgroundColor: statusMeta.color }}
+                          />
+                        )}
+                        <span>{agent.installed ? statusMeta.label : '未安装'}</span>
+                      </span>
+                    </div>
+
+                    {/* 模型与实时已用 Token 面板（无限额模式） */}
+                    <div className="px-2.5 py-2 rounded-md bg-ao-canvas border border-ao-hairline space-y-1.5 text-[11px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-ao-muted shrink-0">当前模型</span>
+                        <span
+                          className="font-mono-tabular text-ao-primary truncate"
+                          title={quota.modelId}
+                        >
+                          {formatShortModelName(quota.modelId)}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-ao-muted shrink-0">
+                          已用用量 · {getQuotaSourceLabel(quota.source)}
+                        </span>
+                        <span
+                          className="font-mono-tabular font-semibold shrink-0"
+                          style={{ color: tone.color }}
+                        >
+                          {usedLabel}
+                          {(quota.promptTokens !== undefined || quota.completionTokens !== undefined)
+                            ? ` (${formatTokenCount(quota.promptTokens ?? 0)}/${formatTokenCount(
+                                quota.completionTokens ?? 0,
+                              )})`
+                            : ''}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 text-[10px] text-ao-muted">
+                        <span>额度模式</span>
+                        <span className="font-mono-tabular text-ao-secondary">无限额 · 实时累计</span>
+                      </div>
+                    </div>
+
+                    {activeThread && (
+                      <div className="text-[11px] text-ao-secondary bg-ao-elevated px-2 py-1 rounded truncate font-mono-tabular">
+                        正在执行：{activeThread.title}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* 操作脚部 */}
+                <div className="px-3 py-2 bg-ao-rail border-t border-ao-hairline flex items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleMentionAndReturn(agent.name)}
+                      className="h-6 px-2 rounded bg-ao-surface hover:bg-ao-hover border border-ao-hairline text-ao-primary flex items-center gap-1 cursor-pointer"
+                    >
+                      <AtSign className="w-3 h-3 text-ao-accent" />
+                      <span>点名调用</span>
+                    </button>
+
+                    {!isSupervisor && agent.installed && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSetSupervisor(agent)}
+                        className="h-6 px-2 rounded bg-ao-surface hover:bg-ao-hover border border-ao-hairline text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+                      >
+                        <Crown className="w-3 h-3 text-amber-500" />
+                        <span>设为主控</span>
+                      </button>
+                    )}
+
+                    {!agent.installed && agent.kind === 'cli' && (
+                      <button
+                        type="button"
+                        onClick={() => openSettings('cli')}
+                        className="h-6 px-2 rounded bg-ao-surface hover:bg-ao-hover border border-ao-hairline text-amber-600 dark:text-amber-300 cursor-pointer"
+                      >
+                        去安装 CLI
+                      </button>
+                    )}
+                  </div>
+
+                  {(activeThread || latestThread) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        selectThread((activeThread ?? latestThread)!.id, true, true, 'terminal')
+                      }
+                      className="h-6 px-2 rounded bg-ao-surface hover:bg-ao-active border border-ao-hairline text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+                    >
+                      <Terminal className="w-3 h-3 text-ao-accent" />
+                      <span>终端</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* 2. 完整工作流任务执行台账 */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ListChecks className="w-4 h-4 text-ao-accent" />
+            <h3 className="text-[13px] font-semibold text-ao-primary">
+              工作任务路由与执行明细列表
+            </h3>
+            <span className="text-[11px] font-mono-tabular text-ao-muted">
+              {scopedThreads.length} 条记录
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex items-center rounded border border-ao-hairline bg-ao-surface p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setLedgerScope('latest')}
+                className={`px-2 py-0.5 rounded cursor-pointer ${
+                  ledgerScope === 'latest'
+                    ? 'bg-ao-active text-ao-primary font-medium'
+                    : 'text-ao-muted hover:text-ao-primary'
+                }`}
+              >
+                当前轮次 ({runBatches[0]?.threads.length ?? 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setLedgerScope('all')}
+                className={`px-2 py-0.5 rounded cursor-pointer ${
+                  ledgerScope === 'all'
+                    ? 'bg-ao-active text-ao-primary font-medium'
+                    : 'text-ao-muted hover:text-ao-primary'
+                }`}
+              >
+                全部历史 ({threads.length})
+              </button>
+            </div>
+
+            {(
+              [
+                { id: 'all', label: '全部状态' },
+                { id: 'active', label: '运行中' },
+                { id: 'done', label: '已落地' },
+                { id: 'failed', label: '失败' },
+              ] as const
+            ).map((sTab) => (
+              <button
+                key={sTab.id}
+                type="button"
+                onClick={() => setLedgerStatus(sTab.id)}
+                className={`h-6 px-2 rounded text-[11px] border cursor-pointer ${
+                  ledgerStatus === sTab.id
+                    ? 'bg-ao-active border-ao-accent text-ao-primary font-medium'
+                    : 'bg-ao-surface border-ao-hairline text-ao-secondary hover:text-ao-primary'
+                }`}
+              >
+                {sTab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {scopedThreads.length === 0 ? (
+          <div className="rounded-lg border border-ao-hairline bg-ao-surface py-10 text-center text-[12px] text-ao-muted">
+            当前筛选范围内暂无任务线程记录，可在主聊天框下达指令或使用 `@点名` 直接调度成员。
+          </div>
+        ) : (
+          <div className="rounded-lg border border-ao-hairline bg-ao-surface divide-y divide-ao-hairline overflow-hidden">
+            {scopedThreads.map((thr) => {
+              const meta = getThreadStatusMeta(thr.status);
+              const agentObj = agents.find((a) => a.id === thr.agentId);
+              const theme = getCliTheme(thr.agentId || thr.agentName, agentObj?.kind);
+              const dur =
+                thr.receipt?.durationMs ??
+                (thr.updatedAt > thr.createdAt ? thr.updatedAt - thr.createdAt : undefined);
+              const runLabel = threadRunLabelMap.get(thr.id) ?? '历史';
+
+              return (
+                <div
+                  key={thr.id}
+                  data-testid={`directory-thread-row-${thr.id}`}
+                  className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 hover:bg-ao-hover transition-colors"
+                >
+                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                    <span
+                      className="w-6 h-6 mt-0.5 rounded flex items-center justify-center shrink-0 border"
+                      style={{
+                        backgroundColor: theme.softBg,
+                        borderColor: theme.borderTint,
+                      }}
+                    >
+                      <CliBrandIcon
+                        agentIdOrName={thr.agentId || thr.agentName}
+                        kind={agentObj?.kind}
+                        size={13}
+                      />
+                    </span>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
+                        <span className="px-1.5 py-0.2 rounded bg-ao-canvas border border-ao-hairline text-[10px] font-mono-tabular text-ao-muted">
+                          {runLabel}
+                        </span>
+                        <span className="font-medium text-ao-secondary">{thr.agentName}</span>
+                        <span className="text-ao-muted">·</span>
+                        <span className="font-semibold text-ao-primary truncate max-w-[360px]">
+                          {thr.title}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-ao-muted font-mono-tabular">
+                        <span style={{ color: meta.color }} className="font-medium">
+                          ● {meta.label}
+                        </span>
+                        <span>·</span>
+                        <span>{formatTimeHms(thr.createdAt)}</span>
+                        <span>·</span>
+                        <span>耗时 {formatDuration(dur)}</span>
+                        {thr.receipt && thr.receipt.filesChanged > 0 && (
+                          <>
+                            <span>·</span>
+                            <span className="text-emerald-600 dark:text-emerald-400">
+                              {thr.receipt.filesChanged} 文件 (+{thr.receipt.additions}/-
+                              {thr.receipt.deletions})
+                            </span>
+                          </>
+                        )}
+                        {thr.latestLine && (
+                          <>
+                            <span>·</span>
+                            <span className="truncate max-w-[320px]">{thr.latestLine}</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => selectThread(thr.id, true, true, 'terminal')}
+                      className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+                    >
+                      <Terminal className="w-3 h-3 text-ao-accent" />
+                      <span>终端</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => selectThread(thr.id, true, true, 'receipt')}
+                      className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+                    >
+                      <FileDiff className="w-3 h-3 text-emerald-500" />
+                      <span>Diff</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="重试该线程"
+                      onClick={() => void interveneThread(thr.id, { action: 'retry' })}
+                      className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>重试</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};

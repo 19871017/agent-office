@@ -1,0 +1,16 @@
+{
+  "name": "agent-office",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -n kernel,ui -c green,cyan \"pnpm --filter @agent-office/kernel dev\" \"pnpm --filter @agent-office/ui dev\"",
+    "dev:kernel": "pnpm --filter @agent-office/kernel dev",
+    "dev:ui": "pnpm --filter @agent-office/ui dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0",
+    "typescript": "^5.6.3"
+  }
+}

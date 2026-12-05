@@ -1,0 +1,397 @@
+import type {
+  AgentInfo,
+  ApiErrorResponse,
+  BootstrapPayload,
+  CliStoreItem,
+  CreateCustomAgentRequest,
+  CreateSessionRequest,
+  CustomAgentConfig,
+  FileDiffEntry,
+  ImportLocalRelayRequest,
+  ImportSkillRequest,
+  InterveneThreadRequest,
+  LocalRelaySnapshot,
+  ModelRoutingPolicy,
+  PlanApproveRequest,
+  PlanCancelRequest,
+  PlanReviseRequest,
+  ProjectMemory,
+  ProviderConfig,
+  RoutingPoolSummary,
+  RoutingSimulationReport,
+  ScanAgentsResponse,
+  SendMessageRequest,
+  SessionDetail,
+  SessionSummary,
+  SetCliModelOverrideRequest,
+  SimulateRoutingRequest,
+  SkillItem,
+  TestProviderRequest,
+  TestProviderResult,
+  UpdateModelRoutingPolicyRequest,
+  UpdateSessionRequest,
+  UploadAttachmentResponse,
+  UpsertProviderRequest,
+  UpsertSkillRequest,
+} from '@agent-office/shared';
+import type { WorktreeFileNode } from '../utils/codeWorktree';
+
+/** 统一 REST 请求封装：处理 JSON 解析与服务端错误抛出 */
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (!(init?.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(url, {
+    ...init,
+    headers,
+  });
+
+  if (!res.ok) {
+    let errMsg = `HTTP ${res.status}`;
+    try {
+      const errBody = (await res.json()) as Partial<ApiErrorResponse>;
+      if (errBody.error) {
+        errMsg = errBody.details ? `${errBody.error}: ${errBody.details}` : errBody.error;
+      }
+    } catch {
+      const text = await res.text().catch(() => '');
+      if (text) errMsg = text;
+    }
+    throw new Error(errMsg);
+  }
+
+  if (res.status === 204) {
+    return undefined as T;
+  }
+
+  return (await res.json()) as T;
+}
+
+/**
+ * AgentOffice 后端 REST API 客户端
+ * 严格对齐后端端点契约
+ */
+export const apiClient = {
+  /** 获取启动初始化全量数据（历史会话、活跃会话、智能体、CLI 商店、Skill、Provider、记忆） */
+  bootstrap(): Promise<BootstrapPayload> {
+    return requestJson<BootstrapPayload>('/api/bootstrap');
+  },
+
+  /** 触发本机 CLI 重新扫描 */
+  scanAgents(): Promise<ScanAgentsResponse> {
+    return requestJson<ScanAgentsResponse>('/api/agents/scan', { method: 'POST' });
+  },
+
+  /** 主动刷新全量智能体当前模型与剩余额度遥测 */
+  refreshAgentQuotas(): Promise<{ ok?: boolean; agents?: AgentInfo[] }> {
+    return requestJson<{ ok?: boolean; agents?: AgentInfo[] }>('/api/agents/quota/refresh', {
+      method: 'POST',
+    });
+  },
+
+  /** 触发指定 CLI 工具的一键安装 */
+  installCli(cliId: string): Promise<{ ok?: boolean; item?: CliStoreItem }> {
+    return requestJson(`/api/cli-store/${encodeURIComponent(cliId)}/install`, {
+      method: 'POST',
+    });
+  },
+
+  /** 获取历史会话列表 */
+  async listSessions(): Promise<SessionSummary[]> {
+    const res = await requestJson<SessionSummary[] | { sessions: SessionSummary[] }>('/api/sessions');
+    return Array.isArray(res) ? res : res.sessions ?? [];
+  },
+
+  /** 创建新工作会话 */
+  createSession(payload: CreateSessionRequest): Promise<SessionDetail | { session: SessionSummary }> {
+    return requestJson('/api/sessions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** 获取单个会话完整详情（含消息、线程与工作区记忆） */
+  getSession(sessionId: string): Promise<SessionDetail> {
+    return requestJson<SessionDetail>(`/api/sessions/${encodeURIComponent(sessionId)}`);
+  },
+
+  /** 更新会话配置（切换皇冠主控、方案确认开关、标题等） */
+  async updateSession(
+    sessionId: string,
+    payload: UpdateSessionRequest,
+  ): Promise<SessionSummary> {
+    const res = await requestJson<SessionSummary | { session: SessionSummary }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    );
+    return 'session' in res ? res.session : res;
+  },
+
+  /** 删除指定历史会话 */
+  deleteSession(sessionId: string): Promise<{ ok: boolean }> {
+    return requestJson(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  /** 向会话发送群聊指令（支持附件 ID、@Agent 与 /skill） */
+  sendMessage(sessionId: string, payload: SendMessageRequest): Promise<unknown> {
+    return requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** 上传多模态附件（multipart/form-data，字段名固定为 file） */
+  uploadAttachment(sessionId: string, file: File): Promise<UploadAttachmentResponse> {
+    const form = new FormData();
+    form.append('file', file);
+    return requestJson<UploadAttachmentResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/uploads`,
+      {
+        method: 'POST',
+        body: form,
+      },
+    );
+  },
+
+  /** 批准主控执行方案，立即派发子任务 */
+  approvePlan(sessionId: string, payload: PlanApproveRequest): Promise<unknown> {
+    return requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/plan/approve`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** 针对执行方案提交修改意见 */
+  revisePlan(sessionId: string, payload: PlanReviseRequest): Promise<unknown> {
+    return requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/plan/revise`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** 取消待确认的执行方案 */
+  cancelPlan(sessionId: string, payload: PlanCancelRequest): Promise<unknown> {
+    return requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/plan/cancel`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** 紧急停止会话内全部运行中任务 */
+  stopAll(sessionId: string): Promise<unknown> {
+    return requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/stop-all`, {
+      method: 'POST',
+    });
+  },
+
+  /** 对单个子任务线程执行人工干预（暂停/恢复/纠偏插话/中止/重试） */
+  interveneThread(threadId: string, payload: InterveneThreadRequest): Promise<unknown> {
+    return requestJson(`/api/threads/${encodeURIComponent(threadId)}/intervene`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** 获取 Skill 技能库列表 */
+  async listSkills(): Promise<SkillItem[]> {
+    const res = await requestJson<SkillItem[] | { skills: SkillItem[] }>('/api/skills');
+    return Array.isArray(res) ? res : res.skills ?? [];
+  },
+
+  /** 新增或更新 Skill 技能 */
+  async upsertSkill(payload: UpsertSkillRequest): Promise<SkillItem> {
+    const res = await requestJson<SkillItem | { skill: SkillItem }>('/api/skills', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return 'skill' in res ? res.skill : res;
+  },
+
+  /** 删除指定 Skill */
+  deleteSkill(skillId: string): Promise<{ ok: boolean }> {
+    return requestJson(`/api/skills/${encodeURIComponent(skillId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  /** 导入本地 Markdown 技能文件 */
+  async importSkill(payload: ImportSkillRequest): Promise<SkillItem> {
+    const res = await requestJson<SkillItem | { skill: SkillItem }>('/api/skills/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return 'skill' in res ? res.skill : res;
+  },
+
+  /** 获取服务商与自定义 API 成员列表 */
+  async listProviders(): Promise<{
+    providers: ProviderConfig[];
+    customAgents: CustomAgentConfig[];
+  }> {
+    const res = await requestJson<
+      ProviderConfig[] | { providers: ProviderConfig[]; customAgents?: CustomAgentConfig[] }
+    >('/api/providers');
+    if (Array.isArray(res)) {
+      return { providers: res, customAgents: [] };
+    }
+    return {
+      providers: res.providers ?? [],
+      customAgents: res.customAgents ?? [],
+    };
+  },
+
+  /** 新增或更新第三方模型服务商 */
+  upsertProvider(payload: UpsertProviderRequest): Promise<unknown> {
+    return requestJson('/api/providers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** 删除第三方模型服务商 */
+  deleteProvider(providerId: string): Promise<{ ok: boolean }> {
+    return requestJson(`/api/providers/${encodeURIComponent(providerId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  /** 测试第三方模型服务商连通性并拉取模型列表 */
+  testProvider(payload: TestProviderRequest): Promise<TestProviderResult> {
+    return requestJson<TestProviderResult>('/api/providers/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** 创建或更新自定义 API 虚拟群成员 */
+  upsertCustomAgent(payload: CreateCustomAgentRequest): Promise<unknown> {
+    return requestJson('/api/custom-agents', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** 删除自定义 API 虚拟群成员 */
+  deleteCustomAgent(agentId: string): Promise<{ ok: boolean }> {
+    return requestJson(`/api/custom-agents/${encodeURIComponent(agentId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  /** 获取工作区项目长期记忆 */
+  async listMemories(workspacePath?: string): Promise<ProjectMemory[]> {
+    const query = workspacePath
+      ? `?workspacePath=${encodeURIComponent(workspacePath)}`
+      : '';
+    const res = await requestJson<ProjectMemory[] | { memories: ProjectMemory[] }>(
+      `/api/memories${query}`,
+    );
+    return Array.isArray(res) ? res : res.memories ?? [];
+  },
+
+  /** 删除指定项目长期记忆条目 */
+  deleteMemory(memoryId: string): Promise<{ ok: boolean }> {
+    return requestJson(`/api/memories/${encodeURIComponent(memoryId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  /** 获取工作区或任务隔离目录的只读代码树 */
+  getWorkspaceTree(params: { sessionId?: string; threadId?: string }): Promise<{
+    rootPath: string;
+    nodes: WorktreeFileNode[];
+    changedFiles?: FileDiffEntry[];
+  }> {
+    const query = new URLSearchParams();
+    if (params.sessionId) query.set('sessionId', params.sessionId);
+    if (params.threadId) query.set('threadId', params.threadId);
+    const qs = query.toString();
+    return requestJson(`/api/workspace/tree${qs ? `?${qs}` : ''}`);
+  },
+
+  /** 读取工作区内单个文件的只读源码预览 */
+  getWorkspaceFile(params: {
+    sessionId?: string;
+    threadId?: string;
+    path: string;
+  }): Promise<{ path: string; content: string; truncated?: boolean }> {
+    const query = new URLSearchParams();
+    query.set('path', params.path);
+    if (params.sessionId) query.set('sessionId', params.sessionId);
+    if (params.threadId) query.set('threadId', params.threadId);
+    return requestJson(`/api/workspace/file?${query.toString()}`);
+  },
+
+  /** 获取成本感知分层模型路由策略与候选池摘要 */
+  getRoutingPolicy(): Promise<{ policy: ModelRoutingPolicy; pool: RoutingPoolSummary }> {
+    return requestJson('/api/routing-policy');
+  },
+
+  /** 更新成本感知分层模型路由与手工兜底模型配置 */
+  updateRoutingPolicy(
+    payload: UpdateModelRoutingPolicyRequest,
+  ): Promise<{ policy: ModelRoutingPolicy; pool: RoutingPoolSummary }> {
+    return requestJson('/api/routing-policy', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** 一键演练三级降级链路（免费 -> 便宜 -> 手工兜底） */
+  simulateRoutingPolicy(payload?: SimulateRoutingRequest): Promise<{
+    report: RoutingSimulationReport;
+    policy: ModelRoutingPolicy;
+    pool: RoutingPoolSummary;
+  }> {
+    return requestJson('/api/routing-policy/simulate', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    });
+  },
+
+  /** 获取本地中转程序（Magpie / CC Switch / 本地代理）扫描快照 */
+  getLocalRelays(): Promise<LocalRelaySnapshot> {
+    return requestJson('/api/local-relays');
+  },
+
+  /** 强制重新扫描本机中转程序与 CLI 模型绑定 */
+  scanLocalRelays(): Promise<LocalRelaySnapshot> {
+    return requestJson('/api/local-relays/scan', {
+      method: 'POST',
+    });
+  },
+
+  /** 显式导入本地中转网关或指定渠道到 AgentOffice 服务商 */
+  importLocalRelay(payload: ImportLocalRelayRequest): Promise<{
+    provider: ProviderConfig;
+    providers: ProviderConfig[];
+    routingPolicy: ModelRoutingPolicy;
+    routingPool: RoutingPoolSummary;
+    snapshot: LocalRelaySnapshot;
+  }> {
+    return requestJson('/api/local-relays/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** 为指定 CLI 智能体配置或清除显式模型覆盖 */
+  setCliModelOverride(payload: SetCliModelOverrideRequest): Promise<{
+    cliModelOverrides: Record<string, string>;
+    agents: AgentInfo[];
+    pool: RoutingPoolSummary;
+    snapshot: LocalRelaySnapshot;
+  }> {
+    return requestJson('/api/local-relays/cli-override', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+};

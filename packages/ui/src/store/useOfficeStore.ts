@@ -1,0 +1,1273 @@
+import { create } from 'zustand';
+import {
+  DEFAULT_MODEL_ROUTING_POLICY,
+  simulateWorkerRoutingCascade,
+  summarizeRoutingPool,
+  type AgentInfo,
+  type Attachment,
+  type ChatMessage,
+  type CliStoreItem,
+  type CreateCustomAgentRequest,
+  type CreateSessionRequest,
+  type CustomAgentConfig,
+  type ImportLocalRelayRequest,
+  type ImportSkillRequest,
+  type InterveneThreadRequest,
+  type LocalRelaySnapshot,
+  type ModelRoutingPolicy,
+  type ProjectMemory,
+  type ProposedTask,
+  type ProviderConfig,
+  type RoutingPoolSummary,
+  type RoutingSimulationReport,
+  type SendMessageRequest,
+  type SessionDetail,
+  type SessionSummary,
+  type SkillItem,
+  type ThinkingMode,
+  type ThreadNode,
+  type UpdateModelRoutingPolicyRequest,
+  type UpdateSessionRequest,
+  type UpsertProviderRequest,
+  type UpsertSkillRequest,
+  type WsClientEvent,
+  type WsServerEvent,
+} from '@agent-office/shared';
+import { apiClient } from '../api/client';
+import {
+  MAGPIE_SCENE_IDS,
+  type MagpieQuality,
+  type MagpieSceneId,
+} from '../vendor/magpieScene3dBridge';
+
+function readInitialSceneTheme(): MagpieSceneId {
+  try {
+    const saved = window.localStorage.getItem('ao.scene3d.theme');
+    if (saved && MAGPIE_SCENE_IDS.has(saved)) {
+      return saved as MagpieSceneId;
+    }
+  } catch {
+    // 忽略无 localStorage 环境
+  }
+  return 'office';
+}
+
+function readInitialSceneQuality(): MagpieQuality {
+  try {
+    const saved = window.localStorage.getItem('ao.scene3d.quality');
+    if (saved === 'high' || saved === 'medium' || saved === 'low') {
+      return saved;
+    }
+  } catch {
+    // 忽略无 localStorage 环境
+  }
+  return 'high';
+}
+
+function readInitialLeftRailExpanded(): boolean {
+  try {
+    return window.localStorage.getItem('ao.leftRail.expanded') === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export type ViewMode = '2d' | '3d' | 'list' | 'split';
+export type StageHeightMode = 'compact' | 'standard' | 'expanded';
+export type ThemeMode = 'system' | 'light' | 'dark';
+export type ResolvedTheme = 'light' | 'dark';
+export type SettingsTab = 'providers' | 'relays' | 'routing' | 'skills' | 'cli';
+export type InspectorTab = 'terminal' | 'spec' | 'receipt';
+export type WsConnectionStatus = 'connecting' | 'connected' | 'disconnected';
+
+function readInitialRoutingPolicy(): ModelRoutingPolicy {
+  try {
+    const raw = window.localStorage.getItem('ao.routing.policy');
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<ModelRoutingPolicy>;
+      return { ...DEFAULT_MODEL_ROUTING_POLICY, ...parsed };
+    }
+  } catch {
+    // ignore
+  }
+  return { ...DEFAULT_MODEL_ROUTING_POLICY };
+}
+
+function saveLocalRoutingPolicy(policy: ModelRoutingPolicy): void {
+  try {
+    window.localStorage.setItem('ao.routing.policy', JSON.stringify(policy));
+  } catch {
+    // ignore
+  }
+}
+
+function readInitialThemeMode(): ThemeMode {
+  try {
+    const saved = window.localStorage.getItem('ao.theme.mode');
+    if (saved === 'system' || saved === 'light' || saved === 'dark') {
+      return saved;
+    }
+  } catch {
+    // ignore
+  }
+  return 'system';
+}
+
+function readInitialThinkingMode(): ThinkingMode {
+  try {
+    const saved = window.localStorage.getItem('ao.thinking.mode');
+    if (saved === 'auto' || saved === 'low' || saved === 'medium' || saved === 'high') {
+      return saved;
+    }
+  } catch {
+    // ignore
+  }
+  return 'auto';
+}
+
+export function resolveTheme(mode: ThemeMode): ResolvedTheme {
+  if (mode === 'light' || mode === 'dark') return mode;
+  try {
+    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+      return 'dark';
+    }
+  } catch {
+    // ignore
+  }
+  return 'light';
+}
+
+export function applyThemeToDocument(resolved: ResolvedTheme): void {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  root.dataset.theme = resolved;
+  root.classList.toggle('dark', resolved === 'dark');
+  root.style.colorScheme = resolved;
+}
+
+const initialThemeMode = readInitialThemeMode();
+const initialResolvedTheme = resolveTheme(initialThemeMode);
+applyThemeToDocument(initialResolvedTheme);
+
+type PtyListener = (chunk: string) => void;
+
+/** PTY 实时流监听器注册表（组件外高频写入不触发 React 全树重渲染） */
+const ptyListeners = new Map<string, Set<PtyListener>>();
+
+/** 单线程 PTY 缓冲区上限（200KB） */
+const MAX_PTY_BUFFER_CHARS = 200_000;
+
+let wsInstance: WebSocket | null = null;
+let wsReconnectTimer: number | null = null;
+let wsHeartbeatTimer: number | null = null;
+let wsAttempt = 0;
+
+/** 选取最活跃的线程作为默认聚焦对象 */
+function pickMostActiveThread(threads: ThreadNode[]): string | null {
+  if (threads.length === 0) return null;
+  const activeStatuses = new Set(['RUNNING', 'DISPATCHING', 'REWORKING', 'REVIEWING']);
+  const active = threads
+    .filter((t) => activeStatuses.has(t.status))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  if (active.length > 0) return active[0].id;
+
+  const pending = threads
+    .filter((t) => t.status === 'PENDING')
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  if (pending.length > 0) return pending[0].id;
+
+  const sorted = [...threads].sort((a, b) => b.updatedAt - a.updatedAt);
+  return sorted[0]?.id ?? null;
+}
+
+/** 从末尾提取单行非空 ANSI 剥离摘要 */
+function extractLatestLine(chunk: string): string | null {
+  const stripped = chunk.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+  const lines = stripped
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return lines.length > 0 ? lines[lines.length - 1] : null;
+}
+
+export interface OfficeStoreState {
+  bootstrapped: boolean;
+  loading: boolean;
+  wsStatus: WsConnectionStatus;
+  errorBanner: string | null;
+
+  activeSession: SessionSummary | null;
+  sessions: SessionSummary[];
+  messages: ChatMessage[];
+  threads: ThreadNode[];
+  agents: AgentInfo[];
+  cliStore: CliStoreItem[];
+  skills: SkillItem[];
+  providers: ProviderConfig[];
+  customAgents: CustomAgentConfig[];
+  memories: ProjectMemory[];
+  workspacePath: string;
+
+  /** 选中的线程 ID */
+  selectedThreadId: string | null;
+  /** 工作台当前展示的轮次范围：'latest' 最新一轮 / 'all' 全部历史 / 指定 runId */
+  selectedRunId: string | 'latest' | 'all';
+  /** 是否由用户手动锁定了线程（避免运行中自动抢焦点） */
+  manualThreadLock: boolean;
+  /** 浮窗内部视图模式（2D 拓扑 / 3D 办公室 / 完整办公列表 / 分屏） */
+  viewMode: ViewMode;
+  /** 工作台/办公室浮窗开关及最大化状态 */
+  stageFloatOpen: boolean;
+  stageFloatMaximized: boolean;
+  /** 外观主题模式（跟随系统 / 浅色 / 深色） */
+  themeMode: ThemeMode;
+  /** 当前实际解析后的亮度主题 */
+  resolvedTheme: ResolvedTheme;
+  /** 3D 办公室场景主题（11 种 Magpie 场景） */
+  officeSceneTheme: MagpieSceneId;
+  /** 3D 办公室画质等级 */
+  officeSceneQuality: MagpieQuality;
+  /** 上方舞台高度模式 */
+  stageHeightMode: StageHeightMode;
+  /** 拖拽调整后的自定义舞台高度（px），为 null 时使用预设档位 */
+  stageCustomHeightPx: number | null;
+  /** 右侧停靠监视栏开关、宽度与当前 Tab */
+  inspectorOpen: boolean;
+  inspectorWidthPx: number;
+  inspectorTab: InspectorTab;
+  /** 全局 ⌘K 快捷指令面板开关 */
+  commandPaletteOpen: boolean;
+  /** 历史会话与记忆抽屉 */
+  historyDrawerOpen: boolean;
+  /** 设置弹窗开关与当前页签 */
+  settingsModalOpen: boolean;
+  settingsTab: SettingsTab;
+  /** 当前预览的附件 */
+  previewAttachment: Attachment | null;
+  /** 全局/输入框思考强度调度模式：自适应或手动锁定档位 */
+  thinkingMode: ThinkingMode;
+  /** 左侧空间工具栏是否处于展开状态 */
+  leftRailExpanded: boolean;
+  /** 成本感知分层模型路由策略与候选池摘要 */
+  routingPolicy: ModelRoutingPolicy;
+  routingPool: RoutingPoolSummary | null;
+  /** 本地智能代理 / 中转程序扫描快照 */
+  localRelaySnapshot: LocalRelaySnapshot | null;
+  scanningLocalRelays: boolean;
+  /** 是否正在重新扫描本机 CLI */
+  scanningAgents: boolean;
+  /** 是否正在刷新各智能体模型额度 */
+  refreshingQuotas: boolean;
+  /** CLI 安装终端日志缓存 */
+  cliInstallLogs: Record<string, string>;
+  /** 各线程 PTY 输出累积缓冲 */
+  ptyBuffers: Record<string, string>;
+  /** 待插入输入框的 @Agent 快捷内容 */
+  pendingMentionInsert: string | null;
+
+  // 核心初始化与连接
+  bootstrap: () => Promise<void>;
+  connectWs: () => void;
+  sendWsEvent: (event: WsClientEvent) => void;
+  subscribePty: (threadId: string, listener: PtyListener) => () => void;
+  clearError: () => void;
+  setError: (msg: string) => void;
+
+  // 视图与界面交互状态
+  setViewMode: (mode: ViewMode) => void;
+  openStageFloat: (mode?: ViewMode) => void;
+  toggleStageFloat: (mode: ViewMode) => void;
+  closeStageFloat: () => void;
+  toggleStageFloatMaximized: () => void;
+  setThemeMode: (mode: ThemeMode) => void;
+  syncSystemTheme: () => void;
+  setOfficeSceneTheme: (theme: MagpieSceneId) => void;
+  setOfficeSceneQuality: (quality: MagpieQuality) => void;
+  setStageHeightMode: (mode: StageHeightMode) => void;
+  setStageCustomHeightPx: (px: number | null) => void;
+  setInspectorOpen: (open: boolean) => void;
+  setInspectorWidthPx: (px: number) => void;
+  setInspectorTab: (tab: InspectorTab) => void;
+  toggleInspector: () => void;
+  setCommandPaletteOpen: (open: boolean) => void;
+  toggleCommandPalette: () => void;
+  setHistoryDrawerOpen: (open: boolean) => void;
+  openSettings: (tab?: SettingsTab) => void;
+  closeSettings: () => void;
+  setSettingsTab: (tab: SettingsTab) => void;
+  setPreviewAttachment: (att: Attachment | null) => void;
+  setThinkingMode: (mode: ThinkingMode) => void;
+  setLeftRailExpanded: (expanded: boolean) => void;
+  toggleLeftRail: () => void;
+  selectThread: (
+    threadId: string | null,
+    manual?: boolean,
+    openInspector?: boolean,
+    targetTab?: InspectorTab,
+  ) => void;
+  setSelectedRunId: (runId: string | 'latest' | 'all') => void;
+  requestInsertMention: (agentName: string) => void;
+  consumePendingMention: () => void;
+
+  // 会话与协同指令动作
+  createSession: (payload?: CreateSessionRequest) => Promise<void>;
+  switchSession: (sessionId: string) => Promise<void>;
+  updateActiveSession: (payload: UpdateSessionRequest) => Promise<void>;
+  deleteSession: (sessionId: string) => Promise<void>;
+  sendMessage: (payload: SendMessageRequest) => Promise<void>;
+  uploadAttachment: (file: File) => Promise<Attachment>;
+  approvePlan: (planId: string, messageId?: string, editedTasks?: ProposedTask[]) => Promise<void>;
+  revisePlan: (planId: string, feedback: string, messageId?: string) => Promise<void>;
+  cancelPlan: (planId: string, messageId?: string, reason?: string) => Promise<void>;
+  stopAll: () => Promise<void>;
+  interveneThread: (threadId: string, payload: InterveneThreadRequest) => Promise<void>;
+
+  // 系统管理动作（扫描、刷新额度、CLI 安装、Skill、Provider、自定义成员、记忆）
+  scanAgents: () => Promise<void>;
+  refreshAgentQuotas: () => Promise<void>;
+  installCli: (cliId: string) => Promise<void>;
+  upsertSkill: (payload: UpsertSkillRequest) => Promise<SkillItem>;
+  deleteSkill: (skillId: string) => Promise<void>;
+  importSkill: (payload: ImportSkillRequest) => Promise<SkillItem>;
+  upsertProvider: (payload: UpsertProviderRequest) => Promise<void>;
+  deleteProvider: (providerId: string) => Promise<void>;
+  upsertCustomAgent: (payload: CreateCustomAgentRequest) => Promise<void>;
+  deleteCustomAgent: (agentId: string) => Promise<void>;
+  deleteMemory: (memoryId: string) => Promise<void>;
+  refreshRoutingPolicy: () => Promise<void>;
+  updateRoutingPolicy: (patch: UpdateModelRoutingPolicyRequest) => Promise<ModelRoutingPolicy>;
+  simulateRoutingPolicy: (override?: UpdateModelRoutingPolicyRequest) => Promise<{
+    report: RoutingSimulationReport;
+    policy: ModelRoutingPolicy;
+    pool: RoutingPoolSummary;
+  }>;
+  refreshLocalRelays: (forceScan?: boolean) => Promise<LocalRelaySnapshot | null>;
+  importLocalRelay: (payload: ImportLocalRelayRequest) => Promise<void>;
+  setCliModelOverride: (agentId: string, modelId: string | null) => Promise<void>;
+  handleWsEvent: (event: WsServerEvent) => void;
+}
+
+/** 从 SessionDetail 应用至 store 切片 */
+function applySessionDetail(
+  detail: SessionDetail,
+  prevBuffers: Record<string, string>,
+): {
+  activeSession: SessionSummary;
+  messages: ChatMessage[];
+  threads: ThreadNode[];
+  memories: ProjectMemory[];
+  selectedThreadId: string | null;
+  ptyBuffers: Record<string, string>;
+} {
+  const nextBuffers = { ...prevBuffers };
+  for (const t of detail.threads) {
+    if (t.logSnapshot && (!nextBuffers[t.id] || t.logSnapshot.length >= nextBuffers[t.id].length)) {
+      nextBuffers[t.id] = t.logSnapshot.slice(-MAX_PTY_BUFFER_CHARS);
+    }
+  }
+  return {
+    activeSession: detail.session,
+    messages: detail.messages,
+    threads: detail.threads,
+    memories: detail.memories,
+    selectedThreadId: pickMostActiveThread(detail.threads),
+    ptyBuffers: nextBuffers,
+  };
+}
+
+export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
+  bootstrapped: false,
+  loading: false,
+  wsStatus: 'disconnected',
+  errorBanner: null,
+
+  activeSession: null,
+  sessions: [],
+  messages: [],
+  threads: [],
+  agents: [],
+  cliStore: [],
+  skills: [],
+  providers: [],
+  customAgents: [],
+  memories: [],
+  workspacePath: '',
+
+  selectedThreadId: null,
+  selectedRunId: 'latest',
+  manualThreadLock: false,
+  viewMode: '2d',
+  stageFloatOpen: false,
+  stageFloatMaximized: false,
+  themeMode: initialThemeMode,
+  resolvedTheme: initialResolvedTheme,
+  officeSceneTheme: readInitialSceneTheme(),
+  officeSceneQuality: readInitialSceneQuality(),
+  stageHeightMode: 'standard',
+  stageCustomHeightPx: null,
+  inspectorOpen: false,
+  inspectorWidthPx: 460,
+  inspectorTab: 'terminal',
+  commandPaletteOpen: false,
+  historyDrawerOpen: false,
+  settingsModalOpen: false,
+  settingsTab: 'providers',
+  previewAttachment: null,
+  thinkingMode: readInitialThinkingMode(),
+  leftRailExpanded: readInitialLeftRailExpanded(),
+  routingPolicy: readInitialRoutingPolicy(),
+  routingPool: null,
+  localRelaySnapshot: null,
+  scanningLocalRelays: false,
+  scanningAgents: false,
+  refreshingQuotas: false,
+  cliInstallLogs: {},
+  ptyBuffers: {},
+  pendingMentionInsert: null,
+
+  clearError: () => set({ errorBanner: null }),
+  setError: (msg) => set({ errorBanner: msg }),
+
+  bootstrap: async () => {
+    set({ loading: true, errorBanner: null });
+    try {
+      const data = await apiClient.bootstrap();
+      const sessionPatch = applySessionDetail(data.activeSession, get().ptyBuffers);
+      const nextPolicy = data.routingPolicy ?? get().routingPolicy;
+      const nextPool =
+        data.routingPool ??
+        summarizeRoutingPool({
+          supervisorAgentId: data.activeSession.session.supervisorAgentId,
+          agents: data.agents,
+          providers: data.providers,
+          policy: nextPolicy,
+        });
+      if (data.routingPolicy) {
+        saveLocalRoutingPolicy(data.routingPolicy);
+      }
+      set({
+        bootstrapped: true,
+        loading: false,
+        sessions: data.sessions,
+        agents: data.agents,
+        cliStore: data.cliStore,
+        skills: data.skills,
+        providers: data.providers,
+        customAgents: data.customAgents,
+        workspacePath: data.workspacePath || data.activeSession.session.workspacePath,
+        routingPolicy: nextPolicy,
+        routingPool: nextPool,
+        manualThreadLock: false,
+        ...sessionPatch,
+      });
+
+      // 确保连接 WS 并订阅当前会话
+      get().connectWs();
+      get().sendWsEvent({
+        type: 'SUBSCRIBE_SESSION',
+        sessionId: data.activeSession.session.id,
+      });
+    } catch (err) {
+      set({
+        loading: false,
+        errorBanner: err instanceof Error ? err.message : '初始化调度内核失败',
+      });
+    }
+  },
+
+  connectWs: () => {
+    if (
+      wsInstance &&
+      (wsInstance.readyState === WebSocket.OPEN || wsInstance.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+
+    if (wsReconnectTimer !== null) {
+      window.clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${protocol}//${window.location.host}/ws`;
+    set({ wsStatus: 'connecting' });
+
+    const ws = new WebSocket(wsUrl);
+    wsInstance = ws;
+
+    ws.onopen = () => {
+      wsAttempt = 0;
+      set({ wsStatus: 'connected' });
+      const activeId = get().activeSession?.id;
+      if (activeId) {
+        ws.send(JSON.stringify({ type: 'SUBSCRIBE_SESSION', sessionId: activeId }));
+      }
+      if (wsHeartbeatTimer !== null) {
+        window.clearInterval(wsHeartbeatTimer);
+      }
+      wsHeartbeatTimer = window.setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          const sid = get().activeSession?.id;
+          if (sid) {
+            ws.send(JSON.stringify({ type: 'SUBSCRIBE_SESSION', sessionId: sid }));
+          }
+        }
+      }, 25_000);
+    };
+
+    ws.onmessage = (evt) => {
+      try {
+        const parsed = JSON.parse(String(evt.data)) as WsServerEvent;
+        get().handleWsEvent(parsed);
+      } catch {
+        // 忽略非 JSON 心跳或格式异常帧
+      }
+    };
+
+    ws.onclose = () => {
+      if (wsHeartbeatTimer !== null) {
+        window.clearInterval(wsHeartbeatTimer);
+        wsHeartbeatTimer = null;
+      }
+      set({ wsStatus: 'disconnected' });
+      wsInstance = null;
+      const delay = Math.min(5000, 1000 * Math.pow(1.5, wsAttempt));
+      wsAttempt += 1;
+      wsReconnectTimer = window.setTimeout(() => {
+        get().connectWs();
+      }, delay);
+    };
+
+    ws.onerror = () => {
+      ws.close();
+    };
+  },
+
+  sendWsEvent: (event) => {
+    if (wsInstance && wsInstance.readyState === WebSocket.OPEN) {
+      wsInstance.send(JSON.stringify(event));
+    }
+  },
+
+  subscribePty: (threadId, listener) => {
+    let setForThread = ptyListeners.get(threadId);
+    if (!setForThread) {
+      setForThread = new Set();
+      ptyListeners.set(threadId, setForThread);
+    }
+    setForThread.add(listener);
+    return () => {
+      const current = ptyListeners.get(threadId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) {
+        ptyListeners.delete(threadId);
+      }
+    };
+  },
+
+  handleWsEvent: (event) => {
+    const state = get();
+    switch (event.type) {
+      case 'SESSION_UPDATED': {
+        const updated = event.session;
+        const exists = state.sessions.some((s) => s.id === updated.id);
+        const sessions = exists
+          ? state.sessions.map((s) => (s.id === updated.id ? updated : s))
+          : [updated, ...state.sessions];
+        const isCurrent = state.activeSession?.id === updated.id;
+        set({
+          sessions,
+          activeSession: isCurrent ? updated : state.activeSession,
+          workspacePath: isCurrent ? updated.workspacePath : state.workspacePath,
+        });
+        break;
+      }
+
+      case 'MESSAGE_ADDED': {
+        if (event.message.sessionId !== state.activeSession?.id) break;
+        if (state.messages.some((m) => m.id === event.message.id)) break;
+        set({ messages: [...state.messages, event.message] });
+        break;
+      }
+
+      case 'MESSAGE_UPDATED': {
+        if (event.message.sessionId !== state.activeSession?.id) break;
+        const exists = state.messages.some((m) => m.id === event.message.id);
+        const messages = exists
+          ? state.messages.map((m) => (m.id === event.message.id ? event.message : m))
+          : [...state.messages, event.message];
+        set({ messages });
+        break;
+      }
+
+      case 'THREAD_UPDATED': {
+        const incoming = event.thread;
+        if (incoming.sessionId !== state.activeSession?.id) break;
+        const prevThread = state.threads.find((t) => t.id === incoming.id);
+        const exists = Boolean(prevThread);
+        const threads = exists
+          ? state.threads.map((t) => (t.id === incoming.id ? incoming : t))
+          : [...state.threads, incoming];
+
+        const nextBuffers = { ...state.ptyBuffers };
+        const prevBuf = nextBuffers[incoming.id] ?? '';
+        if (incoming.logSnapshot && incoming.logSnapshot.length > prevBuf.length) {
+          const delta = incoming.logSnapshot.startsWith(prevBuf)
+            ? incoming.logSnapshot.slice(prevBuf.length)
+            : '';
+          nextBuffers[incoming.id] = incoming.logSnapshot.slice(-MAX_PTY_BUFFER_CHARS);
+          if (delta) {
+            const listeners = ptyListeners.get(incoming.id);
+            if (listeners) {
+              listeners.forEach((fn) => fn(delta));
+            }
+          }
+        }
+
+        const isActiveStatus =
+          incoming.status === 'DISPATCHING' ||
+          incoming.status === 'RUNNING' ||
+          incoming.status === 'REVIEWING' ||
+          incoming.status === 'REWORKING';
+        const isNewlyCreatedActive = !exists && isActiveStatus;
+        const justStartedRunning =
+          exists &&
+          prevThread?.status !== incoming.status &&
+          (incoming.status === 'DISPATCHING' || incoming.status === 'RUNNING');
+
+        // 新任务开始执行时：自动解锁焦点、展开右侧实时终端监视器并切回最新轮次
+        let nextSelected = state.selectedThreadId;
+        let nextManualLock = state.manualThreadLock;
+        let nextInspectorOpen = state.inspectorOpen;
+        let nextInspectorTab = state.inspectorTab;
+        let nextSelectedRunId = state.selectedRunId;
+
+        if (isNewlyCreatedActive || justStartedRunning) {
+          nextSelected = incoming.id;
+          nextManualLock = false;
+          nextInspectorOpen = true;
+          nextInspectorTab = 'terminal';
+          nextSelectedRunId = 'latest';
+        } else if (!state.manualThreadLock || !nextSelected) {
+          nextSelected = pickMostActiveThread(threads);
+        } else {
+          const currentSelected = threads.find((t) => t.id === nextSelected);
+          if (!currentSelected) {
+            nextSelected = pickMostActiveThread(threads);
+          }
+        }
+
+        set({
+          threads,
+          ptyBuffers: nextBuffers,
+          selectedThreadId: nextSelected,
+          manualThreadLock: nextManualLock,
+          inspectorOpen: nextInspectorOpen,
+          inspectorTab: nextInspectorTab,
+          selectedRunId: nextSelectedRunId,
+        });
+        break;
+      }
+
+      case 'PTY_DATA': {
+        const { threadId, data } = event;
+        // 推送给已挂载的 xterm 实例
+        const listeners = ptyListeners.get(threadId);
+        if (listeners) {
+          listeners.forEach((fn) => fn(data));
+        }
+
+        // 追加至持久化实时缓冲区并更新单行预览
+        const prev = state.ptyBuffers[threadId] ?? '';
+        const merged = (prev + data).slice(-MAX_PTY_BUFFER_CHARS);
+        const latest = extractLatestLine(data);
+
+        set({
+          ptyBuffers: {
+            ...state.ptyBuffers,
+            [threadId]: merged,
+          },
+          threads: latest
+            ? state.threads.map((t) => (t.id === threadId ? { ...t, latestLine: latest } : t))
+            : state.threads,
+        });
+        break;
+      }
+
+      case 'CLI_INSTALL_PROGRESS': {
+        const p = event.payload;
+        set({
+          cliStore: state.cliStore.map((item) =>
+            item.id === p.cliId
+              ? {
+                  ...item,
+                  installing: p.status === 'STARTING' || p.status === 'INSTALLING',
+                  installProgress: p.progress,
+                  installed: p.status === 'COMPLETED' ? true : item.installed,
+                  executablePath: p.executablePath ?? item.executablePath,
+                }
+              : item,
+          ),
+          cliInstallLogs: {
+            ...state.cliInstallLogs,
+            [p.cliId]: p.error ? `错误: ${p.error}` : p.logLine,
+          },
+        });
+        break;
+      }
+
+      case 'AGENTS_UPDATED': {
+        set({
+          agents: event.agents,
+          cliStore: event.cliStore,
+        });
+        break;
+      }
+
+      case 'MEMORY_ADDED': {
+        const mem = event.memory;
+        const exists = state.memories.some((m) => m.id === mem.id);
+        const memories = exists
+          ? state.memories.map((m) => (m.id === mem.id ? mem : m))
+          : [mem, ...state.memories];
+        set({ memories });
+        break;
+      }
+
+      case 'SKILLS_UPDATED': {
+        set({ skills: event.skills });
+        break;
+      }
+
+      case 'PROVIDERS_UPDATED': {
+        const nextPool = summarizeRoutingPool({
+          supervisorAgentId: state.activeSession?.supervisorAgentId ?? 'claude',
+          agents: state.agents,
+          providers: event.providers,
+          policy: state.routingPolicy,
+        });
+        set({
+          providers: event.providers,
+          customAgents: event.customAgents,
+          routingPool: nextPool,
+        });
+        break;
+      }
+
+      case 'ROUTING_POLICY_UPDATED': {
+        saveLocalRoutingPolicy(event.policy);
+        set({
+          routingPolicy: event.policy,
+          routingPool: event.pool,
+        });
+        break;
+      }
+
+      case 'ERROR': {
+        set({ errorBanner: event.message });
+        break;
+      }
+    }
+  },
+
+  setViewMode: (viewMode) => set({ viewMode }),
+  openStageFloat: (mode) =>
+    set((s) => ({
+      stageFloatOpen: true,
+      viewMode: mode ?? s.viewMode,
+    })),
+  toggleStageFloat: (mode) =>
+    set((s) => {
+      if (s.stageFloatOpen && s.viewMode === mode) {
+        return { stageFloatOpen: false };
+      }
+      return { stageFloatOpen: true, viewMode: mode };
+    }),
+  closeStageFloat: () => set({ stageFloatOpen: false }),
+  toggleStageFloatMaximized: () =>
+    set((s) => ({ stageFloatMaximized: !s.stageFloatMaximized })),
+  setThemeMode: (themeMode) => {
+    try {
+      window.localStorage.setItem('ao.theme.mode', themeMode);
+    } catch {
+      // ignore
+    }
+    const resolvedTheme = resolveTheme(themeMode);
+    applyThemeToDocument(resolvedTheme);
+    set({ themeMode, resolvedTheme });
+  },
+  syncSystemTheme: () => {
+    const mode = get().themeMode;
+    const resolvedTheme = resolveTheme(mode);
+    applyThemeToDocument(resolvedTheme);
+    if (resolvedTheme !== get().resolvedTheme) {
+      set({ resolvedTheme });
+    }
+  },
+  setOfficeSceneTheme: (officeSceneTheme) => {
+    try {
+      window.localStorage.setItem('ao.scene3d.theme', officeSceneTheme);
+    } catch {
+      // ignore
+    }
+    set({ officeSceneTheme });
+  },
+  setOfficeSceneQuality: (officeSceneQuality) => {
+    try {
+      window.localStorage.setItem('ao.scene3d.quality', officeSceneQuality);
+    } catch {
+      // ignore
+    }
+    set({ officeSceneQuality });
+  },
+  setStageHeightMode: (stageHeightMode) =>
+    set({ stageHeightMode, stageCustomHeightPx: null }),
+  setStageCustomHeightPx: (stageCustomHeightPx) => set({ stageCustomHeightPx }),
+  setInspectorOpen: (inspectorOpen) => set({ inspectorOpen }),
+  setInspectorWidthPx: (inspectorWidthPx) =>
+    set({ inspectorWidthPx: Math.min(620, Math.max(360, Math.round(inspectorWidthPx))) }),
+  setInspectorTab: (inspectorTab) => set({ inspectorTab }),
+  toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
+  setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
+  toggleCommandPalette: () => set((s) => ({ commandPaletteOpen: !s.commandPaletteOpen })),
+  setHistoryDrawerOpen: (historyDrawerOpen) => set({ historyDrawerOpen }),
+  openSettings: (tab) =>
+    set((s) => ({
+      settingsModalOpen: true,
+      settingsTab: tab ?? s.settingsTab,
+    })),
+  closeSettings: () => set({ settingsModalOpen: false }),
+  setSettingsTab: (settingsTab) => set({ settingsTab }),
+  setPreviewAttachment: (previewAttachment) => set({ previewAttachment }),
+  setThinkingMode: (thinkingMode) => {
+    try {
+      window.localStorage.setItem('ao.thinking.mode', thinkingMode);
+    } catch {
+      // ignore
+    }
+    set({ thinkingMode });
+  },
+  setLeftRailExpanded: (leftRailExpanded) => {
+    try {
+      window.localStorage.setItem('ao.leftRail.expanded', String(leftRailExpanded));
+    } catch {
+      // ignore
+    }
+    set({ leftRailExpanded });
+  },
+  toggleLeftRail: () => {
+    const next = !get().leftRailExpanded;
+    try {
+      window.localStorage.setItem('ao.leftRail.expanded', String(next));
+    } catch {
+      // ignore
+    }
+    set({ leftRailExpanded: next });
+  },
+
+  selectThread: (threadId, manual = true, openInspector = true, targetTab) =>
+    set((s) => ({
+      selectedThreadId: threadId,
+      manualThreadLock: manual && threadId !== null,
+      inspectorOpen: threadId !== null && openInspector ? true : s.inspectorOpen,
+      inspectorTab:
+        targetTab ?? (threadId !== s.selectedThreadId ? 'terminal' : s.inspectorTab),
+    })),
+
+  setSelectedRunId: (selectedRunId) => set({ selectedRunId }),
+
+  requestInsertMention: (agentName) => set({ pendingMentionInsert: agentName }),
+  consumePendingMention: () => set({ pendingMentionInsert: null }),
+
+  createSession: async (payload = {}) => {
+    try {
+      const res = await apiClient.createSession({
+        workspacePath: get().workspacePath || undefined,
+        supervisorAgentId: get().activeSession?.supervisorAgentId,
+        requirePlanApproval: get().activeSession?.requirePlanApproval ?? true,
+        ...payload,
+      });
+
+      let detail: SessionDetail;
+      if ('messages' in res) {
+        detail = res;
+      } else {
+        detail = await apiClient.getSession(res.session.id);
+      }
+
+      const sessions = [
+        detail.session,
+        ...get().sessions.filter((s) => s.id !== detail.session.id),
+      ];
+      const patch = applySessionDetail(detail, get().ptyBuffers);
+      set({
+        sessions,
+        manualThreadLock: false,
+        selectedRunId: 'latest',
+        historyDrawerOpen: false,
+        ...patch,
+      });
+      get().sendWsEvent({ type: 'SUBSCRIBE_SESSION', sessionId: detail.session.id });
+    } catch (err) {
+      set({ errorBanner: err instanceof Error ? err.message : '新建会话失败' });
+    }
+  },
+
+  switchSession: async (sessionId) => {
+    try {
+      const detail = await apiClient.getSession(sessionId);
+      const patch = applySessionDetail(detail, get().ptyBuffers);
+      set({
+        manualThreadLock: false,
+        selectedRunId: 'latest',
+        historyDrawerOpen: false,
+        workspacePath: detail.session.workspacePath,
+        ...patch,
+      });
+      get().sendWsEvent({ type: 'SUBSCRIBE_SESSION', sessionId });
+    } catch (err) {
+      set({ errorBanner: err instanceof Error ? err.message : '切换会话失败' });
+    }
+  },
+
+  updateActiveSession: async (payload) => {
+    const active = get().activeSession;
+    if (!active) return;
+    try {
+      const updated = await apiClient.updateSession(active.id, payload);
+      set((s) => ({
+        activeSession: updated,
+        sessions: s.sessions.map((item) => (item.id === updated.id ? updated : item)),
+      }));
+    } catch (err) {
+      set({ errorBanner: err instanceof Error ? err.message : '更新会话配置失败' });
+    }
+  },
+
+  deleteSession: async (sessionId) => {
+    try {
+      await apiClient.deleteSession(sessionId);
+      const remaining = get().sessions.filter((s) => s.id !== sessionId);
+      set({ sessions: remaining });
+      if (get().activeSession?.id === sessionId) {
+        if (remaining.length > 0) {
+          await get().switchSession(remaining[0].id);
+        } else {
+          await get().createSession();
+        }
+      }
+    } catch (err) {
+      set({ errorBanner: err instanceof Error ? err.message : '删除会话失败' });
+    }
+  },
+
+  sendMessage: async (payload) => {
+    const active = get().activeSession;
+    if (!active) return;
+    set({ manualThreadLock: false, selectedRunId: 'latest' });
+    try {
+      await apiClient.sendMessage(active.id, {
+        ...payload,
+        thinkingMode: payload.thinkingMode ?? get().thinkingMode,
+      });
+    } catch (err) {
+      set({ errorBanner: err instanceof Error ? err.message : '发送指令失败' });
+      throw err;
+    }
+  },
+
+  uploadAttachment: async (file) => {
+    const active = get().activeSession;
+    if (!active) throw new Error('当前无激活会话');
+    const res = await apiClient.uploadAttachment(active.id, file);
+    return res.attachment;
+  },
+
+  approvePlan: async (planId, messageId, editedTasks) => {
+    const active = get().activeSession;
+    if (!active) return;
+    set({ manualThreadLock: false, selectedRunId: 'latest' });
+    try {
+      await apiClient.approvePlan(active.id, { planId, messageId, editedTasks });
+    } catch (err) {
+      set({ errorBanner: err instanceof Error ? err.message : '确认方案失败' });
+    }
+  },
+
+  revisePlan: async (planId, feedback, messageId) => {
+    const active = get().activeSession;
+    if (!active) return;
+    try {
+      await apiClient.revisePlan(active.id, { planId, feedback, messageId });
+    } catch (err) {
+      set({ errorBanner: err instanceof Error ? err.message : '提交修改意见失败' });
+    }
+  },
+
+  cancelPlan: async (planId, messageId, reason) => {
+    const active = get().activeSession;
+    if (!active) return;
+    try {
+      await apiClient.cancelPlan(active.id, { planId, messageId, reason });
+    } catch (err) {
+      set({ errorBanner: err instanceof Error ? err.message : '取消方案失败' });
+    }
+  },
+
+  stopAll: async () => {
+    const active = get().activeSession;
+    if (!active) return;
+    try {
+      await apiClient.stopAll(active.id);
+    } catch (err) {
+      set({ errorBanner: err instanceof Error ? err.message : '终止任务失败' });
+    }
+  },
+
+  interveneThread: async (threadId, payload) => {
+    try {
+      await apiClient.interveneThread(threadId, payload);
+    } catch (err) {
+      set({ errorBanner: err instanceof Error ? err.message : '线程干预操作失败' });
+    }
+  },
+
+  scanAgents: async () => {
+    set({ scanningAgents: true });
+    try {
+      const res = await apiClient.scanAgents();
+      set({
+        agents: res.agents,
+        cliStore: res.cliStore,
+        scanningAgents: false,
+      });
+    } catch (err) {
+      set({
+        scanningAgents: false,
+        errorBanner: err instanceof Error ? err.message : '扫描本地 CLI 失败',
+      });
+    }
+  },
+
+  refreshAgentQuotas: async () => {
+    if (get().refreshingQuotas) return;
+    set({ refreshingQuotas: true });
+    try {
+      const res = await apiClient.refreshAgentQuotas();
+      if (Array.isArray(res?.agents)) {
+        set({ agents: res.agents, refreshingQuotas: false });
+      } else {
+        const scanRes = await apiClient.scanAgents().catch(() => null);
+        set((s) => ({
+          agents: scanRes ? scanRes.agents : s.agents,
+          cliStore: scanRes ? scanRes.cliStore : s.cliStore,
+          refreshingQuotas: false,
+        }));
+      }
+    } catch {
+      // 兼容旧版未重启动的内核（404 等），降级重新扫描而不弹出错误横幅
+      try {
+        const scanRes = await apiClient.scanAgents();
+        set({
+          agents: scanRes.agents,
+          cliStore: scanRes.cliStore,
+          refreshingQuotas: false,
+        });
+      } catch {
+        set({ refreshingQuotas: false });
+      }
+    }
+  },
+
+  installCli: async (cliId) => {
+    set((s) => ({
+      cliStore: s.cliStore.map((item) =>
+        item.id === cliId ? { ...item, installing: true, installProgress: 2 } : item,
+      ),
+      cliInstallLogs: {
+        ...s.cliInstallLogs,
+        [cliId]: '正在初始化安装终端...',
+      },
+    }));
+    try {
+      await apiClient.installCli(cliId);
+    } catch (err) {
+      set((s) => ({
+        cliStore: s.cliStore.map((item) =>
+          item.id === cliId ? { ...item, installing: false } : item,
+        ),
+        errorBanner: err instanceof Error ? err.message : '启动 CLI 安装失败',
+      }));
+    }
+  },
+
+  upsertSkill: async (payload) => {
+    const saved = await apiClient.upsertSkill(payload);
+    const list = await apiClient.listSkills();
+    set({ skills: list });
+    return saved;
+  },
+
+  deleteSkill: async (skillId) => {
+    await apiClient.deleteSkill(skillId);
+    set((s) => ({ skills: s.skills.filter((sk) => sk.id !== skillId) }));
+  },
+
+  importSkill: async (payload) => {
+    const imported = await apiClient.importSkill(payload);
+    const list = await apiClient.listSkills();
+    set({ skills: list });
+    return imported;
+  },
+
+  upsertProvider: async (payload) => {
+    await apiClient.upsertProvider(payload);
+    const data = await apiClient.listProviders();
+    set({ providers: data.providers, customAgents: data.customAgents });
+  },
+
+  deleteProvider: async (providerId) => {
+    await apiClient.deleteProvider(providerId);
+    const data = await apiClient.listProviders();
+    set({ providers: data.providers, customAgents: data.customAgents });
+  },
+
+  upsertCustomAgent: async (payload) => {
+    await apiClient.upsertCustomAgent(payload);
+    const [provData, scanData] = await Promise.all([
+      apiClient.listProviders(),
+      apiClient.scanAgents().catch(() => null),
+    ]);
+    set((s) => ({
+      providers: provData.providers,
+      customAgents: provData.customAgents,
+      agents: scanData ? scanData.agents : s.agents,
+    }));
+  },
+
+  deleteCustomAgent: async (agentId) => {
+    await apiClient.deleteCustomAgent(agentId);
+    const [provData, scanData] = await Promise.all([
+      apiClient.listProviders(),
+      apiClient.scanAgents().catch(() => null),
+    ]);
+    set((s) => ({
+      providers: provData.providers,
+      customAgents: provData.customAgents,
+      agents: scanData ? scanData.agents : s.agents,
+    }));
+  },
+
+  deleteMemory: async (memoryId) => {
+    await apiClient.deleteMemory(memoryId);
+    set((s) => ({ memories: s.memories.filter((m) => m.id !== memoryId) }));
+  },
+
+  refreshRoutingPolicy: async () => {
+    try {
+      const res = await apiClient.getRoutingPolicy();
+      saveLocalRoutingPolicy(res.policy);
+      set({ routingPolicy: res.policy, routingPool: res.pool });
+    } catch {
+      const s = get();
+      const pool = summarizeRoutingPool({
+        supervisorAgentId: s.activeSession?.supervisorAgentId ?? 'claude',
+        agents: s.agents,
+        providers: s.providers,
+        policy: s.routingPolicy,
+      });
+      set({ routingPool: pool });
+    }
+  },
+
+  updateRoutingPolicy: async (patch) => {
+    const s = get();
+    const localNext: ModelRoutingPolicy = {
+      ...s.routingPolicy,
+      ...patch,
+      updatedAt: Date.now(),
+    };
+    try {
+      const res = await apiClient.updateRoutingPolicy(patch);
+      saveLocalRoutingPolicy(res.policy);
+      set({ routingPolicy: res.policy, routingPool: res.pool });
+      return res.policy;
+    } catch {
+      // 兼容旧版未重启后端：同步持久化到本地并即时刷新候选池视图
+      saveLocalRoutingPolicy(localNext);
+      const pool = summarizeRoutingPool({
+        supervisorAgentId: s.activeSession?.supervisorAgentId ?? 'claude',
+        agents: s.agents,
+        providers: s.providers,
+        policy: localNext,
+      });
+      set({ routingPolicy: localNext, routingPool: pool });
+      return localNext;
+    }
+  },
+
+  simulateRoutingPolicy: async (override) => {
+    try {
+      return await apiClient.simulateRoutingPolicy(
+        override ? { policy: override } : undefined,
+      );
+    } catch {
+      const s = get();
+      const effective: ModelRoutingPolicy = override
+        ? { ...s.routingPolicy, ...override, updatedAt: Date.now() }
+        : s.routingPolicy;
+      const supervisorId = s.activeSession?.supervisorAgentId ?? 'claude';
+      const pool = summarizeRoutingPool({
+        supervisorAgentId: supervisorId,
+        agents: s.agents,
+        providers: s.providers,
+        policy: effective,
+      });
+      const report = simulateWorkerRoutingCascade({
+        supervisorAgentId: supervisorId,
+        agents: s.agents,
+        providers: s.providers,
+        policy: effective,
+      });
+      return { report, policy: effective, pool };
+    }
+  },
+
+  refreshLocalRelays: async (forceScan = false) => {
+    set({ scanningLocalRelays: true });
+    try {
+      const snapshot = forceScan
+        ? await apiClient.scanLocalRelays()
+        : await apiClient.getLocalRelays();
+      set({ localRelaySnapshot: snapshot, scanningLocalRelays: false });
+      return snapshot;
+    } catch (err) {
+      set({
+        scanningLocalRelays: false,
+        errorBanner: err instanceof Error ? err.message : '扫描本地中转程序失败',
+      });
+      return null;
+    }
+  },
+
+  importLocalRelay: async (payload) => {
+    const res = await apiClient.importLocalRelay(payload);
+    saveLocalRoutingPolicy(res.routingPolicy);
+    set({
+      providers: res.providers,
+      routingPolicy: res.routingPolicy,
+      routingPool: res.routingPool,
+      localRelaySnapshot: res.snapshot,
+    });
+  },
+
+  setCliModelOverride: async (agentId, modelId) => {
+    const res = await apiClient.setCliModelOverride({ agentId, modelId });
+    set({
+      agents: res.agents,
+      routingPool: res.pool,
+      localRelaySnapshot: res.snapshot,
+    });
+  },
+}));

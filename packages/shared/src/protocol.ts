@@ -1,0 +1,574 @@
+import type { ThinkingLevel, ThinkingMode } from './complexity.js';
+import type {
+  ManualFallbackModel,
+  ModelRouteDecision,
+  ModelRoutingPolicy,
+  ModelTier,
+  RouteStage,
+  RoutingPoolSummary,
+} from './model-routing.js';
+import type {
+  AgentInfo,
+  AgentModelQuota,
+  Attachment,
+  CliInstallProgress,
+  CliStoreItem,
+  CustomAgentConfig,
+  PlanStatus,
+  ProjectMemory,
+  ProviderConfig,
+  ProviderType,
+  SessionSummary,
+  SkillItem,
+} from './store-types.js';
+
+export type { PlanStatus };
+
+/**
+ * 调度内核默认监听端口
+ */
+export const DEFAULT_KERNEL_PORT = 3001 as const;
+
+/**
+ * 群聊时间轴消息类型
+ */
+export type MessageType =
+  | 'USER_TEXT'
+  | 'SUPERVISOR_PLAN'
+  | 'PLAN_APPROVAL_CARD'
+  | 'THREAD_CARD'
+  | 'EXECUTION_FEEDBACK'
+  | 'SYSTEM_EVENT';
+
+/**
+ * 主控在执行方案中拆解出的拟派发子任务
+ */
+export interface ProposedTask {
+  /** 拟派发任务 ID */
+  id: string;
+  /** 目标执行智能体 ID */
+  agentId: string;
+  /** 目标执行智能体展示名 */
+  agentName?: string;
+  /** 子任务标题 */
+  title: string;
+  /** 详细执行规范（Execution Spec） */
+  executionSpec: string;
+  /** 预期改动的文件路径列表 */
+  targetFiles: string[];
+  /** 建议执行顺序 */
+  estimatedOrder?: number;
+}
+
+/**
+ * 两阶段方案审批卡片载荷
+ */
+export interface PlanPayload {
+  /** 方案唯一标识 */
+  planId: string;
+  /** 方案当前审批状态 */
+  status: 'PENDING' | 'APPROVED' | 'REVISION_REQUESTED' | 'CANCELLED';
+  /** 本次规划匹配挂载的 Skill 名称 */
+  skillName?: string;
+  /** 完善后的 Markdown 技术执行方案书 */
+  planMarkdown: string;
+  /** 拆解后的子任务清单 */
+  proposedTasks: ProposedTask[];
+  /** 已修订次数 */
+  revisionCount: number;
+  /** 用户提出过的修改意见历史 */
+  feedbackHistory?: string[];
+  /** 自适应或手动匹配的思考强度档位 */
+  thinkingLevel?: ThinkingLevel;
+  /** 用户指定的思考调度模式 */
+  thinkingMode?: ThinkingMode;
+  /** 复杂度评分（0-100） */
+  complexityScore?: number;
+  /** 思考档位匹配依据 */
+  thinkingReason?: string;
+  /** 主控本次采用的最强思考模型路由决策 */
+  routingDecision?: ModelRouteDecision;
+  /** 子 Agent 优先路由预览决策（免费 -> 便宜 -> 手工兜底） */
+  workerRoutePreview?: ModelRouteDecision;
+}
+
+/**
+ * 群聊时间轴单条消息实体
+ */
+export interface ChatMessage {
+  /** 消息唯一标识 */
+  id: string;
+  /** 所属会话 ID */
+  sessionId: string;
+  /** 发送者 ID（'user' / 'system' / agentId） */
+  senderId: string;
+  /** 发送者展示名称 */
+  senderName?: string;
+  /** 消息类型 */
+  type: MessageType;
+  /** 消息正文内容 */
+  content: string;
+  /** 消息携带的多模态附件列表 */
+  attachments: Attachment[];
+  /** 关联命中的 Skill 名称 */
+  skillUsed?: string;
+  /** 方案审批卡片数据（仅 PLAN_APPROVAL_CARD / SUPERVISOR_PLAN） */
+  planPayload?: PlanPayload;
+  /** 关联的工作流线程节点 ID（仅 THREAD_CARD） */
+  linkedThreadId?: string;
+  /** 消息时间戳（毫秒） */
+  timestamp: number;
+}
+
+/**
+ * 子智能体线程运行状态
+ */
+export type ThreadStatus =
+  | 'PENDING'
+  | 'DISPATCHING'
+  | 'RUNNING'
+  | 'REVIEWING'
+  | 'REWORKING'
+  | 'DONE'
+  | 'FAILED';
+
+/**
+ * 单文件 Git Diff 统计与补丁内容
+ */
+export interface FileDiffEntry {
+  /** 相对工作区的文件路径 */
+  path: string;
+  /** 新增行数 */
+  additions: number;
+  /** 删除行数 */
+  deletions: number;
+  /** 文件变更状态 */
+  status: 'added' | 'modified' | 'deleted';
+  /** Unified Diff 文本内容 */
+  diff: string;
+}
+
+/**
+ * 子任务执行完成后的验收回执
+ */
+export interface ExecutionReceipt {
+  /** 验收结论 */
+  status: 'PASSED' | 'FAILED' | 'NEEDS_REWORK';
+  /** 总耗时（毫秒） */
+  durationMs: number;
+  /** 改动文件总数 */
+  filesChanged: number;
+  /** 总新增行数 */
+  additions: number;
+  /** 总删除行数 */
+  deletions: number;
+  /** 验收总结说明 */
+  summary: string;
+  /** 清洗 ANSI 与系统噪音后的真实输出摘录 */
+  outputExcerpt?: string;
+  /** 自动测试命令输出 */
+  testOutput?: string;
+  /** 逐文件 Diff 明细 */
+  files: FileDiffEntry[];
+  /** 验收完成时间戳（毫秒） */
+  verifiedAt: number;
+}
+
+/**
+ * 2D 拓扑流与 3D 办公室共享的子任务线程节点
+ */
+export interface ThreadNode {
+  /** 线程唯一标识 */
+  id: string;
+  /** 所属会话 ID */
+  sessionId: string;
+  /** 所属任务派发轮次 ID（用于按轮次分组展示） */
+  runId?: string;
+  /** 负责执行的智能体 ID */
+  agentId: string;
+  /** 负责执行的智能体展示名 */
+  agentName: string;
+  /** 本线程实际使用的底层模型 ID */
+  modelId?: string;
+  /** 本线程关联的模型额度快照 */
+  quota?: AgentModelQuota;
+  /** 本线程动态调度的思考强度档位 */
+  thinkingLevel?: ThinkingLevel;
+  /** 本线程任务复杂度评分（0-100） */
+  complexityScore?: number;
+  /** 思考强度调度依据说明 */
+  thinkingReason?: string;
+  /** 本线程命中的成本路由阶段 */
+  routeStage?: RouteStage;
+  /** 本线程命中的模型层级 */
+  routeTier?: ModelTier;
+  /** 成本路由决策或降级原因说明 */
+  routeReason?: string;
+  /** 多级降级轨迹说明 */
+  fallbackTrail?: string[];
+  /** 本线程实时累计消耗的总 Token 数量 */
+  usedTokens?: number;
+  /** 本线程输入 Token 统计 */
+  promptTokens?: number;
+  /** 本线程输出 Token 统计 */
+  completionTokens?: number;
+  /** 子任务标题 */
+  title: string;
+  /** 当前运行状态 */
+  status: ThreadStatus;
+  /** 任务进度（0-100） */
+  progress: number;
+  /** 主控下发的详细执行规范 */
+  executionSpec: string;
+  /** 目标改动文件清单 */
+  targetFiles: string[];
+  /** 关联注入的多模态附件 */
+  attachments: Attachment[];
+  /** 终端最新单行输出摘要 */
+  latestLine: string;
+  /** 持久化的完整终端日志快照 */
+  logSnapshot: string;
+  /** 验收落地回执 */
+  receipt?: ExecutionReceipt;
+  /** 当前尝试次数（从 1 开始） */
+  attempt: number;
+  /** 最大允许尝试次数（含返工，默认为 3） */
+  maxAttempts: number;
+  /** 若触发返工，记录主控给出的纠偏原因 */
+  reworkReason?: string;
+  /** 分配给该线程的独立 Git Worktree 路径 */
+  worktreePath?: string;
+  /** 创建时间戳（毫秒） */
+  createdAt: number;
+  /** 最后更新时间戳（毫秒） */
+  updatedAt: number;
+}
+
+/**
+ * 单个会话的完整聚合详情
+ */
+export interface SessionDetail {
+  /** 会话摘要 */
+  session: SessionSummary;
+  /** 会话消息时间轴 */
+  messages: ChatMessage[];
+  /** 会话关联的所有子任务线程 */
+  threads: ThreadNode[];
+  /** 当前工作区关联的长期记忆 */
+  memories: ProjectMemory[];
+}
+
+/**
+ * 前端启动全量初始化载荷
+ */
+export interface BootstrapPayload {
+  /** 当前激活会话的完整详情 */
+  activeSession: SessionDetail;
+  /** 历史会话摘要列表 */
+  sessions: SessionSummary[];
+  /** 所有已注册/扫描到的智能体状态 */
+  agents: AgentInfo[];
+  /** CLI 招聘商店列表与安装状态 */
+  cliStore: CliStoreItem[];
+  /** Skill 技能库列表 */
+  skills: SkillItem[];
+  /** 第三方模型服务商列表 */
+  providers: ProviderConfig[];
+  /** 自定义 API 虚拟群成员列表 */
+  customAgents: CustomAgentConfig[];
+  /** 当前工作区项目记忆列表 */
+  memories: ProjectMemory[];
+  /** 当前工作区根目录路径 */
+  workspacePath: string;
+  /** 成本感知分层模型路由策略配置 */
+  routingPolicy?: ModelRoutingPolicy;
+  /** 当前四层路由候选池实时摘要 */
+  routingPool?: RoutingPoolSummary;
+}
+
+/**
+ * 服务端推送至前端的 WebSocket 事件联合类型
+ */
+export type WsServerEvent =
+  | { type: 'SESSION_UPDATED'; session: SessionSummary }
+  | { type: 'MESSAGE_ADDED'; message: ChatMessage }
+  | { type: 'MESSAGE_UPDATED'; message: ChatMessage }
+  | { type: 'THREAD_UPDATED'; thread: ThreadNode }
+  | { type: 'PTY_DATA'; threadId: string; sessionId: string; data: string; timestamp: number }
+  | { type: 'CLI_INSTALL_PROGRESS'; payload: CliInstallProgress }
+  | { type: 'AGENTS_UPDATED'; agents: AgentInfo[]; cliStore: CliStoreItem[] }
+  | { type: 'MEMORY_ADDED'; memory: ProjectMemory }
+  | { type: 'SKILLS_UPDATED'; skills: SkillItem[] }
+  | { type: 'PROVIDERS_UPDATED'; providers: ProviderConfig[]; customAgents: CustomAgentConfig[] }
+  | { type: 'ROUTING_POLICY_UPDATED'; policy: ModelRoutingPolicy; pool: RoutingPoolSummary }
+  | { type: 'ERROR'; message: string; sessionId?: string };
+
+/**
+ * 前端发送至服务端的 WebSocket 指令联合类型
+ */
+export type WsClientEvent =
+  | { type: 'SUBSCRIBE_SESSION'; sessionId: string }
+  | { type: 'PTY_INPUT'; threadId: string; data: string }
+  | { type: 'PTY_RESIZE'; threadId: string; cols: number; rows: number };
+
+// ============================================================================
+// REST API DTO 请求与响应契约
+// ============================================================================
+
+/**
+ * 创建新会话请求参数
+ */
+export interface CreateSessionRequest {
+  /** 会话标题（可选，默认自动生成） */
+  title?: string;
+  /** 绑定的本地工作区路径（可选，默认使用内核当前工作目录） */
+  workspacePath?: string;
+  /** 初始皇冠主控智能体 ID */
+  supervisorAgentId?: string;
+  /** 是否开启两阶段方案确认 */
+  requirePlanApproval?: boolean;
+}
+
+/**
+ * 更新会话配置请求参数
+ */
+export interface UpdateSessionRequest {
+  /** 更新后的会话标题 */
+  title?: string;
+  /** 更新后的工作区路径 */
+  workspacePath?: string;
+  /** 切换后的皇冠主控智能体 ID */
+  supervisorAgentId?: string;
+  /** 切换方案确认模式 */
+  requirePlanApproval?: boolean;
+}
+
+/**
+ * 发送群聊指令请求参数
+ */
+export interface SendMessageRequest {
+  /** 用户文本指令 */
+  content: string;
+  /** 本次消息附带的已上传附件 ID 列表 */
+  attachmentIds?: string[];
+  /** @ 点名直通指定的目标智能体 ID */
+  targetAgentId?: string;
+  /** 显式指定的 /skill:技能名 */
+  skillName?: string;
+  /** 思考强度模式（默认 auto 自适应，也可手动锁定 low/medium/high） */
+  thinkingMode?: ThinkingMode;
+}
+
+/**
+ * 确认方案并派发执行请求参数
+ */
+export interface PlanApproveRequest {
+  /** 待确认的方案 ID */
+  planId: string;
+  /** 对应的消息卡片 ID */
+  messageId?: string;
+  /** 用户可选编辑后的子任务清单 */
+  editedTasks?: ProposedTask[];
+}
+
+/**
+ * 针对方案提出修改意见请求参数
+ */
+export interface PlanReviseRequest {
+  /** 待修订的方案 ID */
+  planId: string;
+  /** 对应的消息卡片 ID */
+  messageId?: string;
+  /** 用户修改反馈意见 */
+  feedback: string;
+}
+
+/**
+ * 取消方案请求参数
+ */
+export interface PlanCancelRequest {
+  /** 待取消的方案 ID */
+  planId: string;
+  /** 对应的消息卡片 ID */
+  messageId?: string;
+  /** 取消原因说明 */
+  reason?: string;
+}
+
+/**
+ * 对运行中线程进行人工干预请求参数
+ */
+export interface InterveneThreadRequest {
+  /** 干预动作类型 */
+  action: 'pause' | 'resume' | 'input' | 'abort' | 'retry';
+  /** 当 action 为 input 时，注入终端或对话的纠偏文本 */
+  input?: string;
+}
+
+/**
+ * 新增或更新 Skill 技能请求参数
+ */
+export interface UpsertSkillRequest {
+  /** 若提供则更新指定 Skill，否则新建 */
+  id?: string;
+  /** 磁盘 Markdown 文件名 */
+  filename?: string;
+  /** 技能名称 */
+  name: string;
+  /** 技能描述 */
+  description?: string;
+  /** 触发关键词列表 */
+  triggers?: string[];
+  /** 完整 Markdown 技能正文 */
+  content: string;
+  /** 是否启用 */
+  enabled?: boolean;
+}
+
+/**
+ * 导入本地 Markdown Skill 文件请求参数
+ */
+export interface ImportSkillRequest {
+  /** 原始文件名（如 spec.md） */
+  filename: string;
+  /** Markdown 文件文本内容 */
+  content: string;
+  /** 导入后是否默认启用 */
+  enabled?: boolean;
+}
+
+/**
+ * 新增或更新第三方模型服务商请求参数
+ */
+export interface UpsertProviderRequest {
+  /** 若提供则更新指定服务商，否则新建 */
+  id?: string;
+  /** 服务商名称 */
+  name: string;
+  /** 协议类型 */
+  type: ProviderType;
+  /** API Base URL */
+  baseUrl: string;
+  /** API Key（编辑时若未更改可传空或脱敏占位，由服务端处理） */
+  apiKey: string;
+  /** 模型 ID 列表 */
+  models?: string[];
+  /** 默认选中的模型 ID */
+  selectedModel?: string;
+}
+
+/**
+ * 创建或更新自定义 API 虚拟群成员请求参数
+ */
+export interface CreateCustomAgentRequest {
+  /** 若提供则更新指定成员，否则新建 */
+  id?: string;
+  /** 成员内部名称 */
+  name: string;
+  /** 成员展示名称 */
+  displayName: string;
+  /** 关联服务商 ID */
+  providerId: string;
+  /** 关联模型 ID */
+  modelId: string;
+  /** 角色系统提示词 */
+  systemPrompt?: string;
+  /** 角色职责标签 */
+  roleTag?: string;
+}
+
+/**
+ * 第三方服务商连通性与模型拉取测试请求参数
+ */
+export interface TestProviderRequest {
+  /** 可选已存在的服务商 ID（用于复用已保存 Key） */
+  providerId?: string;
+  /** 协议类型 */
+  type: ProviderType;
+  /** API Base URL */
+  baseUrl: string;
+  /** API Key */
+  apiKey: string;
+  /** 指定测试的模型 ID（可选） */
+  modelId?: string;
+}
+
+/**
+ * 第三方服务商连通性与模型拉取测试结果
+ */
+export interface TestProviderResult {
+  /** 是否连通成功 */
+  ok: boolean;
+  /** 请求延迟（毫秒） */
+  latencyMs?: number;
+  /** 探测到的可用模型列表 */
+  models?: string[];
+  /** 人类可读状态说明 */
+  message: string;
+  /** 失败时的详细错误原因 */
+  error?: string;
+}
+
+/**
+ * 附件上传响应载荷
+ */
+export interface UploadAttachmentResponse {
+  /** 新建的附件元数据 */
+  attachment: Attachment;
+}
+
+/**
+ * 触发本地 CLI 扫描响应载荷
+ */
+export interface ScanAgentsResponse {
+  /** 扫描后的完整智能体列表 */
+  agents: AgentInfo[];
+  /** CLI 商店最新安装状态 */
+  cliStore: CliStoreItem[];
+}
+
+/**
+ * 一键安装 CLI 工具请求参数
+ */
+export interface InstallCliRequest {
+  /** 目标 CLI 工具 ID */
+  cliId: string;
+}
+
+/**
+ * 通用 HTTP 错误响应载荷
+ */
+export interface ApiErrorResponse {
+  /** 错误摘要信息 */
+  error: string;
+  /** 可选机器可读错误码 */
+  code?: string;
+  /** 可选详细堆栈或上下文 */
+  details?: string;
+}
+
+/**
+ * 更新成本感知分层路由与手工兜底模型配置请求参数
+ */
+export interface UpdateModelRoutingPolicyRequest {
+  enabled?: boolean;
+  supervisorUseBestThinking?: boolean;
+  preferFreeForWorkers?: boolean;
+  fallbackToCheapForWorkers?: boolean;
+  /** 判定当前模型额度耗尽的剩余百分比阈值（无限额模式默认忽略） */
+  exhaustedThresholdPercent?: number;
+  /** 单模型 Token 用量切流上限（0 表示无限额，>0 时超限自动降级） */
+  maxTokensPerModel?: number;
+  /** 是否仅在本地已安装 CLI 工具间调度子任务（不自动混入第三方 API 中转服务商） */
+  workerCliOnly?: boolean;
+  supervisorPreferredModel?: string;
+  manualFallback?: ManualFallbackModel | null;
+}
+
+/**
+ * 三级降级链路仿真演练请求参数
+ */
+export interface SimulateRoutingRequest {
+  /** 可选临时覆盖策略，用于保存前预览仿真结果 */
+  policy?: UpdateModelRoutingPolicyRequest;
+}
