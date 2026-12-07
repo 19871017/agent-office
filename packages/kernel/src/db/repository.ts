@@ -389,6 +389,177 @@ export class KernelRepository {
     return null;
   }
 
+  /**
+   * 混合 FTS5 (trigram) + SQL LIKE 全量历史消息检索（支持时间区间与同工作区跨会话查询）
+   */
+  searchHistoryMessages(params: {
+    sessionId?: string;
+    workspacePath?: string;
+    query: string;
+    startTs?: number;
+    endTs?: number;
+    includeCrossSession?: boolean;
+    limit?: number;
+  }): Array<ChatMessage & { sessionTitle?: string; score: number }> {
+    const rawQuery = (params.query || '').trim();
+    const limit = Math.max(1, Math.min(30, Math.floor(params.limit ?? 10)));
+    const includeCrossSession = params.includeCrossSession !== false;
+
+    const cleanLower = rawQuery.toLowerCase();
+    const tokenSet = new Set<string>();
+    for (const m of cleanLower.match(/[a-z0-9_.-]{2,}/g) ?? []) tokenSet.add(m);
+    for (const h of cleanLower.match(/[a-z0-9]+[\u4e00-\u9fa5]|[\u4e00-\u9fa5][a-z0-9]+/g) ?? []) {
+      tokenSet.add(h);
+      if (h === '大a' || h === 'a股') {
+        tokenSet.add('a股');
+        tokenSet.add('大a');
+        tokenSet.add('股市');
+      }
+    }
+    for (const run of cleanLower.match(/[\u4e00-\u9fa5]{2,}/g) ?? []) {
+      if (run.length <= 8) tokenSet.add(run);
+      for (let i = 0; i < run.length - 1; i += 1) {
+        tokenSet.add(run.slice(i, i + 2));
+      }
+    }
+    const tokens = Array.from(tokenSet).slice(0, 24);
+    const hasTimeBound = params.startTs !== undefined || params.endTs !== undefined;
+    if (tokens.length === 0 && !hasTimeBound) return [];
+
+    // 1. 先利用 FTS5 trigram 索引快速定位 3+ 字符词命中 ID（不可用时自动跳过）
+    const ftsHitIds = new Set<string>();
+    const ftsTokens = tokens.filter((t) => t.length >= 3).slice(0, 10);
+    if (ftsTokens.length > 0) {
+      try {
+        const ftsExpr = ftsTokens
+          .map((t) => `"${t.replace(/"/g, '""')}"`)
+          .join(' OR ');
+        const ftsRows = this.db
+          .prepare('SELECT message_id FROM messages_fts WHERE messages_fts MATCH ? LIMIT 200')
+          .all(ftsExpr) as DbRow[];
+        for (const row of ftsRows) {
+          const mid = asString(row.message_id);
+          if (mid) ftsHitIds.add(mid);
+        }
+      } catch {
+        // 忽略 FTS5 降级到下方 LIKE / 内存评分
+      }
+    }
+
+    // 2. 从会话作用域捞取候选记录并用 LIKE / 时间边界过滤，覆盖 2 字短词如 a股 / 股市 / 走势
+    const whereParts: string[] = [
+      "m.type IN ('USER_TEXT', 'EXECUTION_FEEDBACK', 'PLAN_APPROVAL_CARD')",
+    ];
+    const bindParams: Array<string | number> = [];
+
+    if (includeCrossSession && params.workspacePath) {
+      whereParts.push('s.workspace_path = ?');
+      bindParams.push(params.workspacePath);
+    } else if (params.sessionId) {
+      whereParts.push('m.session_id = ?');
+      bindParams.push(params.sessionId);
+    }
+
+    if (params.startTs !== undefined) {
+      whereParts.push('m.timestamp >= ?');
+      bindParams.push(params.startTs);
+    }
+    if (params.endTs !== undefined) {
+      whereParts.push('m.timestamp <= ?');
+      bindParams.push(params.endTs);
+    }
+
+    if (tokens.length > 0) {
+      const orClauses: string[] = [];
+      for (const tok of tokens.slice(0, 12)) {
+        orClauses.push('lower(m.content) LIKE ?');
+        bindParams.push(`%${tok}%`);
+      }
+      if (ftsHitIds.size > 0) {
+        const ftsList = Array.from(ftsHitIds).slice(0, 80);
+        orClauses.push(`m.id IN (${ftsList.map(() => '?').join(',')})`);
+        bindParams.push(...ftsList);
+      }
+      whereParts.push(`(${orClauses.join(' OR ')})`);
+    }
+
+    const sql = `
+      SELECT m.*, s.title AS session_title
+      FROM messages m
+      LEFT JOIN sessions s ON s.id = m.session_id
+      WHERE ${whereParts.join(' AND ')}
+      ORDER BY m.timestamp DESC
+      LIMIT 120
+    `;
+    const rows = this.db.prepare(sql).all(...bindParams) as DbRow[];
+
+    const scored = rows.map((row) => {
+      const msg = this.mapMessageRow(row);
+      const sessionTitle = asOptionalString(row.session_title);
+      const lowerContent = msg.content.toLowerCase();
+      let score = ftsHitIds.has(msg.id) ? 3 : 0;
+      for (const tok of tokens) {
+        if (lowerContent.includes(tok)) {
+          score += tok.length >= 3 ? 3 : 2;
+        }
+      }
+      if (params.sessionId && msg.sessionId === params.sessionId) {
+        score += 2;
+      }
+      if (hasTimeBound) {
+        score += 3;
+      }
+      return { ...msg, sessionTitle, score };
+    });
+
+    return scored
+      .filter((item) => item.score > 0 || hasTimeBound)
+      .sort((a, b) => b.score - a.score || b.timestamp - a.timestamp)
+      .slice(0, limit);
+  }
+
+  /**
+   * 按消息 ID 读取完整未截断原文及其前后邻近对话上下文
+   */
+  getMessageWithContext(
+    messageId: string,
+    neighborRadius = 2
+  ): { target: ChatMessage; sessionTitle?: string; context: ChatMessage[] } | null {
+    const targetRow = this.db
+      .prepare(
+        `
+      SELECT m.*, s.title AS session_title
+      FROM messages m
+      LEFT JOIN sessions s ON s.id = m.session_id
+      WHERE m.id = ?
+    `
+      )
+      .get(messageId) as DbRow | undefined;
+    if (!targetRow) return null;
+
+    const target = this.mapMessageRow(targetRow);
+    const sessionTitle = asOptionalString(targetRow.session_title);
+    const sessionMessages = this.listMessagesBySession(target.sessionId).filter(
+      (m) =>
+        m.id === target.id ||
+        m.type === 'USER_TEXT' ||
+        m.type === 'EXECUTION_FEEDBACK' ||
+        m.type === 'PLAN_APPROVAL_CARD'
+    );
+    const idx = sessionMessages.findIndex((m) => m.id === target.id);
+    if (idx === -1) {
+      return { target, sessionTitle, context: [target] };
+    }
+    const radius = Math.max(0, Math.min(6, Math.floor(neighborRadius)));
+    const start = Math.max(0, idx - radius);
+    const end = Math.min(sessionMessages.length, idx + radius + 1);
+    return {
+      target,
+      sessionTitle,
+      context: sessionMessages.slice(start, end),
+    };
+  }
+
   // ============================================================================
   // Thread Nodes
   // ============================================================================

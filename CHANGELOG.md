@@ -4,6 +4,21 @@
 
 ---
 
+## [0.3.0] - 2026-12-07
+
+### 反重力级四层长记忆与上下文压缩引擎
+- **SQLite FTS5 全文倒排索引与跨会话混合检索（`database.ts` / `repository.ts`）**：新增 `messages_fts`（`trigram` 分词）虚拟表及增删改自动同步触发器（`trg_messages_fts_ai` / `trg_messages_fts_au` / `trg_messages_fts_ad`），启动时幂等回填存量消息；新增 `searchHistoryMessages`（支持 FTS5 `trigram` + 2 字中文/中英混合关键词 `LIKE` 兜底 + 时间窗过滤 + 同工作区跨会话检索与当前会话加权）及 `getMessageWithContext`（读取未截断原文及相邻问答上下文）。
+- **模型上下文窗口自适应记忆预算（`session-memory.ts` / `orchestrator.ts`）**：新增 `computeMemoryBudget`、`estimateMessagesTokens` 与 `shouldTriggerStructuredCompaction`，根据当前模型真实 `context_window`（`≥180K`、`100K~180K`、`<100K`）动态扩容原文记忆与召回预算（200K+ 主控最高保留 36 条 / 24,000 字符近期原文 + 7,000 字符关联召回 + 4,500 字符结构化检查点），并按 Token 阈值与溢出条数门控触发压缩。
+- **5 段结构化 Checkpoint 压缩与噪音清洗（`session-memory.ts` / `orchestrator.ts`）**：升级 `buildDeterministicRollingSummary` 与 `STRUCTURED_CHECKPOINT_SYSTEM_PROMPT`，固化 5 段式检查点结构（`1. 用户目标与关键请求` / `2. 已完成进展与关键数据结论` / `3. 关键发现、决策与避坑` / `4. 涉及文件与任务状态` / `5. 待跟进事项`）；自动过滤冗长 `SUPERVISOR_PLAN` 模板与 CLI 警告噪音，并为每条记忆附带 `[MM-DD HH:mm]` 时间戳。
+- **时间与关键词感知成对历史召回与防误触发（`session-memory.ts` / `delivery-verifier.ts`）**：新增 `extractDateRangeFromHint`（解析「昨天 / 昨晚 / 前天 / M月D日 / MM-DD」）与 `buildRelevantHistoricalRecall`（成对召回历史提问与完整回答原文），并在交付核验器跳过记忆召回分段以避免误判交付物要求。
+
+### MCP 主动查档工具、`/compact` 命令与前端一键检查点
+- **新增 2 个 MCP 查档工具（`mcp-server.ts` / `orchestrator.ts`）**：注册 `search_conversation_history` 与 `read_history_message`，支持 Agent 在主控上下文不足时主动翻查全量历史归档与读取单条原文上下文。
+- **新增 3 个 HTTP 接口与聊天斜杠命令（`server.ts` / `orchestrator.ts`）**：开放 `POST /api/sessions/:id/compact`、`GET /api/sessions/:id/history/search` 与 `GET /api/messages/:id/detail`；支持在聊天框输入 `/compact` 或 `/压缩记忆` 立即执行结构化检查点压缩。
+- **历史抽屉一键「压缩检查点」（`client.ts` / `HistoryDrawer.tsx`）**：新增 `apiClient.compactSession`，历史侧边栏会话摘要卡片支持一键触发检查点压缩并展开查看 5 段式结构化压缩记忆。
+
+---
+
 ## [0.2.0] - 2026-12-07
 
 ### 3D 办公室全面升级

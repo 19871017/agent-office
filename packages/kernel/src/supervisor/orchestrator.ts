@@ -41,6 +41,8 @@ import type {
   InspectVerifyToolInput,
   MatchSkillToolInput,
   ProposePlanToolInput,
+  ReadHistoryMessageToolInput,
+  SearchHistoryToolInput,
   SupervisorToolHandlers,
 } from '../mcp/mcp-server.js';
 import type { ProviderRouter } from '../providers/provider-router.js';
@@ -65,11 +67,15 @@ import {
   verifyTaskDelivery,
 } from './delivery-verifier.js';
 import {
+  STRUCTURED_CHECKPOINT_SYSTEM_PROMPT,
   buildDeterministicRollingSummary,
   buildDeterministicTaskStatusReport,
   buildSessionMemoryContext,
+  computeMemoryBudget,
+  extractDateRangeFromHint,
   getRelevantConversationMessages,
   isTaskStatusInquiry,
+  shouldTriggerStructuredCompaction,
 } from './session-memory.js';
 import type { SkillManager } from './skill-manager.js';
 
@@ -570,7 +576,12 @@ export class Orchestrator implements SupervisorToolHandlers {
   private buildSessionMemoryBlock(
     sessionId: string,
     role: 'supervisor' | 'worker',
-    options?: { excludeMessageId?: string; excludeThreadId?: string; currentQuery?: string }
+    options?: {
+      excludeMessageId?: string;
+      excludeThreadId?: string;
+      currentQuery?: string;
+      targetAgentId?: string;
+    }
   ): string {
     const session = this.deps.repo.getSessionById(sessionId);
     const allThreads = this.deps.repo.listThreadsBySession(sessionId);
@@ -579,6 +590,31 @@ export class Orchestrator implements SupervisorToolHandlers {
       : allThreads;
     const messages = this.deps.repo.listMessagesBySession(sessionId);
     const memories = session ? this.deps.repo.listMemoriesByWorkspace(session.workspacePath) : [];
+
+    const budgetAgentId =
+      options?.targetAgentId ??
+      session?.supervisorAgentId ??
+      'claude';
+    const contextWindowTokens =
+      this.deps.quotaTracker?.getAgentQuota(budgetAgentId)?.limitTokens;
+
+    let crossSessionMatches: ReturnType<KernelRepository['searchHistoryMessages']> = [];
+    if (session?.workspacePath && options?.currentQuery?.trim()) {
+      try {
+        crossSessionMatches = this.deps.repo
+          .searchHistoryMessages({
+            sessionId,
+            workspacePath: session.workspacePath,
+            query: options.currentQuery,
+            includeCrossSession: true,
+            limit: 6,
+          })
+          .filter((m) => m.sessionId !== sessionId);
+      } catch {
+        crossSessionMatches = [];
+      }
+    }
+
     return buildSessionMemoryContext({
       threads,
       messages,
@@ -587,7 +623,106 @@ export class Orchestrator implements SupervisorToolHandlers {
       rollingSummary: session?.rollingSummary,
       memories,
       currentQuery: options?.currentQuery,
+      contextWindowTokens,
+      crossSessionMatches,
+      mcpToolsAvailable: role === 'supervisor' && Boolean(this.deps.getSupervisorMcpConfigPath?.()),
     });
+  }
+
+  async searchConversationHistory(input: SearchHistoryToolInput): Promise<{
+    total: number;
+    results: Array<{
+      messageId: string;
+      sessionId: string;
+      sessionTitle?: string;
+      type: string;
+      senderName?: string;
+      timestamp: number;
+      timeText: string;
+      excerpt: string;
+      fullLength: number;
+    }>;
+  }> {
+    const targetSession = input.sessionId
+      ? this.deps.repo.getSessionById(input.sessionId)
+      : this.deps.repo.listSessions()[0];
+    const dateRange = extractDateRangeFromHint(input.dateHint);
+    const hits = this.deps.repo.searchHistoryMessages({
+      sessionId: targetSession?.id ?? input.sessionId,
+      workspacePath: targetSession?.workspacePath,
+      query: input.query,
+      startTs: dateRange.startTs,
+      endTs: dateRange.endTs,
+      includeCrossSession: input.includeCrossSession !== false,
+      limit: input.limit ?? 8,
+    });
+    const formatTs = (ts: number) => {
+      const d = new Date(ts);
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      const hh = String(d.getHours()).padStart(2, '0');
+      const min = String(d.getMinutes()).padStart(2, '0');
+      return `${mm}-${dd} ${hh}:${min}`;
+    };
+    return {
+      total: hits.length,
+      results: hits.map((m) => ({
+        messageId: m.id,
+        sessionId: m.sessionId,
+        sessionTitle: m.sessionTitle,
+        type: m.type,
+        senderName: m.senderName,
+        timestamp: m.timestamp,
+        timeText: formatTs(m.timestamp),
+        excerpt: m.content.length > 480 ? `${m.content.slice(0, 480).trimEnd()}…` : m.content,
+        fullLength: m.content.length,
+      })),
+    };
+  }
+
+  async readHistoryMessage(input: ReadHistoryMessageToolInput): Promise<{
+    found: boolean;
+    sessionTitle?: string;
+    targetMessageId?: string;
+    messages: Array<{
+      messageId: string;
+      type: string;
+      senderName?: string;
+      timestamp: number;
+      timeText: string;
+      content: string;
+      isTarget: boolean;
+    }>;
+  }> {
+    const res = this.deps.repo.getMessageWithContext(
+      input.messageId,
+      input.neighborRadius ?? 1
+    );
+    if (!res) {
+      return { found: false, messages: [] };
+    }
+    const formatTs = (ts: number) => {
+      const d = new Date(ts);
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      const hh = String(d.getHours()).padStart(2, '0');
+      const min = String(d.getMinutes()).padStart(2, '0');
+      return `${mm}-${dd} ${hh}:${min}`;
+    };
+    return {
+      found: true,
+      sessionTitle: res.sessionTitle,
+      targetMessageId: res.target.id,
+      messages: res.context.map((m) => ({
+        messageId: m.id,
+        type: m.type,
+        senderName: m.senderName,
+        timestamp: m.timestamp,
+        timeText: formatTs(m.timestamp),
+        content: m.content,
+        isTarget: m.id === res.target.id,
+      })),
+    };
   }
 
   async proposeExecutionPlan(
@@ -1155,6 +1290,45 @@ export class Orchestrator implements SupervisorToolHandlers {
     if (!session) return;
 
     this.sessionPrerequisitesDisabled.set(sessionId, parsed.disablePrerequisites);
+
+    // 0. /compact 或 /压缩记忆 命令：立即执行结构化 Checkpoint 压缩并反馈状态
+    const compactCmdMatch = parsed.cleanContent.match(/^(?:\/compact|\/压缩记忆)(?:\s+([\s\S]+))?$/i);
+    if (compactCmdMatch) {
+      const compactRes = await this.compactSessionHistory(sessionId, { force: true });
+      const supervisor = this.findAgentByIdOrName(
+        session.supervisorAgentId,
+        session.supervisorAgentId
+      );
+      const reportLines = compactRes.compacted
+        ? [
+            `✅ **已完成结构化上下文检查点压缩（5 段式 Checkpoint）**`,
+            `- **本次归档消息**：共压缩 \`${compactRes.summarizedCount}\` 条早期对话（保留最近 \`${compactRes.keepRecent}\` 条完整原文，检查点 \`${compactRes.summaryLength}\` 字符）`,
+            `- **全量原文可溯源**：所有历史完整原文仍永久保留在 \`~/.agenthub/history.db\`（支持 FTS5 自动召回与 MCP 查档）`,
+            '',
+            compactRes.rollingSummary,
+          ]
+        : [
+            `ℹ️ 当前会话共有 \`${compactRes.totalRelevant}\` 条有效对话，尚无需额外压缩（已全部保留在最近完整原文窗口内）。`,
+          ];
+      const msg = this.deps.repo.addMessage({
+        sessionId,
+        senderId: session.supervisorAgentId,
+        senderName: supervisor?.displayName ?? session.supervisorAgentId,
+        type: 'EXECUTION_FEEDBACK',
+        content: reportLines.join('\n'),
+        attachments: [],
+      });
+      this.emit({ type: 'MESSAGE_ADDED', message: msg });
+      const completed = this.deps.repo.updateSession(sessionId, {
+        planStatus: 'COMPLETED',
+        progress: 100,
+      });
+      if (completed) {
+        this.emit({ type: 'SESSION_UPDATED', session: completed });
+      }
+      return;
+    }
+
     this.sessionLastGoal.set(sessionId, parsed.cleanContent);
     const attachmentTotalBytes = attachments.reduce((sum, a) => sum + a.size, 0);
     const targetFilesFromText = this.extractFilePathsFromText(parsed.cleanContent);
@@ -1212,6 +1386,7 @@ export class Orchestrator implements SupervisorToolHandlers {
       const directMemoryBlock = this.buildSessionMemoryBlock(sessionId, 'worker', {
         excludeMessageId: currentMessageId,
         currentQuery: parsed.cleanContent,
+        targetAgentId: parsed.targetAgentId,
       });
       const cliAttHint = this.deps.uploadManager.formatAttachmentsForCli(attachments);
       const specParts = [
@@ -3349,11 +3524,16 @@ export class Orchestrator implements SupervisorToolHandlers {
       prerequisiteSkills.length > 0 ? buildWorkerPrerequisiteHint(prerequisiteSkills) : '';
     const hasMemoryAlready =
       thread.executionSpec.includes('[当前会话任务台账]') ||
-      thread.executionSpec.includes('[最近对话记忆');
+      thread.executionSpec.includes('[最近对话记忆') ||
+      thread.executionSpec.includes('[关联历史记录原文召回');
+    const sessionGoal = this.sessionLastGoal.get(thread.sessionId);
     const sessionMemory = !hasMemoryAlready
       ? this.buildSessionMemoryBlock(thread.sessionId, 'worker', {
           excludeThreadId: thread.id,
-          currentQuery: `${thread.title}\n${thread.executionSpec.slice(0, 300)}`,
+          targetAgentId: thread.agentId,
+          currentQuery: [sessionGoal, thread.title, thread.executionSpec.slice(0, 300)]
+            .filter(Boolean)
+            .join('\n'),
         })
       : '';
     const noExtraDocRule =
@@ -3579,78 +3759,138 @@ export class Orchestrator implements SupervisorToolHandlers {
   }
 
   /**
-   * 长对话滚动摘要：当会话超出最近 10 轮保留窗口达到阈值时，把早期对话压缩为前情提要持久化进 sessions 表
+   * 结构化上下文检查点压缩：按模型真实上下文窗口 Token 阈值（或手动 /compact 强制）提炼 5 段式 Checkpoint
    */
-  private async maybeRefreshSessionRollingSummary(sessionId: string): Promise<void> {
-    if (this.summarizingSessions.has(sessionId)) return;
+  async compactSessionHistory(
+    sessionId: string,
+    options?: { force?: boolean }
+  ): Promise<{
+    compacted: boolean;
+    totalRelevant: number;
+    summarizedCount: number;
+    keepRecent: number;
+    summaryLength: number;
+    rollingSummary: string;
+  }> {
+    const force = Boolean(options?.force);
     const session = this.deps.repo.getSessionById(sessionId);
-    if (!session) return;
+    if (!session) {
+      return {
+        compacted: false,
+        totalRelevant: 0,
+        summarizedCount: 0,
+        keepRecent: 0,
+        summaryLength: 0,
+        rollingSummary: '',
+      };
+    }
 
     const allMessages = this.deps.repo.listMessagesBySession(sessionId);
     const relevant = getRelevantConversationMessages(allMessages);
-    const KEEP_RECENT = 10;
-    if (relevant.length <= KEEP_RECENT) return;
+    const supervisorWindowTokens =
+      this.deps.quotaTracker?.getAgentQuota(session.supervisorAgentId)?.limitTokens;
+    const budget = computeMemoryBudget({
+      role: 'supervisor',
+      contextWindowTokens: supervisorWindowTokens,
+    });
+    const gate = shouldTriggerStructuredCompaction({
+      relevantMessages: relevant,
+      summarizedCount: session.summarizedCount ?? 0,
+      contextWindowTokens: supervisorWindowTokens,
+      force,
+    });
 
-    const overflowCount = relevant.length - KEEP_RECENT;
-    const prevSummarizedCount = session.summarizedCount ?? 0;
-    if (overflowCount - prevSummarizedCount < 4) return;
+    if (!gate.shouldCompact || gate.uncompactedMessages.length === 0) {
+      return {
+        compacted: false,
+        totalRelevant: relevant.length,
+        summarizedCount: session.summarizedCount ?? 0,
+        keepRecent: gate.keepRecent,
+        summaryLength: (session.rollingSummary || '').length,
+        rollingSummary: session.rollingSummary || '',
+      };
+    }
 
-    const newlyOverflowed = relevant.slice(prevSummarizedCount, overflowCount);
-    if (newlyOverflowed.length === 0) return;
+    if (this.summarizingSessions.has(sessionId) && !force) {
+      return {
+        compacted: false,
+        totalRelevant: relevant.length,
+        summarizedCount: session.summarizedCount ?? 0,
+        keepRecent: gate.keepRecent,
+        summaryLength: (session.rollingSummary || '').length,
+        rollingSummary: session.rollingSummary || '',
+      };
+    }
 
     this.summarizingSessions.add(sessionId);
     try {
-      // 1. 先立即生成确定性保底摘要并落盘，确保后续轮次零延迟可用
       const deterministicSummary = buildDeterministicRollingSummary({
         previousSummary: session.rollingSummary,
-        olderMessages: newlyOverflowed,
-        maxChars: 900,
+        olderMessages: gate.uncompactedMessages,
+        maxChars: budget.checkpointMaxChars,
       });
+
+      let finalSummary = deterministicSummary || session.rollingSummary || '';
       if (deterministicSummary) {
         const baselineUpdated = this.deps.repo.updateSession(sessionId, {
           rollingSummary: deterministicSummary,
-          summarizedCount: overflowCount,
+          summarizedCount: gate.overflowCount,
         });
         if (baselineUpdated) {
           this.emit({ type: 'SESSION_UPDATED', session: baselineUpdated });
         }
       }
 
-      // 2. 尝试调用主控模型将前情提要进一步语义浓缩为 ≤500 字中文要点
-      const overflowLines = buildDeterministicRollingSummary({
+      // 尝试调用主控快速推理把检查点提炼为高信息密度 5 段结构化 Checkpoint
+      const overflowDigest = buildDeterministicRollingSummary({
         previousSummary: undefined,
-        olderMessages: newlyOverflowed,
-        maxChars: 1200,
+        olderMessages: gate.uncompactedMessages,
+        maxChars: Math.min(4000, budget.checkpointMaxChars),
       });
-      if (!overflowLines) return;
-
-      const aiSummary = await this.runFastSupervisorInference({
-        sessionId,
-        workspacePath: session.workspacePath,
-        supervisorId: session.supervisorAgentId,
-        systemPrompt:
-          '你是会话记忆压缩助手。请把已有前情摘要与新增早期对话合并浓缩为不超过 450 字的中文项目前情提要，保留：核心目标、已定架构/规范、改动的关键文件、尚未解决或失败的事项。只输出提要列表，不要寒暄。',
-        userPrompt: [
-          session.rollingSummary ? `[已有前情摘要]\n${session.rollingSummary}` : '',
-          `[新增早期对话]\n${overflowLines}`,
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
-      });
-
-      if (aiSummary && aiSummary.length >= 12) {
-        const refined = aiSummary.slice(0, 900).trim();
-        const refinedUpdated = this.deps.repo.updateSession(sessionId, {
-          rollingSummary: refined,
-          summarizedCount: overflowCount,
+      if (overflowDigest) {
+        const aiSummary = await this.runFastSupervisorInference({
+          sessionId,
+          workspacePath: session.workspacePath,
+          supervisorId: session.supervisorAgentId,
+          systemPrompt: STRUCTURED_CHECKPOINT_SYSTEM_PROMPT,
+          userPrompt: [
+            session.rollingSummary ? `[已有检查点]\n${session.rollingSummary}` : '',
+            `[新增早期对话（共 ${gate.uncompactedMessages.length} 条）]\n${overflowDigest}`,
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
         });
-        if (refinedUpdated) {
-          this.emit({ type: 'SESSION_UPDATED', session: refinedUpdated });
+
+        if (aiSummary && aiSummary.length >= 24 && aiSummary.includes('## ')) {
+          finalSummary = aiSummary.slice(0, budget.checkpointMaxChars).trim();
+          const refinedUpdated = this.deps.repo.updateSession(sessionId, {
+            rollingSummary: finalSummary,
+            summarizedCount: gate.overflowCount,
+          });
+          if (refinedUpdated) {
+            this.emit({ type: 'SESSION_UPDATED', session: refinedUpdated });
+          }
         }
       }
+
+      return {
+        compacted: true,
+        totalRelevant: relevant.length,
+        summarizedCount: gate.overflowCount,
+        keepRecent: gate.keepRecent,
+        summaryLength: finalSummary.length,
+        rollingSummary: finalSummary,
+      };
     } finally {
       this.summarizingSessions.delete(sessionId);
     }
+  }
+
+  /**
+   * 后台长对话结构化 Checkpoint 压缩（非强制，按 Token 阈值与溢出条数触发）
+   */
+  private async maybeRefreshSessionRollingSummary(sessionId: string): Promise<void> {
+    await this.compactSessionHistory(sessionId, { force: false });
   }
 
   /**

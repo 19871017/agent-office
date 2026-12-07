@@ -1,4 +1,4 @@
-# AgentOffice (`v0.2.0`)
+# AgentOffice (`v0.3.0`)
 
 多 CLI 智能体本地研发指挥室（Multi-Agent Local Engineering Cockpit）——将本机安装的 **Claude Code**、**Codex CLI**、**OpenCode**、**Antigravity CLI (`agy`)**、**Grok CLI (`grok`)**、**Aider** 等 AI 编程工具收编到统一作战平台中，在主控的完整架构拆解下并行协作、隔离验收并实时追踪模型用量与交付落地状态。
 
@@ -23,6 +23,8 @@
 5. **可按需弹出的多维协同空间**
    - **可伸展左侧导航**：支持在 `56px` 极窄导轨与 `228px` 完整工具栏之间一键平滑切换。
    - **按需浮窗工作台**：点击弹出可拖拽、可缩放浮窗，随时切换 **2D 动态编排拓扑**（仅高亮当前活跃子 Agent）、**3D 沙盘办公室**（配备高精 PBR 家具、工位独立昼夜吊灯、动态 Mac/Win 曲面电脑屏、全景昼夜窗景、DIY 装扮抽屉与自由行为模拟小人）、**完整办公花名册** 与 **分屏协同视图**。
+6. **长对话失忆与上下文膨胀**
+   - **四层长记忆与上下文压缩引擎**：基于 SQLite FTS5 全文倒排索引支持同工作区跨会话混合召回；按当前模型真实 `context_window` 动态扩容近期原文记忆预算；采用 5 段结构化 Checkpoint 压缩历史并清洗模板/CLI 噪音；同时提供 MCP 主动查档工具（`search_conversation_history` / `read_history_message`）、`/compact` 斜杠命令与历史抽屉一键「压缩检查点」。
 
 ---
 

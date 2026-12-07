@@ -430,6 +430,20 @@ export const apiClient = {
     });
   },
 
+  /** 手动触发当前会话的结构化 5 段 Checkpoint 上下文压缩 */
+  compactSession(sessionId: string): Promise<{
+    compacted: boolean;
+    totalRelevant: number;
+    summarizedCount: number;
+    keepRecent: number;
+    summaryLength: number;
+    rollingSummary: string;
+  }> {
+    return requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/compact`, {
+      method: 'POST',
+    });
+  },
+
   /** 为指定 CLI 智能体配置或清除显式模型覆盖 */
   setCliModelOverride(payload: SetCliModelOverrideRequest): Promise<{
     cliModelOverrides: Record<string, string>;

@@ -444,6 +444,46 @@ export async function startKernelServer(options?: {
     return c.json({ message }, 201);
   });
 
+  app.post('/api/sessions/:id/compact', async (c) => {
+    const sessionId = c.req.param('id');
+    if (!repo.getSessionById(sessionId)) {
+      return errorJson(c, 404, '会话不存在', 'SESSION_NOT_FOUND');
+    }
+    const result = await orchestrator.compactSessionHistory(sessionId, { force: true });
+    return c.json(result);
+  });
+
+  app.get('/api/sessions/:id/history/search', async (c) => {
+    const sessionId = c.req.param('id');
+    if (!repo.getSessionById(sessionId)) {
+      return errorJson(c, 404, '会话不存在', 'SESSION_NOT_FOUND');
+    }
+    const q = (c.req.query('q') ?? '').trim();
+    const dateHint = (c.req.query('dateHint') ?? '').trim() || undefined;
+    const crossSession = c.req.query('crossSession') !== 'false';
+    const limitParam = Number(c.req.query('limit') ?? 10);
+    const limit = Number.isFinite(limitParam) ? Math.min(20, Math.max(1, limitParam)) : 10;
+    const result = await orchestrator.searchConversationHistory({
+      sessionId,
+      query: q,
+      dateHint,
+      includeCrossSession: crossSession,
+      limit,
+    });
+    return c.json(result);
+  });
+
+  app.get('/api/messages/:id/detail', async (c) => {
+    const messageId = c.req.param('id');
+    const radiusParam = Number(c.req.query('radius') ?? 1);
+    const neighborRadius = Number.isFinite(radiusParam) ? Math.min(5, Math.max(0, radiusParam)) : 1;
+    const detail = await orchestrator.readHistoryMessage({ messageId, neighborRadius });
+    if (!detail.found) {
+      return errorJson(c, 404, '未找到对应历史消息', 'MESSAGE_NOT_FOUND');
+    }
+    return c.json(detail);
+  });
+
   app.post('/api/sessions/:id/uploads', async (c) => {
     const sessionId = c.req.param('id');
     if (!repo.getSessionById(sessionId)) {

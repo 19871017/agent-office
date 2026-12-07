@@ -184,6 +184,47 @@ export function initDatabase(dbPath: string = getHistoryDbPath()): DatabaseSync 
   ensureColumn(db, 'project_memories', 'category', "TEXT NOT NULL DEFAULT 'experience'");
   ensureColumn(db, 'project_memories', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
 
+  // 初始化 SQLite FTS5 trigram 全文检索虚拟表、自动同步触发器及存量历史回填
+  try {
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
+      USING fts5(message_id UNINDEXED, session_id UNINDEXED, content, tokenize='trigram');
+
+      CREATE TRIGGER IF NOT EXISTS trg_messages_fts_ai
+      AFTER INSERT ON messages
+      WHEN NEW.type IN ('USER_TEXT', 'EXECUTION_FEEDBACK', 'PLAN_APPROVAL_CARD')
+      BEGIN
+        INSERT INTO messages_fts(message_id, session_id, content)
+        VALUES (NEW.id, NEW.session_id, NEW.content);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_messages_fts_au
+      AFTER UPDATE OF content, type ON messages
+      BEGIN
+        DELETE FROM messages_fts WHERE message_id = OLD.id;
+        INSERT INTO messages_fts(message_id, session_id, content)
+        SELECT NEW.id, NEW.session_id, NEW.content
+        WHERE NEW.type IN ('USER_TEXT', 'EXECUTION_FEEDBACK', 'PLAN_APPROVAL_CARD');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_messages_fts_ad
+      AFTER DELETE ON messages
+      BEGIN
+        DELETE FROM messages_fts WHERE message_id = OLD.id;
+      END;
+
+      INSERT INTO messages_fts(message_id, session_id, content)
+      SELECT m.id, m.session_id, m.content
+      FROM messages m
+      WHERE m.type IN ('USER_TEXT', 'EXECUTION_FEEDBACK', 'PLAN_APPROVAL_CARD')
+        AND NOT EXISTS (
+          SELECT 1 FROM messages_fts f WHERE f.message_id = m.id
+        );
+    `);
+  } catch {
+    // 兼容禁用 FTS5 的极少数运行环境，降级走 SQL LIKE 检索
+  }
+
   // 启动轻量存量瘦身：裁剪超长历史终端日志快照，避免数据库无界膨胀
   try {
     db.exec(`

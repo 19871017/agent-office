@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Brain, ChevronDown, Pencil, Pin, Plus, Trash2, X } from 'lucide-react';
+import { Brain, ChevronDown, Loader2, Pencil, Pin, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import type { ProjectMemory, ProjectMemoryCategory } from '@agent-office/shared';
+import { apiClient } from '../api/client';
 import { useOfficeStore } from '../store/useOfficeStore';
 import {
   SPRING_CONFIG,
@@ -52,7 +53,19 @@ export const HistoryDrawer: React.FC = () => {
   const [creating, setCreating] = useState(false);
 
   const [summaryExpanded, setSummaryExpanded] = useState(false);
+  const [compacting, setCompacting] = useState(false);
   const [memoryFormOpen, setMemoryFormOpen] = useState(false);
+
+  const handleCompactCheckpoint = async () => {
+    if (!activeSession || compacting) return;
+    setCompacting(true);
+    try {
+      await apiClient.compactSession(activeSession.id);
+      setSummaryExpanded(true);
+    } finally {
+      setCompacting(false);
+    }
+  };
   const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
   const [memoryText, setMemoryText] = useState('');
   const [memoryCategory, setMemoryCategory] = useState<ProjectMemoryCategory>('preference');
@@ -226,24 +239,44 @@ export const HistoryDrawer: React.FC = () => {
 
               {/* 项目长期记忆区域 */}
               <div className="p-3 space-y-2">
-                {activeSession?.rollingSummary && (
+                {activeSession && (
                   <div className="rounded-md bg-ao-canvas border border-ao-hairline overflow-hidden">
-                    <button
-                      type="button"
-                      onClick={() => setSummaryExpanded((v) => !v)}
-                      className="w-full px-2.5 py-1.5 flex items-center justify-between text-[11px] text-ao-secondary hover:text-ao-primary cursor-pointer"
-                    >
-                      <span className="font-medium">
-                        当前会话前情摘要（已压缩 {activeSession.summarizedCount ?? 0} 条早期消息）
-                      </span>
-                      <ChevronDown
-                        className={`w-3.5 h-3.5 transition-transform ${
-                          summaryExpanded ? 'rotate-180' : ''
-                        }`}
-                      />
-                    </button>
-                    {summaryExpanded && (
-                      <div className="px-2.5 pb-2 pt-1 border-t border-ao-hairline text-[11px] text-ao-secondary whitespace-pre-wrap leading-relaxed max-h-[180px] overflow-y-auto">
+                    <div className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] text-ao-secondary">
+                      <button
+                        type="button"
+                        onClick={() => activeSession.rollingSummary && setSummaryExpanded((v) => !v)}
+                        className="flex items-center gap-1.5 text-left hover:text-ao-primary cursor-pointer min-w-0 flex-1"
+                      >
+                        <span className="font-medium truncate">
+                          {activeSession.rollingSummary
+                            ? `上下文检查点（已压缩 ${activeSession.summarizedCount ?? 0} 条早期消息）`
+                            : '上下文检查点（尚未触发压缩）'}
+                        </span>
+                        {activeSession.rollingSummary && (
+                          <ChevronDown
+                            className={`w-3.5 h-3.5 shrink-0 transition-transform ${
+                              summaryExpanded ? 'rotate-180' : ''
+                            }`}
+                          />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={compacting}
+                        onClick={() => void handleCompactCheckpoint()}
+                        title="立即生成或刷新 5 段式结构化 Checkpoint 压缩摘要"
+                        className="h-5 px-1.5 rounded bg-ao-surface hover:bg-ao-active border border-ao-hairline text-[10.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50"
+                      >
+                        {compacting ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3 h-3 text-ao-accent" />
+                        )}
+                        <span>{compacting ? '压缩中' : '压缩检查点'}</span>
+                      </button>
+                    </div>
+                    {activeSession.rollingSummary && summaryExpanded && (
+                      <div className="px-2.5 pb-2 pt-1.5 border-t border-ao-hairline text-[11px] text-ao-secondary whitespace-pre-wrap leading-relaxed max-h-[220px] overflow-y-auto">
                         {activeSession.rollingSummary}
                       </div>
                     )}

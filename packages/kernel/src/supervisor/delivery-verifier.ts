@@ -59,6 +59,11 @@ function extractUserIntentText(input: {
       if (
         trimmed.startsWith('[当前会话任务台账]') ||
         trimmed.startsWith('[最近对话记忆') ||
+        trimmed.startsWith('[关联历史记录原文召回') ||
+        trimmed.startsWith('[跨会话关联历史召回') ||
+        trimmed.startsWith('[历史全量归档查档能力]') ||
+        trimmed.startsWith('[会话前情提要') ||
+        trimmed.startsWith('[工作区长期记忆') ||
         trimmed.startsWith('[前置工程纪律:') ||
         trimmed.startsWith('[前置技能') ||
         trimmed.startsWith('[交付落地验收要求]') ||

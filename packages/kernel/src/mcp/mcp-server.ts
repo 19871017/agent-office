@@ -47,6 +47,19 @@ export interface InspectVerifyToolInput {
   threadId: string;
 }
 
+export interface SearchHistoryToolInput {
+  sessionId?: string;
+  query: string;
+  dateHint?: string;
+  includeCrossSession?: boolean;
+  limit?: number;
+}
+
+export interface ReadHistoryMessageToolInput {
+  messageId: string;
+  neighborRadius?: number;
+}
+
 /**
  * 统一工具调度器契约：同时供本地 MCP Server 与内核 Orchestrator 复用
  */
@@ -56,6 +69,34 @@ export interface SupervisorToolHandlers {
   proposeExecutionPlan: (input: ProposePlanToolInput) => Promise<PlanPayload>;
   dispatchWorker: (input: DispatchWorkerToolInput) => Promise<ThreadNode>;
   inspectAndVerify: (input: InspectVerifyToolInput) => Promise<ExecutionReceipt>;
+  searchConversationHistory?: (input: SearchHistoryToolInput) => Promise<{
+    total: number;
+    results: Array<{
+      messageId: string;
+      sessionId: string;
+      sessionTitle?: string;
+      type: string;
+      senderName?: string;
+      timestamp: number;
+      timeText: string;
+      excerpt: string;
+      fullLength: number;
+    }>;
+  }>;
+  readHistoryMessage?: (input: ReadHistoryMessageToolInput) => Promise<{
+    found: boolean;
+    sessionTitle?: string;
+    targetMessageId?: string;
+    messages: Array<{
+      messageId: string;
+      type: string;
+      senderName?: string;
+      timestamp: number;
+      timeText: string;
+      content: string;
+      isTarget: boolean;
+    }>;
+  }>;
 }
 
 const ProposedTaskSchema = z.object({
@@ -77,7 +118,7 @@ export class AgentOfficeMcpServer {
   constructor(private readonly handlers: SupervisorToolHandlers) {
     this.mcp = new McpServer({
       name: 'agent-office-supervisor',
-      version: '0.1.0',
+      version: '0.3.0',
     });
     this.registerCoreTools();
   }
@@ -229,6 +270,75 @@ export class AgentOfficeMcpServer {
               text: JSON.stringify(receipt, null, 2),
             },
           ],
+        };
+      }
+    );
+
+    this.mcp.registerTool(
+      'search_conversation_history',
+      {
+        description:
+          '从 ~/.agenthub/history.db 全量历史归档中检索早期对话原文（支持 FTS5 全文检索、时间提示如“昨天”“12月6日”及同工作区跨会话检索），用于精确找回被压缩摘要省略的历史记录。',
+        inputSchema: {
+          query: z.string().describe('检索关键词或核心问题短语，如“a股走势预测”'),
+          session_id: z.string().optional().describe('限定或优先加权的会话 ID'),
+          date_hint: z.string().optional().describe('可选日期线索，如“昨天”“昨晚”“前天”“12月6日”'),
+          include_cross_session: z
+            .boolean()
+            .optional()
+            .default(true)
+            .describe('是否同时检索同一工作区的其他历史会话，默认 true'),
+          limit: z.number().int().min(1).max(20).optional().default(8).describe('最多返回条数'),
+        },
+      },
+      async (args) => {
+        if (!this.handlers.searchConversationHistory) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ error: '历史检索处理器未挂载' }) }],
+          };
+        }
+        const res = await this.handlers.searchConversationHistory({
+          query: args.query,
+          sessionId: args.session_id,
+          dateHint: args.date_hint,
+          includeCrossSession: args.include_cross_session,
+          limit: args.limit,
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        };
+      }
+    );
+
+    this.mcp.registerTool(
+      'read_history_message',
+      {
+        description:
+          '根据 search_conversation_history 返回的 messageId 读取历史对话的完整未截断原文及其前后邻近问答上下文。',
+        inputSchema: {
+          message_id: z.string().describe('目标历史消息 ID'),
+          neighbor_radius: z
+            .number()
+            .int()
+            .min(0)
+            .max(5)
+            .optional()
+            .default(1)
+            .describe('前后附带的邻近对话条数，默认 1'),
+        },
+      },
+      async (args) => {
+        if (!this.handlers.readHistoryMessage) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ error: '历史原文读取器未挂载' }) }],
+          };
+        }
+        const res = await this.handlers.readHistoryMessage({
+          messageId: args.message_id,
+          neighborRadius: args.neighbor_radius,
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
         };
       }
     );
