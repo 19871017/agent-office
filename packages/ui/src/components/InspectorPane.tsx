@@ -4,9 +4,12 @@ import { FitAddon } from '@xterm/addon-fit';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   AlertTriangle,
+  Check,
   ChevronDown,
   ChevronRight,
   Cpu,
+  Crown,
+  ExternalLink,
   FileCode2,
   FileText,
   Folder,
@@ -19,12 +22,18 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Square,
   Terminal as TerminalIcon,
 } from 'lucide-react';
-import type { ExecutionReceipt, FileDiffEntry, ThreadNode } from '@agent-office/shared';
+import {
+  SUPERVISOR_STREAM_THREAD_ID,
+  type ExecutionReceipt,
+  type FileDiffEntry,
+  type ThreadNode,
+} from '@agent-office/shared';
 import { apiClient } from '../api/client';
-import { type InspectorTab, useOfficeStore } from '../store/useOfficeStore';
+import { type InspectorTab, getPtyBuffer, useOfficeStore } from '../store/useOfficeStore';
 import {
   SPRING_CONFIG,
   formatDuration,
@@ -486,6 +495,81 @@ const CodeWorktreeView: React.FC<{
             {receipt.summary && (
               <p className="text-[11.5px] text-ao-primary leading-snug">{receipt.summary}</p>
             )}
+            {receipt.deliveryCheck && (
+              <div
+                data-testid="inspector-delivery-check"
+                className="pt-1.5 mt-1.5 border-t border-ao-hairline/70 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span
+                    className={`inline-flex items-center gap-1 font-medium ${
+                      receipt.deliveryCheck.passed
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    {receipt.deliveryCheck.passed ? (
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>
+                      {receipt.deliveryCheck.passed ? '交付落地核验通过' : '交付落地存在缺失'}
+                    </span>
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  {receipt.deliveryCheck.checks
+                    .filter((c) => c.required || c.ok)
+                    .map((c) => (
+                      <div
+                        key={c.kind}
+                        className="flex items-start gap-1.5 text-[11px] leading-snug"
+                      >
+                        {c.ok ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />
+                        ) : (
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
+                        )}
+                        <div className="min-w-0">
+                          <span className="font-medium text-ao-primary">{c.label}</span>
+                          {typeof c.count === 'number' && c.count > 0 && (
+                            <span className="text-ao-muted font-mono-tabular ml-1">
+                              ({c.count})
+                            </span>
+                          )}
+                          <span className="text-ao-secondary ml-1.5">{c.detail}</span>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+                {receipt.deliveryCheck.landedAssets.some((a) => a.kind !== 'file') && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    {receipt.deliveryCheck.landedAssets
+                      .filter((a) => a.kind !== 'file')
+                      .map((asset) => {
+                        const params = new URLSearchParams({ path: asset.path });
+                        if (thread?.sessionId || sessionId) {
+                          params.set('sessionId', thread?.sessionId ?? sessionId ?? '');
+                        }
+                        if (thread?.id) params.set('threadId', thread.id);
+                        return (
+                          <a
+                            key={asset.path}
+                            href={`/api/workspace/asset?${params.toString()}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 text-[10.5px] font-mono-tabular"
+                          >
+                            <span className="truncate max-w-[160px]">{asset.path}</span>
+                            <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                          </a>
+                        );
+                      })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -610,8 +694,41 @@ const CodeWorktreeView: React.FC<{
   );
 };
 
-/** 实时终端流子组件（@xterm/xterm + FitAddon，双主题动态响应） */
-const LiveTerminalView: React.FC<{ thread: ThreadNode }> = ({ thread }) => {
+/**
+ * 在流式切片时避免切断 ANSI CSI / OSC 控制序列或 UTF-16 代理对
+ */
+function findAnsiSafeCutEnd(text: string, desiredLen: number): number {
+  if (desiredLen >= text.length) return text.length;
+  let cut = desiredLen;
+  // 避免把 UTF-16 代理对劈成两半
+  const code = text.charCodeAt(cut - 1);
+  if (code >= 0xd800 && code <= 0xdbff && cut < text.length) {
+    cut += 1;
+  }
+  const searchStart = Math.max(0, cut - 32);
+  const escIdx = text.lastIndexOf('\x1b', cut - 1);
+  if (escIdx >= searchStart) {
+    const tail = text.slice(escIdx);
+    const csiDone = /^\x1b\[[0-9;?]*[a-zA-Z]/.exec(tail);
+    const oscDone = /^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/.exec(tail);
+    const seqLen = csiDone ? csiDone[0].length : oscDone ? oscDone[0].length : -1;
+    if (seqLen > 0 && escIdx + seqLen > cut) {
+      return escIdx + seqLen;
+    }
+    if (seqLen < 0) {
+      // 序列还没收尾，安全切在 ESC 之前（若 escIdx === 0 则等下一次）
+      return escIdx > 0 ? escIdx : cut;
+    }
+  }
+  return cut;
+}
+
+/** 实时终端流子组件（@xterm/xterm + FitAddon，支持平滑 rAF 流式逐字刷新与主控虚拟终端流） */
+const LiveTerminalView: React.FC<{
+  threadId: string;
+  agentName: string;
+  logSnapshot?: string;
+}> = ({ threadId, agentName, logSnapshot }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const subscribePty = useOfficeStore((s) => s.subscribePty);
@@ -632,13 +749,15 @@ const LiveTerminalView: React.FC<{ thread: ThreadNode }> = ({ thread }) => {
 
     let disposed = false;
     let opened = false;
+    let pendingResetBeforeOpen = false;
     let openRafId: number | null = null;
     let fitRafId: number | null = null;
+    let streamRafId: number | null = null;
     let settledFitTimer: number | null = null;
     let resizeObserver: ResizeObserver | null = null;
     let dataDisposable: { dispose: () => void } | null = null;
     let unsubscribe: (() => void) | null = null;
-    const pendingChunks: string[] = [];
+    let queuedStream = '';
 
     const initialTheme =
       useOfficeStore.getState().resolvedTheme === 'light'
@@ -651,21 +770,72 @@ const LiveTerminalView: React.FC<{ thread: ThreadNode }> = ({ thread }) => {
       lineHeight: 1.4,
       fontFamily: "'JetBrains Mono', 'SF Mono', ui-monospace, Menlo, monospace",
       theme: initialTheme,
-      scrollback: 3000,
+      scrollback: 1000,
       convertEol: true,
     });
 
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
 
+    const isTermAtBottom = (): boolean => {
+      try {
+        const buf = term.buffer.active;
+        return buf.viewportY >= Math.max(0, buf.baseY - 2);
+      } catch {
+        return true;
+      }
+    };
+
+    const scheduleStreamFlush = () => {
+      if (disposed || !opened || streamRafId !== null || queuedStream.length === 0) return;
+      streamRafId = requestAnimationFrame(() => {
+        streamRafId = null;
+        if (disposed || !opened || queuedStream.length === 0) return;
+        const stickBottom = isTermAtBottom();
+
+        let sliceEnd: number;
+        if (queuedStream.length > 6000) {
+          sliceEnd = queuedStream.length;
+        } else if (queuedStream.length <= 20) {
+          sliceEnd = queuedStream.length;
+        } else {
+          const adaptive = Math.max(12, Math.ceil(queuedStream.length / 8));
+          sliceEnd = findAnsiSafeCutEnd(queuedStream, adaptive);
+        }
+
+        const chunk = queuedStream.slice(0, sliceEnd);
+        queuedStream = queuedStream.slice(sliceEnd);
+        if (chunk) {
+          term.write(chunk);
+          if (stickBottom) {
+            term.scrollToBottom();
+          }
+        }
+        if (queuedStream.length > 0) {
+          scheduleStreamFlush();
+        }
+      });
+    };
+
     // 同步订阅实时 PTY 流，确保在 rAF 打开 xterm 之前的过渡窗口期内不丢失任何增量块
-    unsubscribe = subscribePty(thread.id, (chunk) => {
+    unsubscribe = subscribePty(threadId, (chunk, opts) => {
       if (disposed) return;
+      if (opts?.reset) {
+        queuedStream = chunk || '';
+        if (opened) {
+          term.reset();
+          if (queuedStream.length > 0) {
+            scheduleStreamFlush();
+          }
+        } else {
+          pendingResetBeforeOpen = true;
+        }
+        return;
+      }
+      if (!chunk) return;
+      queuedStream += chunk;
       if (opened) {
-        term.write(chunk);
-        term.scrollToBottom();
-      } else {
-        pendingChunks.push(chunk);
+        scheduleStreamFlush();
       }
     });
 
@@ -674,12 +844,14 @@ const LiveTerminalView: React.FC<{ thread: ThreadNode }> = ({ thread }) => {
       if (el.clientWidth === 0 || el.clientHeight === 0) return;
       try {
         fitAddon.fit();
-        sendWsEvent({
-          type: 'PTY_RESIZE',
-          threadId: thread.id,
-          cols: term.cols,
-          rows: term.rows,
-        });
+        if (threadId !== SUPERVISOR_STREAM_THREAD_ID) {
+          sendWsEvent({
+            type: 'PTY_RESIZE',
+            threadId,
+            cols: term.cols,
+            rows: term.rows,
+          });
+        }
       } catch {
         // 容器尚未完成布局或已销毁时忽略
       }
@@ -695,21 +867,25 @@ const LiveTerminalView: React.FC<{ thread: ThreadNode }> = ({ thread }) => {
       opened = true;
       terminalRef.current = term;
 
-      const initialLog =
-        useOfficeStore.getState().ptyBuffers[thread.id] || thread.logSnapshot || '';
-      const queuedTail = pendingChunks.join('');
-      pendingChunks.length = 0;
+      const initialLog = pendingResetBeforeOpen
+        ? ''
+        : getPtyBuffer(threadId) || logSnapshot || '';
+      const queuedTail = queuedStream;
+      queuedStream = '';
 
       if (initialLog) {
         term.write(initialLog);
-        // 若 initialLog 尚未包含过渡期刚收到的 queuedTail，则补写入尾部
         if (queuedTail && !initialLog.endsWith(queuedTail)) {
-          term.write(queuedTail);
+          queuedStream = queuedTail;
         }
       } else if (queuedTail) {
-        term.write(queuedTail);
+        queuedStream = queuedTail;
       } else {
-        term.writeln(`\x1b[90m[${thread.agentName}] 等待实时终端流输出...\x1b[0m`);
+        term.writeln(`\x1b[90m[${agentName}] 等待实时终端流输出...\x1b[0m`);
+      }
+
+      if (queuedStream.length > 0) {
+        scheduleStreamFlush();
       }
 
       fitRafId = requestAnimationFrame(() => {
@@ -730,10 +906,10 @@ const LiveTerminalView: React.FC<{ thread: ThreadNode }> = ({ thread }) => {
       resizeObserver.observe(el);
 
       dataDisposable = term.onData((input) => {
-        if (!disposed) {
+        if (!disposed && threadId !== SUPERVISOR_STREAM_THREAD_ID) {
           sendWsEvent({
             type: 'PTY_INPUT',
-            threadId: thread.id,
+            threadId,
             data: input,
           });
         }
@@ -744,6 +920,7 @@ const LiveTerminalView: React.FC<{ thread: ThreadNode }> = ({ thread }) => {
       disposed = true;
       if (openRafId !== null) cancelAnimationFrame(openRafId);
       if (fitRafId !== null) cancelAnimationFrame(fitRafId);
+      if (streamRafId !== null) cancelAnimationFrame(streamRafId);
       if (settledFitTimer !== null) window.clearTimeout(settledFitTimer);
       unsubscribe?.();
       dataDisposable?.dispose();
@@ -767,7 +944,7 @@ const LiveTerminalView: React.FC<{ thread: ThreadNode }> = ({ thread }) => {
         }, 60);
       }
     };
-  }, [thread.id, subscribePty, sendWsEvent]);
+  }, [threadId, subscribePty, sendWsEvent]);
 
   return (
     <div
@@ -789,7 +966,8 @@ export const InspectorPane: React.FC = () => {
   const agents = useOfficeStore((s) => s.agents);
   const providers = useOfficeStore((s) => s.providers);
   const customAgents = useOfficeStore((s) => s.customAgents);
-  const ptyBuffers = useOfficeStore((s) => s.ptyBuffers);
+  const supervisorBuffer = useOfficeStore((s) => s.ptyBuffers[SUPERVISOR_STREAM_THREAD_ID] || '');
+  const supervisorStreaming = useOfficeStore((s) => s.supervisorStreaming);
   const selectedThreadId = useOfficeStore((s) => s.selectedThreadId);
   const inspectorTab = useOfficeStore((s) => s.inspectorTab);
   const selectThread = useOfficeStore((s) => s.selectThread);
@@ -803,8 +981,15 @@ export const InspectorPane: React.FC = () => {
   const [interveneText, setInterveneText] = useState('');
   const [quickInjectText, setQuickInjectText] = useState('');
 
+  const hasSupervisorStream = Boolean(supervisorBuffer || supervisorStreaming);
+  const supervisorAgent = useMemo(() => {
+    const supId = activeSession?.supervisorAgentId;
+    return agents.find((a) => a.id === supId) ?? agents.find((a) => a.isSupervisor) ?? agents[0];
+  }, [agents, activeSession?.supervisorAgentId]);
+
   const activeThread = useMemo(() => {
     if (threads.length === 0) return null;
+    if (selectedThreadId === SUPERVISOR_STREAM_THREAD_ID) return null;
     if (selectedThreadId) {
       const found = threads.find((t) => t.id === selectedThreadId);
       if (found) return found;
@@ -812,11 +997,131 @@ export const InspectorPane: React.FC = () => {
     return threads[0];
   }, [threads, selectedThreadId]);
 
+  const activeThreadBuffer = useOfficeStore((s) =>
+    activeThread ? s.ptyBuffers[activeThread.id] || '' : '',
+  );
+
+  const isSupervisorStreamSelected =
+    (selectedThreadId === SUPERVISOR_STREAM_THREAD_ID && (hasSupervisorStream || threads.length === 0)) ||
+    (!activeThread && hasSupervisorStream);
+
   useEffect(() => {
     setInterveneOpen(false);
     setInterveneText('');
     setQuickInjectText('');
-  }, [activeThread?.id]);
+  }, [activeThread?.id, isSupervisorStreamSelected]);
+
+  if (isSupervisorStreamSelected) {
+    const supLines = supervisorBuffer ? supervisorBuffer.split(/\r?\n/).filter(Boolean).length : 0;
+    const supName = supervisorAgent?.displayName || '皇冠主控';
+    return (
+      <div className="h-full flex flex-col overflow-hidden">
+        <div className="shrink-0 border-b border-ao-hairline px-4 py-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  supervisorStreaming ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500'
+                }`}
+              />
+              {threads.length > 0 ? (
+                <select
+                  aria-label="切换监视线程"
+                  value={SUPERVISOR_STREAM_THREAD_ID}
+                  onChange={(e) => selectThread(e.target.value, true, false)}
+                  className="min-w-0 max-w-[260px] bg-transparent text-[13px] font-medium text-ao-primary outline-none cursor-pointer truncate"
+                >
+                  <option value={SUPERVISOR_STREAM_THREAD_ID} className="bg-ao-surface text-ao-primary">
+                    👑 {supName} · 实时输出流
+                  </option>
+                  {threads.map((t) => (
+                    <option key={t.id} value={t.id} className="bg-ao-surface text-ao-primary">
+                      {t.title} ({t.agentName})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Crown className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                  <span className="text-[13px] font-medium text-ao-primary truncate">
+                    {supName} · 实时输出流
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              aria-label="折叠监视停靠栏"
+              onClick={() => setInspectorOpen(false)}
+              title="折叠监视停靠栏 (Esc)"
+              className="h-7 w-7 flex items-center justify-center rounded-md text-ao-muted hover:text-ao-primary hover:bg-ao-hover shrink-0 cursor-pointer"
+            >
+              <PanelRightClose className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="shrink-0 px-4 border-b border-ao-hairline flex items-center gap-5 bg-ao-surface">
+          {(
+            [
+              { id: 'terminal', label: '实时终端' },
+              { id: 'receipt', label: '代码工作树' },
+            ] as const
+          ).map((tab) => {
+            const active = (activeTab === 'receipt' ? 'receipt' : 'terminal') === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                data-testid={`inspector-tab-${tab.id}`}
+                onClick={() => setInspectorTab(tab.id)}
+                className={`relative py-2.5 text-[12px] font-medium transition-colors cursor-pointer ${
+                  active ? 'text-ao-primary' : 'text-ao-muted hover:text-ao-secondary'
+                }`}
+              >
+                {tab.label}
+                {active && <span className="absolute left-0 right-0 bottom-0 h-[2px] bg-ao-primary" />}
+              </button>
+            );
+          })}
+        </div>
+
+        {activeTab === 'receipt' ? (
+          <CodeWorktreeView
+            sessionId={activeSession?.id}
+            workspacePath={activeSession?.workspacePath || workspacePath}
+          />
+        ) : (
+          <div className="flex-1 min-h-0 flex flex-col">
+            <div
+              data-testid="terminal-live-status"
+              className="shrink-0 px-4 py-1.5 bg-ao-rail border-b border-ao-hairline flex items-center justify-between gap-2 text-[11px] text-ao-muted font-mono-tabular"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    supervisorStreaming ? 'bg-emerald-500 animate-pulse' : 'bg-emerald-500'
+                  }`}
+                />
+                <span className={supervisorStreaming ? 'text-emerald-500 font-medium shrink-0' : 'shrink-0'}>
+                  {supervisorStreaming ? '主控流式输出传输中' : '主控流式输出完成'}
+                </span>
+                <span className="text-ao-muted shrink-0">· {supLines} 行</span>
+              </div>
+            </div>
+            <div className="flex-1 min-h-0">
+              <LiveTerminalView
+                threadId={SUPERVISOR_STREAM_THREAD_ID}
+                agentName={supName}
+                logSnapshot={supervisorBuffer}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   if (!activeThread) {
     return (
@@ -884,7 +1189,7 @@ export const InspectorPane: React.FC = () => {
     providers,
     customAgents,
     threads,
-    ptyBuffers,
+    ptyBuffers: activeThreadBuffer ? { [activeThread.id]: activeThreadBuffer } : {},
   });
   const isRunning =
     activeThread.status === 'RUNNING' ||
@@ -921,13 +1226,18 @@ export const InspectorPane: React.FC = () => {
               className="w-2 h-2 rounded-full shrink-0"
               style={{ backgroundColor: meta.color }}
             />
-            {threads.length > 1 ? (
+            {threads.length > 1 || hasSupervisorStream ? (
               <select
                 aria-label="切换监视线程"
                 value={activeThread.id}
                 onChange={(e) => selectThread(e.target.value, true, false)}
                 className="min-w-0 max-w-[240px] bg-transparent text-[13px] font-medium text-ao-primary outline-none cursor-pointer truncate"
               >
+                {hasSupervisorStream && (
+                  <option value={SUPERVISOR_STREAM_THREAD_ID} className="bg-ao-surface text-ao-primary">
+                    👑 {supervisorAgent?.displayName || '皇冠主控'} · 实时输出流
+                  </option>
+                )}
                 {threads.map((t) => (
                   <option key={t.id} value={t.id} className="bg-ao-surface text-ao-primary">
                     {t.title} ({t.agentName})
@@ -1147,7 +1457,7 @@ export const InspectorPane: React.FC = () => {
       {/* Tab 内容区 */}
       <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
         {activeTab === 'terminal' && (() => {
-          const liveBuffer = ptyBuffers[activeThread.id] || activeThread.logSnapshot || '';
+          const liveBuffer = activeThreadBuffer || activeThread.logSnapshot || '';
           const lineCount = liveBuffer ? liveBuffer.split(/\r?\n/).filter(Boolean).length : 0;
           return (
             <div className="flex-1 min-h-0 flex flex-col">
@@ -1188,7 +1498,11 @@ export const InspectorPane: React.FC = () => {
                 )}
               </div>
               <div className="flex-1 min-h-0">
-                <LiveTerminalView thread={activeThread} />
+                <LiveTerminalView
+                  threadId={activeThread.id}
+                  agentName={activeThread.agentName}
+                  logSnapshot={activeThread.logSnapshot}
+                />
               </div>
 
             {/* 常驻精密 PTY 快捷纠偏注入栏 */}

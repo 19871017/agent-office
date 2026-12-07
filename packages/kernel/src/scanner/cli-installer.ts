@@ -53,9 +53,20 @@ export class CliInstaller {
     });
 
     const isWin = process.platform === 'win32';
-    const parts = def.installCommand.split(/\s+/);
-    const cmd = isWin ? 'cmd.exe' : parts[0];
-    const args = isWin ? ['/c', def.installCommand] : parts.slice(1);
+    const hasShellSyntax = /[|&;<>()"']/.test(def.installCommand);
+    let cmd: string;
+    let args: string[];
+    if (isWin) {
+      cmd = 'cmd.exe';
+      args = ['/c', def.installCommand];
+    } else if (hasShellSyntax) {
+      cmd = '/bin/bash';
+      args = ['-lc', def.installCommand];
+    } else {
+      const parts = def.installCommand.split(/\s+/);
+      cmd = parts[0];
+      args = parts.slice(1);
+    }
 
     let progress = 12;
     let lastErrorLine = '';

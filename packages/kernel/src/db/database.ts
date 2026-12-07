@@ -31,9 +31,12 @@ export function initDatabase(dbPath: string = getHistoryDbPath()): DatabaseSync 
     timeout: 5000,
   });
 
-  // 开启 WAL 模式提高并发读写性能
+  // 开启 WAL 模式提高并发读写性能，并限制 WAL 膨胀与临时表内存占用
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA wal_autocheckpoint = 200;');
+  db.exec('PRAGMA journal_size_limit = 2097152;');
+  db.exec('PRAGMA temp_store = MEMORY;');
 
   // 建表语句
   db.exec(`
@@ -150,7 +153,57 @@ export function initDatabase(dbPath: string = getHistoryDbPath()): DatabaseSync 
       value_json TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS dispatch_transcripts (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      timestamp INTEGER NOT NULL,
+      supervisor_id TEXT NOT NULL,
+      supervisor_name TEXT NOT NULL,
+      worker_agent_id TEXT NOT NULL,
+      worker_agent_name TEXT NOT NULL,
+      model_id TEXT NOT NULL,
+      route_stage TEXT,
+      task_title TEXT NOT NULL,
+      dispatched_prompt TEXT NOT NULL,
+      system_prompt TEXT,
+      prerequisite_skills_json TEXT NOT NULL DEFAULT '[]',
+      is_direct_mention INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_dispatch_transcripts_time
+      ON dispatch_transcripts(timestamp DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_dispatch_transcripts_session_time
+      ON dispatch_transcripts(session_id, timestamp DESC);
   `);
 
+  ensureColumn(db, 'sessions', 'rolling_summary', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'sessions', 'summarized_count', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'project_memories', 'category', "TEXT NOT NULL DEFAULT 'experience'");
+  ensureColumn(db, 'project_memories', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
+
+  // 启动轻量存量瘦身：裁剪超长历史终端日志快照，避免数据库无界膨胀
+  try {
+    db.exec(`
+      UPDATE thread_nodes
+      SET log_snapshot = substr(log_snapshot, -16000)
+      WHERE length(log_snapshot) > 16000;
+    `);
+    db.exec('PRAGMA optimize;');
+  } catch {
+    // 忽略维护语句异常，不阻塞服务启动
+  }
+
   return db;
+}
+
+/** 幂等增量加列迁移：仅当目标表缺少指定列时执行 ALTER TABLE */
+function ensureColumn(db: DatabaseSync, table: string, column: string, ddl: string): void {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: unknown }>;
+  const exists = rows.some((r) => r.name === column);
+  if (!exists) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl};`);
+  }
 }

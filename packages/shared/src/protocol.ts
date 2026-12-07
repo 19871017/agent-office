@@ -15,7 +15,9 @@ import type {
   CliStoreItem,
   CustomAgentConfig,
   PlanStatus,
+  PrerequisiteScope,
   ProjectMemory,
+  ProjectMemoryCategory,
   ProviderConfig,
   ProviderType,
   SessionSummary,
@@ -28,6 +30,11 @@ export type { PlanStatus };
  * 调度内核默认监听端口
  */
 export const DEFAULT_KERNEL_PORT = 3001 as const;
+
+/**
+ * 皇冠主控在右侧实时终端中使用的虚拟流式线程 ID
+ */
+export const SUPERVISOR_STREAM_THREAD_ID = '__supervisor__' as const;
 
 /**
  * 群聊时间轴消息类型
@@ -70,6 +77,8 @@ export interface PlanPayload {
   status: 'PENDING' | 'APPROVED' | 'REVISION_REQUESTED' | 'CANCELLED';
   /** 本次规划匹配挂载的 Skill 名称 */
   skillName?: string;
+  /** 本次规划生效的前置技能名称列表 */
+  prerequisiteSkills?: string[];
   /** 完善后的 Markdown 技术执行方案书 */
   planMarkdown: string;
   /** 拆解后的子任务清单 */
@@ -114,8 +123,10 @@ export interface ChatMessage {
   skillUsed?: string;
   /** 方案审批卡片数据（仅 PLAN_APPROVAL_CARD / SUPERVISOR_PLAN） */
   planPayload?: PlanPayload;
-  /** 关联的工作流线程节点 ID（仅 THREAD_CARD） */
+  /** 关联的工作流线程节点 ID（仅 THREAD_CARD / EXECUTION_FEEDBACK） */
   linkedThreadId?: string;
+  /** 是否处于实时流式输出中 */
+  streaming?: boolean;
   /** 消息时间戳（毫秒） */
   timestamp: number;
 }
@@ -149,6 +160,63 @@ export interface FileDiffEntry {
 }
 
 /**
+ * 交付落地核验维度分类
+ */
+export type DeliveryCheckKind = 'text' | 'link' | 'image' | 'html_svg' | 'file';
+
+/**
+ * 单项交付物核验结果明细
+ */
+export interface DeliveryCheckItem {
+  /** 核验维度 */
+  kind: DeliveryCheckKind;
+  /** 展示名称（如 文本回答 / 链接 / 图片 / HTML / SVG / 文件落地） */
+  label: string;
+  /** 是否为本任务强要求交付项 */
+  required: boolean;
+  /** 是否通过核验 */
+  ok: boolean;
+  /** 核验命中的数量（如链接数、文件数、图片数） */
+  count?: number;
+  /** 具体核验说明 */
+  detail: string;
+}
+
+/**
+ * 已核实在磁盘落地的产物引用
+ */
+export interface LandedAssetRef {
+  /** 相对工作区路径 */
+  path: string;
+  /** 资产分类 */
+  kind: 'image' | 'html_svg' | 'file';
+  /** 文件字节大小 */
+  sizeBytes?: number;
+}
+
+/**
+ * 子任务执行完成后的通用交付落地核验结果
+ */
+export interface DeliveryVerificationResult {
+  /** 所有强要求交付项是否全部落地通过 */
+  passed: boolean;
+  /** 根据用户需求推断的期望交付物维度列表 */
+  expectedKinds: DeliveryCheckKind[];
+  /** 逐项核验结果明细 */
+  checks: DeliveryCheckItem[];
+  /** 未通过的强要求项中文名称列表 */
+  missingLabels: string[];
+  /** 从输出或产物中提取并去重后的有效 http(s):// 链接（最多 12 条） */
+  links: string[];
+  /** 已在磁盘核实存在的图片 / HTML / SVG / 产物文件（最多 12 项） */
+  landedAssets: LandedAssetRef[];
+  /** 简明中文总结 */
+  summary: string;
+  /** 未通过时供返工使用的精准纠偏指令 */
+  reworkReason?: string;
+}
+
+/**
  * 子任务执行完成后的验收回执
  */
 export interface ExecutionReceipt {
@@ -170,6 +238,8 @@ export interface ExecutionReceipt {
   testOutput?: string;
   /** 逐文件 Diff 明细 */
   files: FileDiffEntry[];
+  /** 通用交付落地核验结果（向后兼容旧版回执，可选） */
+  deliveryCheck?: DeliveryVerificationResult;
   /** 验收完成时间戳（毫秒） */
   verifiedAt: number;
 }
@@ -293,8 +363,23 @@ export type WsServerEvent =
   | { type: 'SESSION_UPDATED'; session: SessionSummary }
   | { type: 'MESSAGE_ADDED'; message: ChatMessage }
   | { type: 'MESSAGE_UPDATED'; message: ChatMessage }
+  | {
+      type: 'MESSAGE_STREAM_DELTA';
+      sessionId: string;
+      messageId: string;
+      delta: string;
+      content?: string;
+      timestamp: number;
+    }
   | { type: 'THREAD_UPDATED'; thread: ThreadNode }
-  | { type: 'PTY_DATA'; threadId: string; sessionId: string; data: string; timestamp: number }
+  | {
+      type: 'PTY_DATA';
+      threadId: string;
+      sessionId: string;
+      data: string;
+      reset?: boolean;
+      timestamp: number;
+    }
   | { type: 'CLI_INSTALL_PROGRESS'; payload: CliInstallProgress }
   | { type: 'AGENTS_UPDATED'; agents: AgentInfo[]; cliStore: CliStoreItem[] }
   | { type: 'MEMORY_ADDED'; memory: ProjectMemory }
@@ -330,6 +415,22 @@ export interface CreateSessionRequest {
 }
 
 /**
+ * 新增或编辑项目长期记忆请求参数
+ */
+export interface UpsertMemoryRequest {
+  /** 若提供则更新指定记忆条目，否则新建 */
+  id?: string;
+  /** 所属工作区路径 */
+  workspacePath: string;
+  /** 记忆正文摘要 */
+  ruleSummary: string;
+  /** 记忆分类 */
+  category?: ProjectMemoryCategory;
+  /** 是否置顶 */
+  pinned?: boolean;
+}
+
+/**
  * 更新会话配置请求参数
  */
 export interface UpdateSessionRequest {
@@ -355,6 +456,8 @@ export interface SendMessageRequest {
   targetAgentId?: string;
   /** 显式指定的 /skill:技能名 */
   skillName?: string;
+  /** 本轮指令临时跳过前置技能自动注入 */
+  disablePrerequisites?: boolean;
   /** 思考强度模式（默认 auto 自适应，也可手动锁定 low/medium/high） */
   thinkingMode?: ThinkingMode;
 }
@@ -423,6 +526,10 @@ export interface UpsertSkillRequest {
   content: string;
   /** 是否启用 */
   enabled?: boolean;
+  /** 是否设为前置技能 */
+  isPrerequisite?: boolean;
+  /** 前置技能作用域（both / supervisor / worker） */
+  prerequisiteScope?: PrerequisiteScope;
 }
 
 /**
@@ -435,6 +542,10 @@ export interface ImportSkillRequest {
   content: string;
   /** 导入后是否默认启用 */
   enabled?: boolean;
+  /** 是否设为前置技能 */
+  isPrerequisite?: boolean;
+  /** 前置技能作用域（both / supervisor / worker） */
+  prerequisiteScope?: PrerequisiteScope;
 }
 
 /**
@@ -561,7 +672,13 @@ export interface UpdateModelRoutingPolicyRequest {
   maxTokensPerModel?: number;
   /** 是否仅在本地已安装 CLI 工具间调度子任务（不自动混入第三方 API 中转服务商） */
   workerCliOnly?: boolean;
+  /** 子 Agent 单任务超时保护秒数（0 表示不限时，>0 范围建议 30~7200 秒） */
+  workerTimeoutSeconds?: number;
   supervisorPreferredModel?: string;
+  /** 皇冠主控管理者人设（规划与直答的系统提示词） */
+  supervisorSystemPrompt?: string;
+  /** 主控派发给子 Agent 的统一前置交代话术 */
+  workerDispatchPreface?: string;
   manualFallback?: ManualFallbackModel | null;
 }
 

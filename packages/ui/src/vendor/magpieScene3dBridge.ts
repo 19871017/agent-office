@@ -1,4 +1,7 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import type { Office3DDiyItem, Office3DLightingMode } from '@agent-office/shared';
 import scene3dScriptUrl from './magpie-scene3d.js?url';
 
 /**
@@ -59,6 +62,7 @@ export interface MagpieSceneAgent {
     color: string;
   };
   status: 'thinking' | 'executing' | 'replying' | 'waiting' | 'done' | 'error' | 'idle';
+  isSupervisor?: boolean;
   sub?: string;
   title?: string;
   project?: string;
@@ -76,6 +80,15 @@ export interface MagpieAnchor {
   visible: boolean;
 }
 
+export interface MagpieLightingState {
+  hour: number;
+  timeText: string;
+  phase: string;
+  lampsOn: boolean;
+  lampFactor: number;
+  mode: Office3DLightingMode;
+}
+
 export interface MagpieSceneOptions {
   scene?: MagpieSceneId;
   quality?: MagpieQuality;
@@ -84,6 +97,9 @@ export interface MagpieSceneOptions {
   azimuth?: number;
   polar?: number;
   now?: Date;
+  lightingMode?: Office3DLightingMode;
+  diyItems?: Office3DDiyItem[];
+  avatarGlbUrl?: string;
   agents?: MagpieSceneAgent[];
   onFrame?: (anchors: MagpieAnchor[]) => void;
 }
@@ -100,7 +116,13 @@ export interface MagpieScene3DInstance {
   setSelected: (key: string | null) => MagpieScene3DInstance;
   setScene: (id: MagpieSceneId) => MagpieScene3DInstance;
   setQuality: (quality: MagpieQuality) => MagpieScene3DInstance;
-  setTime: (date?: Date) => MagpieScene3DInstance;
+  setTime: (date?: Date | null) => MagpieScene3DInstance;
+  setLightingMode: (mode: Office3DLightingMode) => MagpieScene3DInstance;
+  setPreviewHour: (hour: number | null) => MagpieScene3DInstance;
+  getLightingState: () => MagpieLightingState;
+  setCustomProps: (items: Office3DDiyItem[]) => MagpieScene3DInstance;
+  setAvatarGlbUrl: (url: string | null) => MagpieScene3DInstance;
+  pickFloorPoint: (px: number, py: number) => { x: number; z: number } | null;
   setZoom: (zoom: number) => MagpieScene3DInstance;
   resize: () => MagpieScene3DInstance;
   hit: (px: number, py: number) => string;
@@ -117,6 +139,8 @@ export interface MagpieScene3DConstructor {
 
 interface GlobalWithMagpie {
   THREE?: typeof THREE;
+  THREE_GLTFLoader?: typeof GLTFLoader;
+  THREE_RoomEnvironment?: typeof RoomEnvironment;
   AgentOfficeScene3D?: MagpieScene3DConstructor;
 }
 
@@ -124,12 +148,18 @@ let loadPromise: Promise<MagpieScene3DConstructor> | null = null;
 
 /**
  * 单例加载 Magpie AgentOfficeScene3D：
- * 提前将本地 three@^0.169.0 挂载到 globalThis.THREE，再导入 MIT 许可的 IIFE 引擎。
+ * 提前将本地 three@^0.169.0、GLTFLoader 与 RoomEnvironment 挂载到 globalThis，再导入 MIT 许可的 IIFE 引擎。
  */
 export async function loadMagpieScene3D(): Promise<MagpieScene3DConstructor> {
   const g = globalThis as unknown as GlobalWithMagpie;
   if (!g.THREE) {
     g.THREE = THREE;
+  }
+  if (!g.THREE_GLTFLoader) {
+    g.THREE_GLTFLoader = GLTFLoader;
+  }
+  if (!g.THREE_RoomEnvironment) {
+    g.THREE_RoomEnvironment = RoomEnvironment;
   }
   if (g.AgentOfficeScene3D) {
     return g.AgentOfficeScene3D;

@@ -7,6 +7,7 @@ import {
   Download,
   FileUp,
   Layers,
+  MessageSquareText,
   Monitor,
   Moon,
   Network,
@@ -21,6 +22,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  PrerequisiteScope,
   ProviderType,
   SkillItem,
   TestProviderResult,
@@ -32,6 +34,7 @@ import {
   useOfficeStore,
 } from '../store/useOfficeStore';
 import { SPRING_CONFIG } from '../utils/format';
+import { DispatchLogsTab } from './DispatchLogsTab';
 import { LocalRelaysTab } from './LocalRelaysTab';
 import { RoutingPolicyTab } from './RoutingPolicyTab';
 
@@ -567,6 +570,8 @@ const SkillsTab: React.FC = () => {
   const [triggersText, setTriggersText] = useState('');
   const [content, setContent] = useState('');
   const [enabled, setEnabled] = useState(true);
+  const [isPrerequisite, setIsPrerequisite] = useState(false);
+  const [prerequisiteScope, setPrerequisiteScope] = useState<PrerequisiteScope>('both');
   const [saving, setSaving] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -580,6 +585,8 @@ const SkillsTab: React.FC = () => {
       setTriggersText('');
       setContent('# 技能执行规范 (SKILL.md)\n\n## 1. 目标与边界\n\n## 2. 验收清单\n- ');
       setEnabled(true);
+      setIsPrerequisite(false);
+      setPrerequisiteScope('both');
       return;
     }
     setSelectedId(sk.id);
@@ -589,6 +596,8 @@ const SkillsTab: React.FC = () => {
     setTriggersText(sk.triggers.join(', '));
     setContent(sk.content);
     setEnabled(sk.enabled);
+    setIsPrerequisite(Boolean(sk.isPrerequisite));
+    setPrerequisiteScope(sk.prerequisiteScope ?? 'both');
   };
 
   useEffect(() => {
@@ -609,6 +618,8 @@ const SkillsTab: React.FC = () => {
       triggers: sk.triggers,
       content: sk.content,
       enabled: !sk.enabled,
+      isPrerequisite: Boolean(sk.isPrerequisite),
+      prerequisiteScope: sk.prerequisiteScope ?? 'both',
     });
     if (selectedId === sk.id) {
       setEnabled(!sk.enabled);
@@ -632,6 +643,8 @@ const SkillsTab: React.FC = () => {
         triggers,
         content,
         enabled,
+        isPrerequisite,
+        prerequisiteScope: isPrerequisite ? prerequisiteScope : undefined,
       });
       loadSkillIntoEditor(saved);
     } finally {
@@ -704,7 +717,20 @@ const SkillsTab: React.FC = () => {
                   }`}
                 >
                   <div className="min-w-0">
-                    <div className="text-[12px] text-ao-primary font-medium truncate">{sk.name}</div>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-[12px] text-ao-primary font-medium truncate">
+                        {sk.name}
+                      </span>
+                      {sk.isPrerequisite && (
+                        <span className="shrink-0 px-1.5 py-0.5 rounded text-[9.5px] font-medium bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-500/30 leading-none">
+                          {sk.prerequisiteScope === 'supervisor'
+                            ? '前置·主控'
+                            : sk.prerequisiteScope === 'worker'
+                              ? '前置·执行'
+                              : '前置'}
+                        </span>
+                      )}
+                    </div>
                     <div className="text-[10px] text-ao-muted font-mono-tabular truncate">
                       {sk.filename}
                     </div>
@@ -731,6 +757,9 @@ const SkillsTab: React.FC = () => {
               );
             })
           )}
+        </div>
+        <div className="px-2.5 py-2 border-t border-ao-hairline text-[10.5px] leading-relaxed text-ao-muted bg-ao-surface/50">
+          前置技能会优先注入主控与子 Agent；普通技能由皇冠主控按关键词或 /skill:名 自动挂载。
         </div>
       </div>
 
@@ -773,6 +802,36 @@ const SkillsTab: React.FC = () => {
             placeholder="简述主控加载该 Skill 时的适用场景..."
             className={inputClass}
           />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border border-ao-hairline bg-ao-surface/60">
+          <label className="flex items-center gap-2 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={isPrerequisite}
+              onChange={(e) => setIsPrerequisite(e.target.checked)}
+              className="w-3.5 h-3.5 rounded accent-amber-500 cursor-pointer"
+            />
+            <span className="text-[11.5px] text-ao-primary">
+              设为前置技能
+              <span className="text-ao-muted ml-1.5">
+                （工程任务自动优先注入，不挤占领域技能匹配）
+              </span>
+            </span>
+          </label>
+
+          {isPrerequisite && (
+            <select
+              aria-label="前置技能作用域"
+              value={prerequisiteScope}
+              onChange={(e) => setPrerequisiteScope(e.target.value as PrerequisiteScope)}
+              className="h-6 px-2 rounded bg-ao-elevated border border-ao-hairline focus:border-ao-strong outline-none text-[11px] text-ao-primary cursor-pointer"
+            >
+              <option value="both">全链路（主控+执行）</option>
+              <option value="supervisor">仅皇冠主控</option>
+              <option value="worker">仅执行子Agent</option>
+            </select>
+          )}
         </div>
 
         <div className="flex-1 flex flex-col min-h-[200px]">
@@ -947,6 +1006,7 @@ const NAV_ITEMS: { key: SettingsTab; label: string; icon: React.ReactNode }[] = 
   { key: 'providers', label: '模型与服务商', icon: <Cpu className="w-3.5 h-3.5" /> },
   { key: 'relays', label: '本地中转网关', icon: <Network className="w-3.5 h-3.5" /> },
   { key: 'routing', label: '智能路由与兜底', icon: <Route className="w-3.5 h-3.5" /> },
+  { key: 'dispatch', label: '派单对话记录', icon: <MessageSquareText className="w-3.5 h-3.5" /> },
   { key: 'skills', label: '技能库 (Skills)', icon: <Layers className="w-3.5 h-3.5" /> },
   { key: 'cli', label: 'CLI 招聘商店', icon: <Download className="w-3.5 h-3.5" /> },
 ];
@@ -1068,6 +1128,7 @@ export const SettingsModal: React.FC = () => {
                 {activeTab === 'providers' && <ProvidersTab />}
                 {activeTab === 'relays' && <LocalRelaysTab />}
                 {activeTab === 'routing' && <RoutingPolicyTab />}
+                {activeTab === 'dispatch' && <DispatchLogsTab />}
                 {activeTab === 'skills' && <SkillsTab />}
                 {activeTab === 'cli' && <CliStoreTab />}
               </div>

@@ -7,6 +7,7 @@ import type {
   ProviderConfig,
   ThinkingLevel,
 } from '@agent-office/shared';
+import { getAgentHubRootDir } from '../db/database.js';
 
 export interface ApiUsageTelemetry {
   promptTokens?: number;
@@ -60,6 +61,8 @@ const DEFAULT_CLI_MODELS: Record<string, { modelId: string; limitTokens: number 
   codex: { modelId: 'o4-mini', limitTokens: 200_000 },
   opencode: { modelId: 'opencode-default', limitTokens: 128_000 },
   aider: { modelId: 'claude-3-7-sonnet', limitTokens: 128_000 },
+  antigravity: { modelId: 'gemini-2.5-pro', limitTokens: 1_000_000 },
+  grok: { modelId: 'grok-4', limitTokens: 256_000 },
 };
 
 function inferModelContextLimit(modelId: string): number {
@@ -69,6 +72,8 @@ function inferModelContextLimit(modelId: string): number {
   if (lower.includes('o3') || lower.includes('o4')) return 200_000;
   if (lower.includes('gpt-4o') || lower.includes('gpt-4.1')) return 128_000;
   if (lower.includes('gemini')) return 1_000_000;
+  if (lower.includes('grok-4')) return 256_000;
+  if (lower.includes('grok')) return 131_072;
   if (lower.includes('deepseek')) return 128_000;
   return 128_000;
 }
@@ -137,6 +142,108 @@ function parseTokenScale(rawNumber: string, suffix?: string): number {
  */
 export class ModelQuotaTracker {
   private readonly records = new Map<string, InternalQuotaRecord>();
+  private readonly persistPath: string;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(persistPath?: string) {
+    this.persistPath = persistPath ?? path.join(getAgentHubRootDir(), 'quota-usage.json');
+    this.loadPersistedUsage();
+  }
+
+  private loadPersistedUsage(): void {
+    try {
+      if (!fs.existsSync(this.persistPath)) return;
+      const raw = fs.readFileSync(this.persistPath, 'utf8');
+      const parsed = JSON.parse(raw) as Record<
+        string,
+        Partial<{
+          modelId: string;
+          usedTokens: number;
+          promptTokens: number;
+          completionTokens: number;
+          thinkingLevel: ThinkingLevel;
+          source: AgentModelQuota['source'];
+          updatedAt: number;
+        }>
+      >;
+      if (!parsed || typeof parsed !== 'object') return;
+      for (const [agentId, item] of Object.entries(parsed)) {
+        if (!item || typeof item !== 'object') continue;
+        const usedTokens =
+          typeof item.usedTokens === 'number' && Number.isFinite(item.usedTokens)
+            ? Math.max(0, Math.round(item.usedTokens))
+            : 0;
+        const promptTokens =
+          typeof item.promptTokens === 'number' && Number.isFinite(item.promptTokens)
+            ? Math.max(0, Math.round(item.promptTokens))
+            : 0;
+        const completionTokens =
+          typeof item.completionTokens === 'number' && Number.isFinite(item.completionTokens)
+            ? Math.max(0, Math.round(item.completionTokens))
+            : 0;
+        const modelId =
+          typeof item.modelId === 'string' && item.modelId.trim()
+            ? item.modelId.trim()
+            : DEFAULT_CLI_MODELS[agentId]?.modelId || 'default-model';
+        this.records.set(agentId, {
+          modelId,
+          unlimited: true,
+          limitTokens:
+            DEFAULT_CLI_MODELS[agentId]?.limitTokens ?? inferModelContextLimit(modelId),
+          usedTokens,
+          promptTokens,
+          completionTokens,
+          ...(item.thinkingLevel ? { thinkingLevel: item.thinkingLevel } : {}),
+          source: item.source ?? (DEFAULT_CLI_MODELS[agentId] ? 'cli-config' : 'session-budget'),
+          updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : Date.now(),
+        });
+      }
+    } catch {
+      // 忽略损坏的用量持久化文件
+    }
+  }
+
+  flushPersistence(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    try {
+      const dir = path.dirname(this.persistPath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const snapshot: Record<string, unknown> = {};
+      for (const [agentId, rec] of this.records.entries()) {
+        if (rec.usedTokens <= 0 && rec.promptTokens <= 0 && rec.completionTokens <= 0) {
+          continue;
+        }
+        snapshot[agentId] = {
+          modelId: rec.modelId,
+          usedTokens: rec.usedTokens,
+          promptTokens: rec.promptTokens,
+          completionTokens: rec.completionTokens,
+          ...(rec.thinkingLevel ? { thinkingLevel: rec.thinkingLevel } : {}),
+          source: rec.source,
+          updatedAt: rec.updatedAt,
+        };
+      }
+      fs.writeFileSync(this.persistPath, JSON.stringify(snapshot, null, 2), 'utf8');
+    } catch {
+      // 忽略磁盘写入异常
+    }
+  }
+
+  private schedulePersist(): void {
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      this.flushPersistence();
+    }, 300);
+    if (typeof this.persistTimer.unref === 'function') {
+      this.persistTimer.unref();
+    }
+  }
 
   private ensureRecord(agentId: string, fallbackModel?: string): InternalQuotaRecord {
     const existing = this.records.get(agentId);
@@ -261,6 +368,97 @@ export class ModelQuotaTracker {
       'aider',
       aiderModel,
       inferModelContextLimit(aiderModel),
+      now
+    );
+
+    // 5. Antigravity CLI (~/.gemini/antigravity-cli/settings.json 或 magpie-settings.json)
+    let agyModel = process.env.ANTIGRAVITY_MODEL || '';
+    const agyDir = path.join(home, '.gemini', 'antigravity-cli');
+    for (const filename of ['settings.json', 'magpie-settings.json']) {
+      if (agyModel) break;
+      const candidate = path.join(agyDir, filename);
+      try {
+        if (!fs.existsSync(candidate)) continue;
+        const raw = fs.readFileSync(candidate, 'utf8');
+        const parsed = JSON.parse(raw) as { model?: unknown; defaultModel?: unknown };
+        if (typeof parsed.model === 'string' && parsed.model.trim()) {
+          agyModel = parsed.model.trim();
+        } else if (typeof parsed.defaultModel === 'string' && parsed.defaultModel.trim()) {
+          agyModel = parsed.defaultModel.trim();
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (!agyModel) {
+      agyModel = DEFAULT_CLI_MODELS.antigravity.modelId;
+    }
+    this.applyCliConfigProbe(
+      'antigravity',
+      agyModel,
+      inferModelContextLimit(agyModel),
+      now
+    );
+
+    // 6. Grok CLI (~/.grok/config.toml [models].default 或 ~/.grok/settings.json)
+    let grokModel = process.env.GROK_MODEL || '';
+    let grokContextWindow = 0;
+    const grokConfigPath = path.join(home, '.grok', 'config.toml');
+    const grokSettingsPath = path.join(home, '.grok', 'settings.json');
+    try {
+      if (fs.existsSync(grokConfigPath)) {
+        const raw = fs.readFileSync(grokConfigPath, 'utf8');
+        if (!grokModel) {
+          const modelsStart = raw.match(/^\s*\[models\]\s*$/m);
+          if (modelsStart && modelsStart.index !== undefined) {
+            const rest = raw.slice(modelsStart.index + modelsStart[0].length);
+            const nextSec = rest.search(/^\s*\[/m);
+            const modelsSection = nextSec >= 0 ? rest.slice(0, nextSec) : rest;
+            const defMatch = modelsSection.match(/^\s*default\s*=\s*["']([^"']+)["']/m);
+            if (defMatch?.[1]?.trim()) {
+              grokModel = defMatch[1].trim();
+            }
+          }
+          if (!grokModel) {
+            const headerIdx = raw.search(/^\s*\[/m);
+            const topSection = headerIdx >= 0 ? raw.slice(0, headerIdx) : raw;
+            const topMatch = topSection.match(/^\s*(?:default|model)\s*=\s*["']([^"']+)["']/m);
+            if (topMatch?.[1]?.trim()) {
+              grokModel = topMatch[1].trim();
+            }
+          }
+        }
+        if (grokModel) {
+          const escaped = grokModel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const secMatch = raw.match(new RegExp(`^\\s*\\[model\\."${escaped}"\\]\\s*$`, 'm'));
+          if (secMatch && secMatch.index !== undefined) {
+            const rest = raw.slice(secMatch.index + secMatch[0].length);
+            const nextSec = rest.search(/^\s*\[/m);
+            const secBody = nextSec >= 0 ? rest.slice(0, nextSec) : rest;
+            const ctxMatch = secBody.match(/^\s*context_window\s*=\s*(\d+)/m);
+            if (ctxMatch?.[1]) {
+              const val = Number(ctxMatch[1]);
+              if (Number.isFinite(val) && val > 1000) grokContextWindow = val;
+            }
+          }
+        }
+      } else if (!grokModel && fs.existsSync(grokSettingsPath)) {
+        const raw = fs.readFileSync(grokSettingsPath, 'utf8');
+        const parsed = JSON.parse(raw) as { model?: unknown };
+        if (typeof parsed.model === 'string' && parsed.model.trim()) {
+          grokModel = parsed.model.trim();
+        }
+      }
+    } catch {
+      // ignore
+    }
+    if (!grokModel) {
+      grokModel = DEFAULT_CLI_MODELS.grok.modelId;
+    }
+    this.applyCliConfigProbe(
+      'grok',
+      grokModel,
+      grokContextWindow > 0 ? grokContextWindow : inferModelContextLimit(grokModel),
       now
     );
   }
@@ -465,6 +663,7 @@ export class ModelQuotaTracker {
       rec.promptTokens += delta;
       rec.usedTokens += delta;
       rec.updatedAt = Date.now();
+      this.flushPersistence();
     }
     return delta;
   }
@@ -479,6 +678,7 @@ export class ModelQuotaTracker {
       rec.completionTokens += delta;
       rec.usedTokens += delta;
       rec.updatedAt = Date.now();
+      this.schedulePersist();
     }
     return delta;
   }
@@ -537,6 +737,7 @@ export class ModelQuotaTracker {
     }
 
     rec.updatedAt = Date.now();
+    this.flushPersistence();
     return this.getAgentQuota(agentId)!;
   }
 
@@ -588,7 +789,7 @@ export class ModelQuotaTracker {
       /(?:output\s*tokens?|completion[_\s]*tokens?|输出\s*tokens?)\s*[:=]?\s*([\d,.]+)\s*([kKmM])?/i
     );
     const tokenMatch = cleanText.match(
-      /(?:tokens?\s*used|total[_\s]*tokens?|已用\s*tokens?)\s*[:=]?\s*([\d,.]+)\s*([kKmM])?/i
+      /(?:tokens?\s*used|total[_\s]*tokens?|已用\s*tokens?)\s*[:=]?\s*[\r\n]*([\d,.]+)\s*([kKmM])?/i
     );
 
     if (inputMatch?.[1] || outputMatch?.[1]) {
@@ -615,6 +816,7 @@ export class ModelQuotaTracker {
 
     if (changed) {
       rec.updatedAt = Date.now();
+      this.schedulePersist();
     }
     return changed;
   }

@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import {
   DEFAULT_MODEL_ROUTING_POLICY,
+  SUPERVISOR_STREAM_THREAD_ID,
   simulateWorkerRoutingCascade,
   summarizeRoutingPool,
   type AgentInfo,
@@ -28,6 +29,7 @@ import {
   type ThreadNode,
   type UpdateModelRoutingPolicyRequest,
   type UpdateSessionRequest,
+  type UpsertMemoryRequest,
   type UpsertProviderRequest,
   type UpsertSkillRequest,
   type WsClientEvent,
@@ -73,10 +75,11 @@ function readInitialLeftRailExpanded(): boolean {
 }
 
 export type ViewMode = '2d' | '3d' | 'list' | 'split';
+export type StageDisplayMode = 'docked' | 'floating';
 export type StageHeightMode = 'compact' | 'standard' | 'expanded';
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type ResolvedTheme = 'light' | 'dark';
-export type SettingsTab = 'providers' | 'relays' | 'routing' | 'skills' | 'cli';
+export type SettingsTab = 'providers' | 'relays' | 'routing' | 'dispatch' | 'skills' | 'cli';
 export type InspectorTab = 'terminal' | 'spec' | 'receipt';
 export type WsConnectionStatus = 'connecting' | 'connected' | 'disconnected';
 
@@ -149,13 +152,82 @@ const initialThemeMode = readInitialThemeMode();
 const initialResolvedTheme = resolveTheme(initialThemeMode);
 applyThemeToDocument(initialResolvedTheme);
 
-type PtyListener = (chunk: string) => void;
+type PtyListener = (chunk: string, options?: { reset?: boolean }) => void;
 
 /** PTY 实时流监听器注册表（组件外高频写入不触发 React 全树重渲染） */
 const ptyListeners = new Map<string, Set<PtyListener>>();
 
-/** 单线程 PTY 缓冲区上限（200KB） */
-const MAX_PTY_BUFFER_CHARS = 200_000;
+/** 单线程 PTY 缓冲区上限（48KB）与 LRU 最大缓存线程数 */
+const MAX_PTY_BUFFER_CHARS = 48_000;
+const MAX_CACHED_PTY_THREADS = 8;
+const PTY_STORE_FLUSH_MS = 150;
+
+/** 模块级实时流式缓冲与节流批刷新状态（消除逐 token 克隆 Zustand 对象的 GC 抖动） */
+const livePtyBuffers = new Map<string, string>();
+const pendingPtyLatestLines = new Map<string, string>();
+let ptyFlushTimer: number | null = null;
+
+/** 读取指定线程当前最新的 PTY 文本缓冲（优先命中模块级未刷盘热数据） */
+export function getPtyBuffer(threadId: string): string {
+  return livePtyBuffers.get(threadId) ?? useOfficeStore.getState().ptyBuffers[threadId] ?? '';
+}
+
+function enforceLivePtyLru(pinnedThreadId?: string | null): void {
+  while (livePtyBuffers.size > MAX_CACHED_PTY_THREADS) {
+    let victim: string | null = null;
+    for (const key of livePtyBuffers.keys()) {
+      if (key === SUPERVISOR_STREAM_THREAD_ID || key === pinnedThreadId) continue;
+      victim = key;
+      break;
+    }
+    if (!victim) break;
+    livePtyBuffers.delete(victim);
+  }
+}
+
+function writeLivePtyBuffer(threadId: string, text: string, pinnedThreadId?: string | null): string {
+  const bounded = text.length > MAX_PTY_BUFFER_CHARS ? text.slice(-MAX_PTY_BUFFER_CHARS) : text;
+  livePtyBuffers.delete(threadId);
+  livePtyBuffers.set(threadId, bounded);
+  enforceLivePtyLru(pinnedThreadId);
+  return bounded;
+}
+
+function snapshotLivePtyBuffers(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of livePtyBuffers.entries()) {
+    out[k] = v;
+  }
+  return out;
+}
+
+function prunePtyBuffersForSession(detail: SessionDetail): Record<string, string> {
+  if (ptyFlushTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(ptyFlushTimer);
+    ptyFlushTimer = null;
+  }
+  pendingPtyLatestLines.clear();
+
+  const validIds = new Set(detail.threads.map((t) => t.id));
+  for (const key of Array.from(livePtyBuffers.keys())) {
+    if (key !== SUPERVISOR_STREAM_THREAD_ID && !validIds.has(key)) {
+      livePtyBuffers.delete(key);
+    }
+  }
+
+  // 仅预热最近更新的最多 MAX_CACHED_PTY_THREADS 个线程日志，避免切会话保留冗余旧缓冲
+  const recentWithLogs = detail.threads
+    .filter((t) => Boolean(t.logSnapshot))
+    .slice(-MAX_CACHED_PTY_THREADS);
+  for (const t of recentWithLogs) {
+    const existing = livePtyBuffers.get(t.id) ?? '';
+    if (t.logSnapshot.length >= existing.length) {
+      writeLivePtyBuffer(t.id, t.logSnapshot);
+    }
+  }
+  enforceLivePtyLru();
+  return snapshotLivePtyBuffers();
+}
 
 let wsInstance: WebSocket | null = null;
 let wsReconnectTimer: number | null = null;
@@ -216,8 +288,10 @@ export interface OfficeStoreState {
   manualThreadLock: boolean;
   /** 浮窗内部视图模式（2D 拓扑 / 3D 办公室 / 完整办公列表 / 分屏） */
   viewMode: ViewMode;
-  /** 工作台/办公室浮窗开关及最大化状态 */
+  /** 工作台显示开关、侧边停靠/独立浮窗模式、自适应停靠宽度比例及浮窗最大化状态 */
   stageFloatOpen: boolean;
+  stageDisplayMode: StageDisplayMode;
+  stageDockedWidthPercent: number;
   stageFloatMaximized: boolean;
   /** 外观主题模式（跟随系统 / 浅色 / 深色） */
   themeMode: ThemeMode;
@@ -262,6 +336,8 @@ export interface OfficeStoreState {
   cliInstallLogs: Record<string, string>;
   /** 各线程 PTY 输出累积缓冲 */
   ptyBuffers: Record<string, string>;
+  /** 皇冠主控当前是否处于实时流式响应/规划输出中 */
+  supervisorStreaming: boolean;
   /** 待插入输入框的 @Agent 快捷内容 */
   pendingMentionInsert: string | null;
 
@@ -275,9 +351,11 @@ export interface OfficeStoreState {
 
   // 视图与界面交互状态
   setViewMode: (mode: ViewMode) => void;
-  openStageFloat: (mode?: ViewMode) => void;
+  openStageFloat: (mode?: ViewMode, displayMode?: StageDisplayMode) => void;
   toggleStageFloat: (mode: ViewMode) => void;
   closeStageFloat: () => void;
+  setStageDisplayMode: (mode: StageDisplayMode) => void;
+  setStageDockedWidthPercent: (percent: number) => void;
   toggleStageFloatMaximized: () => void;
   setThemeMode: (mode: ThemeMode) => void;
   syncSystemTheme: () => void;
@@ -333,6 +411,7 @@ export interface OfficeStoreState {
   deleteProvider: (providerId: string) => Promise<void>;
   upsertCustomAgent: (payload: CreateCustomAgentRequest) => Promise<void>;
   deleteCustomAgent: (agentId: string) => Promise<void>;
+  upsertMemory: (payload: UpsertMemoryRequest) => Promise<ProjectMemory>;
   deleteMemory: (memoryId: string) => Promise<void>;
   refreshRoutingPolicy: () => Promise<void>;
   updateRoutingPolicy: (patch: UpdateModelRoutingPolicyRequest) => Promise<ModelRoutingPolicy>;
@@ -347,10 +426,9 @@ export interface OfficeStoreState {
   handleWsEvent: (event: WsServerEvent) => void;
 }
 
-/** 从 SessionDetail 应用至 store 切片 */
+/** 从 SessionDetail 应用至 store 切片（同步裁剪旧会话 PTY 缓冲） */
 function applySessionDetail(
   detail: SessionDetail,
-  prevBuffers: Record<string, string>,
 ): {
   activeSession: SessionSummary;
   messages: ChatMessage[];
@@ -359,12 +437,7 @@ function applySessionDetail(
   selectedThreadId: string | null;
   ptyBuffers: Record<string, string>;
 } {
-  const nextBuffers = { ...prevBuffers };
-  for (const t of detail.threads) {
-    if (t.logSnapshot && (!nextBuffers[t.id] || t.logSnapshot.length >= nextBuffers[t.id].length)) {
-      nextBuffers[t.id] = t.logSnapshot.slice(-MAX_PTY_BUFFER_CHARS);
-    }
-  }
+  const nextBuffers = prunePtyBuffersForSession(detail);
   return {
     activeSession: detail.session,
     messages: detail.messages,
@@ -398,6 +471,8 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
   manualThreadLock: false,
   viewMode: '2d',
   stageFloatOpen: false,
+  stageDisplayMode: 'docked',
+  stageDockedWidthPercent: 56,
   stageFloatMaximized: false,
   themeMode: initialThemeMode,
   resolvedTheme: initialResolvedTheme,
@@ -423,6 +498,7 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
   refreshingQuotas: false,
   cliInstallLogs: {},
   ptyBuffers: {},
+  supervisorStreaming: false,
   pendingMentionInsert: null,
 
   clearError: () => set({ errorBanner: null }),
@@ -432,7 +508,7 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
     set({ loading: true, errorBanner: null });
     try {
       const data = await apiClient.bootstrap();
-      const sessionPatch = applySessionDetail(data.activeSession, get().ptyBuffers);
+      const sessionPatch = applySessionDetail(data.activeSession);
       const nextPolicy = data.routingPolicy ?? get().routingPolicy;
       const nextPool =
         data.routingPool ??
@@ -593,10 +669,41 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
 
       case 'MESSAGE_UPDATED': {
         if (event.message.sessionId !== state.activeSession?.id) break;
-        const exists = state.messages.some((m) => m.id === event.message.id);
+        const incomingMsg: ChatMessage = {
+          ...event.message,
+          streaming: Boolean(event.message.streaming),
+        };
+        const exists = state.messages.some((m) => m.id === incomingMsg.id);
         const messages = exists
-          ? state.messages.map((m) => (m.id === event.message.id ? event.message : m))
-          : [...state.messages, event.message];
+          ? state.messages.map((m) => (m.id === incomingMsg.id ? incomingMsg : m))
+          : [...state.messages, incomingMsg];
+        const endedSupervisorStream =
+          state.supervisorStreaming &&
+          !incomingMsg.streaming &&
+          (incomingMsg.type === 'EXECUTION_FEEDBACK' ||
+            incomingMsg.type === 'PLAN_APPROVAL_CARD' ||
+            incomingMsg.type === 'SUPERVISOR_PLAN');
+        set({
+          messages,
+          ...(endedSupervisorStream ? { supervisorStreaming: false } : {}),
+        });
+        break;
+      }
+
+      case 'MESSAGE_STREAM_DELTA': {
+        if (event.sessionId !== state.activeSession?.id) break;
+        const idx = state.messages.findIndex((m) => m.id === event.messageId);
+        if (idx === -1) break;
+        const prev = state.messages[idx];
+        const nextContent =
+          event.content !== undefined ? event.content : `${prev.content}${event.delta}`;
+        if (nextContent === prev.content && prev.streaming) break;
+        const messages = state.messages.slice();
+        messages[idx] = {
+          ...prev,
+          content: nextContent,
+          streaming: true,
+        };
         set({ messages });
         break;
       }
@@ -610,13 +717,14 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
           ? state.threads.map((t) => (t.id === incoming.id ? incoming : t))
           : [...state.threads, incoming];
 
-        const nextBuffers = { ...state.ptyBuffers };
-        const prevBuf = nextBuffers[incoming.id] ?? '';
+        const prevBuf = livePtyBuffers.get(incoming.id) ?? state.ptyBuffers[incoming.id] ?? '';
+        let nextBuffers = state.ptyBuffers;
         if (incoming.logSnapshot && incoming.logSnapshot.length > prevBuf.length) {
           const delta = incoming.logSnapshot.startsWith(prevBuf)
             ? incoming.logSnapshot.slice(prevBuf.length)
             : '';
-          nextBuffers[incoming.id] = incoming.logSnapshot.slice(-MAX_PTY_BUFFER_CHARS);
+          writeLivePtyBuffer(incoming.id, incoming.logSnapshot, state.selectedThreadId);
+          nextBuffers = snapshotLivePtyBuffers();
           if (delta) {
             const listeners = ptyListeners.get(incoming.id);
             if (listeners) {
@@ -671,27 +779,102 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
       }
 
       case 'PTY_DATA': {
-        const { threadId, data } = event;
-        // 推送给已挂载的 xterm 实例
+        const { threadId, data, reset, sessionId } = event;
+        if (sessionId && state.activeSession?.id && sessionId !== state.activeSession.id) {
+          break;
+        }
+        // 推送给已挂载的 xterm 实例（同步 60fps 零延迟）
         const listeners = ptyListeners.get(threadId);
         if (listeners) {
-          listeners.forEach((fn) => fn(data));
+          listeners.forEach((fn) => fn(data, reset ? { reset: true } : undefined));
         }
 
-        // 追加至持久化实时缓冲区并更新单行预览
-        const prev = state.ptyBuffers[threadId] ?? '';
-        const merged = (prev + data).slice(-MAX_PTY_BUFFER_CHARS);
-        const latest = extractLatestLine(data);
+        // 模块级累积缓冲区 + LRU 淘汰，避免逐 token 拷贝大对象触发高频 GC
+        const prev = reset ? '' : (livePtyBuffers.get(threadId) ?? state.ptyBuffers[threadId] ?? '');
+        writeLivePtyBuffer(threadId, prev + data, state.selectedThreadId);
 
-        set({
-          ptyBuffers: {
-            ...state.ptyBuffers,
-            [threadId]: merged,
-          },
-          threads: latest
-            ? state.threads.map((t) => (t.id === threadId ? { ...t, latestLine: latest } : t))
-            : state.threads,
-        });
+        const latest = extractLatestLine(data);
+        if (latest && threadId !== SUPERVISOR_STREAM_THREAD_ID) {
+          pendingPtyLatestLines.set(threadId, latest);
+        }
+
+        let nextSupervisorStreaming = state.supervisorStreaming;
+        let nextSelected = state.selectedThreadId;
+        if (threadId === SUPERVISOR_STREAM_THREAD_ID) {
+          nextSupervisorStreaming = reset
+            ? true
+            : data.includes('[主控流式输出完成]')
+              ? false
+              : true;
+          if (reset) {
+            const lockedThread =
+              state.manualThreadLock && state.selectedThreadId
+                ? state.threads.find((t) => t.id === state.selectedThreadId)
+                : null;
+            const lockedRunning =
+              lockedThread &&
+              (lockedThread.status === 'RUNNING' ||
+                lockedThread.status === 'DISPATCHING' ||
+                lockedThread.status === 'REWORKING' ||
+                lockedThread.status === 'REVIEWING');
+            if (!lockedRunning) {
+              nextSelected = SUPERVISOR_STREAM_THREAD_ID;
+            }
+          }
+        }
+
+        const immediateStateChange =
+          Boolean(reset) ||
+          nextSupervisorStreaming !== state.supervisorStreaming ||
+          nextSelected !== state.selectedThreadId;
+
+        const commitPtyFlush = () => {
+          ptyFlushTimer = null;
+          const pendingMap = new Map(pendingPtyLatestLines);
+          pendingPtyLatestLines.clear();
+          const cur = get();
+          let nextThreads = cur.threads;
+          if (pendingMap.size > 0) {
+            let changed = false;
+            nextThreads = cur.threads.map((t) => {
+              const line = pendingMap.get(t.id);
+              if (line && line !== t.latestLine) {
+                changed = true;
+                return { ...t, latestLine: line };
+              }
+              return t;
+            });
+            if (!changed) nextThreads = cur.threads;
+          }
+          set({
+            ptyBuffers: snapshotLivePtyBuffers(),
+            threads: nextThreads,
+          });
+        };
+
+        if (immediateStateChange) {
+          if (ptyFlushTimer !== null) {
+            window.clearTimeout(ptyFlushTimer);
+            ptyFlushTimer = null;
+          }
+          const pendingMap = new Map(pendingPtyLatestLines);
+          pendingPtyLatestLines.clear();
+          let nextThreads = state.threads;
+          if (pendingMap.size > 0) {
+            nextThreads = state.threads.map((t) => {
+              const line = pendingMap.get(t.id);
+              return line && line !== t.latestLine ? { ...t, latestLine: line } : t;
+            });
+          }
+          set({
+            ptyBuffers: snapshotLivePtyBuffers(),
+            supervisorStreaming: nextSupervisorStreaming,
+            selectedThreadId: nextSelected,
+            threads: nextThreads,
+          });
+        } else if (ptyFlushTimer === null) {
+          ptyFlushTimer = window.setTimeout(commitPtyFlush, PTY_STORE_FLUSH_MS);
+        }
         break;
       }
 
@@ -728,9 +911,14 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
       case 'MEMORY_ADDED': {
         const mem = event.memory;
         const exists = state.memories.some((m) => m.id === mem.id);
-        const memories = exists
-          ? state.memories.map((m) => (m.id === mem.id ? mem : m))
-          : [mem, ...state.memories];
+        const memories = (
+          exists
+            ? state.memories.map((m) => (m.id === mem.id ? mem : m))
+            : [mem, ...state.memories]
+        ).sort((a, b) => {
+          const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+          return pinDiff !== 0 ? pinDiff : b.updatedAt - a.updatedAt;
+        });
         set({ memories });
         break;
       }
@@ -772,19 +960,53 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
   },
 
   setViewMode: (viewMode) => set({ viewMode }),
-  openStageFloat: (mode) =>
+  openStageFloat: (mode, displayMode) =>
     set((s) => ({
       stageFloatOpen: true,
       viewMode: mode ?? s.viewMode,
+      stageDisplayMode: displayMode ?? (s.stageFloatOpen ? s.stageDisplayMode : 'docked'),
+      ...(displayMode === 'docked' ? { stageFloatMaximized: false } : {}),
     })),
   toggleStageFloat: (mode) =>
     set((s) => {
-      if (s.stageFloatOpen && s.viewMode === mode) {
-        return { stageFloatOpen: false };
+      if (!s.stageFloatOpen) {
+        return {
+          stageFloatOpen: true,
+          viewMode: mode,
+          stageDisplayMode: 'docked',
+          stageFloatMaximized: false,
+        };
       }
-      return { stageFloatOpen: true, viewMode: mode };
+      if (s.viewMode !== mode) {
+        return { viewMode: mode };
+      }
+      if (s.stageDisplayMode === 'docked') {
+        return {
+          stageDisplayMode: 'floating',
+          stageFloatMaximized: false,
+        };
+      }
+      return {
+        stageFloatOpen: false,
+        stageDisplayMode: 'docked',
+        stageFloatMaximized: false,
+      };
     }),
-  closeStageFloat: () => set({ stageFloatOpen: false }),
+  closeStageFloat: () =>
+    set({
+      stageFloatOpen: false,
+      stageDisplayMode: 'docked',
+      stageFloatMaximized: false,
+    }),
+  setStageDisplayMode: (stageDisplayMode) =>
+    set({
+      stageDisplayMode,
+      ...(stageDisplayMode === 'docked' ? { stageFloatMaximized: false } : {}),
+    }),
+  setStageDockedWidthPercent: (percent) =>
+    set({
+      stageDockedWidthPercent: Math.min(74, Math.max(32, Math.round(percent * 10) / 10)),
+    }),
   toggleStageFloatMaximized: () =>
     set((s) => ({ stageFloatMaximized: !s.stageFloatMaximized })),
   setThemeMode: (themeMode) => {
@@ -900,7 +1122,7 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
         detail.session,
         ...get().sessions.filter((s) => s.id !== detail.session.id),
       ];
-      const patch = applySessionDetail(detail, get().ptyBuffers);
+      const patch = applySessionDetail(detail);
       set({
         sessions,
         manualThreadLock: false,
@@ -917,7 +1139,7 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
   switchSession: async (sessionId) => {
     try {
       const detail = await apiClient.getSession(sessionId);
-      const patch = applySessionDetail(detail, get().ptyBuffers);
+      const patch = applySessionDetail(detail);
       set({
         manualThreadLock: false,
         selectedRunId: 'latest',
@@ -1157,6 +1379,12 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
       customAgents: provData.customAgents,
       agents: scanData ? scanData.agents : s.agents,
     }));
+  },
+
+  upsertMemory: async (payload) => {
+    const res = await apiClient.upsertMemory(payload);
+    set({ memories: res.memories });
+    return res.memory;
   },
 
   deleteMemory: async (memoryId) => {

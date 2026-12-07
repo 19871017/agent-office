@@ -385,7 +385,7 @@ export const LocalRelaysTab: React.FC = () => {
                             </div>
 
                             <div className="flex items-center gap-1 shrink-0">
-                              {(['codex', 'opencode', 'claude'] as const).map((cliId) => (
+                              {(['codex', 'opencode', 'claude', 'antigravity', 'grok'] as const).map((cliId) => (
                                 <button
                                   key={cliId}
                                   type="button"

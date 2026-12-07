@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
   Coins,
   Crown,
   Leaf,
+  MessageSquareText,
   Play,
   RefreshCw,
+  RotateCcw,
   Route,
   Save,
   ShieldAlert,
@@ -13,6 +16,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  DEFAULT_SUPERVISOR_SYSTEM_PROMPT,
+  DEFAULT_WORKER_DISPATCH_PREFACE,
   summarizeRoutingPool,
   type ManualFallbackModel,
   type RoutingSimulationReport,
@@ -28,11 +33,13 @@ import { RouteStageBadge } from './ThinkingLevelBadge';
 export const RoutingPolicyTab: React.FC = () => {
   const agents = useOfficeStore((s) => s.agents);
   const providers = useOfficeStore((s) => s.providers);
+  const skills = useOfficeStore((s) => s.skills);
   const activeSession = useOfficeStore((s) => s.activeSession);
   const routingPolicy = useOfficeStore((s) => s.routingPolicy);
   const refreshRoutingPolicy = useOfficeStore((s) => s.refreshRoutingPolicy);
   const updateRoutingPolicy = useOfficeStore((s) => s.updateRoutingPolicy);
   const simulateRoutingPolicy = useOfficeStore((s) => s.simulateRoutingPolicy);
+  const setSettingsTab = useOfficeStore((s) => s.setSettingsTab);
 
   const [enabled, setEnabled] = useState(routingPolicy.enabled);
   const [supervisorUseBestThinking, setSupervisorUseBestThinking] = useState(
@@ -48,8 +55,17 @@ export const RoutingPolicyTab: React.FC = () => {
     routingPolicy.maxTokensPerModel ?? 0,
   );
   const [workerCliOnly, setWorkerCliOnly] = useState(routingPolicy.workerCliOnly ?? true);
+  const [workerTimeoutSeconds, setWorkerTimeoutSeconds] = useState(
+    routingPolicy.workerTimeoutSeconds ?? 600,
+  );
   const [supervisorPreferredModel, setSupervisorPreferredModel] = useState(
     routingPolicy.supervisorPreferredModel ?? '',
+  );
+  const [supervisorSystemPrompt, setSupervisorSystemPrompt] = useState(
+    routingPolicy.supervisorSystemPrompt ?? DEFAULT_SUPERVISOR_SYSTEM_PROMPT,
+  );
+  const [workerDispatchPreface, setWorkerDispatchPreface] = useState(
+    routingPolicy.workerDispatchPreface ?? DEFAULT_WORKER_DISPATCH_PREFACE,
   );
 
   // 手工兜底模型配置草稿状态
@@ -76,6 +92,7 @@ export const RoutingPolicyTab: React.FC = () => {
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [simulating, setSimulating] = useState(false);
   const [simulationReport, setSimulationReport] = useState<RoutingSimulationReport | null>(null);
+  const [previewOpen, setPreviewOpen] = useState(false);
 
   useEffect(() => {
     void refreshRoutingPolicy();
@@ -88,7 +105,14 @@ export const RoutingPolicyTab: React.FC = () => {
     setFallbackToCheapForWorkers(routingPolicy.fallbackToCheapForWorkers);
     setMaxTokensPerModel(routingPolicy.maxTokensPerModel ?? 0);
     setWorkerCliOnly(routingPolicy.workerCliOnly ?? true);
+    setWorkerTimeoutSeconds(routingPolicy.workerTimeoutSeconds ?? 600);
     setSupervisorPreferredModel(routingPolicy.supervisorPreferredModel ?? '');
+    setSupervisorSystemPrompt(
+      routingPolicy.supervisorSystemPrompt ?? DEFAULT_SUPERVISOR_SYSTEM_PROMPT,
+    );
+    setWorkerDispatchPreface(
+      routingPolicy.workerDispatchPreface ?? DEFAULT_WORKER_DISPATCH_PREFACE,
+    );
     if (routingPolicy.manualFallback) {
       setFbKind(routingPolicy.manualFallback.targetKind);
       if (routingPolicy.manualFallback.providerId) {
@@ -125,7 +149,12 @@ export const RoutingPolicyTab: React.FC = () => {
       fallbackToCheapForWorkers,
       maxTokensPerModel,
       workerCliOnly,
+      workerTimeoutSeconds,
       supervisorPreferredModel: supervisorPreferredModel.trim() || undefined,
+      supervisorSystemPrompt:
+        supervisorSystemPrompt.trim() || DEFAULT_SUPERVISOR_SYSTEM_PROMPT,
+      workerDispatchPreface:
+        workerDispatchPreface.trim() || DEFAULT_WORKER_DISPATCH_PREFACE,
       manualFallback,
     };
   };
@@ -158,6 +187,7 @@ export const RoutingPolicyTab: React.FC = () => {
     fallbackToCheapForWorkers,
     maxTokensPerModel,
     workerCliOnly,
+    workerTimeoutSeconds,
     supervisorPreferredModel,
     fbKind,
     fbProviderId,
@@ -408,6 +438,51 @@ export const RoutingPolicyTab: React.FC = () => {
               className={`${inputClass} font-mono-tabular`}
             />
           </div>
+
+          <div className="sm:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+              <label className="text-[11px] text-ao-secondary">
+                子 Agent 单任务超时保护（秒，0 = 不限时）
+              </label>
+              <div className="flex flex-wrap items-center gap-1">
+                {[
+                  { label: '5分钟 (300s)', value: 300 },
+                  { label: '10分钟 (600s)', value: 600 },
+                  { label: '30分钟 (1800s)', value: 1800 },
+                  { label: '不限时 (0)', value: 0 },
+                ].map((preset) => {
+                  const active = workerTimeoutSeconds === preset.value;
+                  return (
+                    <button
+                      key={preset.value}
+                      type="button"
+                      onClick={() => setWorkerTimeoutSeconds(preset.value)}
+                      className={`px-1.5 py-0.5 rounded text-[10px] border cursor-pointer transition-colors ${
+                        active
+                          ? 'bg-ao-surface border-sky-500/45 text-ao-primary font-medium'
+                          : 'bg-transparent border-ao-hairline text-ao-muted hover:text-ao-primary'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <input
+              type="number"
+              min={0}
+              max={7200}
+              step={30}
+              data-testid="routing-worker-timeout-input"
+              value={workerTimeoutSeconds}
+              onChange={(e) => {
+                const raw = Math.round(Number(e.target.value) || 0);
+                setWorkerTimeoutSeconds(raw <= 0 ? 0 : Math.min(7200, raw));
+              }}
+              className={`${inputClass} font-mono-tabular`}
+            />
+          </div>
         </div>
 
         {/* 手工兜底模型设置 */}
@@ -561,6 +636,99 @@ export const RoutingPolicyTab: React.FC = () => {
                 <span>{saving ? '保存中…' : '保存路由与兜底'}</span>
               </button>
             </div>
+          </div>
+
+          {/* 主控管理者人设与派单前置话术配置 */}
+          <div className="pt-3 border-t border-ao-hairline space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Crown className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                <span className="text-[12px] font-medium text-ao-primary">
+                  主控管理者人设与派单前置话术
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSettingsTab('dispatch')}
+                  className="h-6 px-2 rounded bg-ao-elevated hover:bg-ao-active border border-ao-hairline text-[11px] text-sky-600 dark:text-sky-400 hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+                >
+                  <MessageSquareText className="w-3 h-3" />
+                  <span>查看派单记录</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewOpen((v) => !v)}
+                  className="h-6 px-2 rounded bg-ao-elevated hover:bg-ao-active border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+                >
+                  <span>{previewOpen ? '收起派单预览' : '预览派单结构'}</span>
+                  <ChevronDown
+                    className={`w-3 h-3 transition-transform ${previewOpen ? 'rotate-180' : ''}`}
+                  />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSupervisorSystemPrompt(DEFAULT_SUPERVISOR_SYSTEM_PROMPT);
+                    setWorkerDispatchPreface(DEFAULT_WORKER_DISPATCH_PREFACE);
+                  }}
+                  className="h-6 px-2 rounded bg-ao-elevated hover:bg-ao-active border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>恢复默认</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-[11px] text-ao-secondary mb-1">
+                  皇冠主控管理者人设（Supervisor Prompt）
+                </label>
+                <textarea
+                  rows={3}
+                  value={supervisorSystemPrompt}
+                  onChange={(e) => setSupervisorSystemPrompt(e.target.value)}
+                  placeholder="定义皇冠主控的架构统筹风格与任务拆解原则..."
+                  className="w-full p-2 rounded-md bg-ao-surface border border-ao-hairline focus:border-ao-strong outline-none text-[11.5px] leading-relaxed text-ao-primary resize-y"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-ao-secondary mb-1">
+                  派发给子 Agent 的前置交代（Worker Dispatch Preface）
+                </label>
+                <textarea
+                  rows={3}
+                  value={workerDispatchPreface}
+                  onChange={(e) => setWorkerDispatchPreface(e.target.value)}
+                  placeholder="主控每次向子 Agent 派单时统一附在最前面的管理者嘱托..."
+                  className="w-full p-2 rounded-md bg-ao-surface border border-ao-hairline focus:border-ao-strong outline-none text-[11.5px] leading-relaxed text-ao-primary resize-y"
+                />
+              </div>
+            </div>
+
+            {previewOpen && (
+              <div className="p-2.5 rounded-md bg-ao-surface border border-ao-hairline text-[11px] text-ao-secondary font-mono-tabular whitespace-pre-wrap leading-relaxed">
+                {[
+                  '[推理模式: 均衡思考 / 深度思考]',
+                  workerDispatchPreface.trim() || DEFAULT_WORKER_DISPATCH_PREFACE,
+                  `[前置工程纪律: ${
+                    skills
+                      .filter(
+                        (s) =>
+                          s.enabled &&
+                          s.isPrerequisite &&
+                          (s.prerequisiteScope ?? 'both') !== 'supervisor',
+                      )
+                      .map((s) => s.name)
+                      .join('、') || '暂无启用中的执行前置技能'
+                  }]`,
+                  '任务标题: <主控拆解的子任务标题>',
+                  '目标文件: <主控锁定的目标文件清单>',
+                  '执行规范:\n<主控结合规划方案下发的详细任务要求>',
+                ].join('\n\n')}
+              </div>
+            )}
           </div>
 
           {savedNotice && (

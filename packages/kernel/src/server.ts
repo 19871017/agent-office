@@ -18,6 +18,7 @@ import {
   type ImportLocalRelayRequest,
   type InterveneThreadRequest,
   type ImportSkillRequest,
+  type Office3DDiyConfig,
   type PlanApproveRequest,
   type PlanCancelRequest,
   type PlanReviseRequest,
@@ -28,12 +29,13 @@ import {
   type TestProviderRequest,
   type UpdateModelRoutingPolicyRequest,
   type UpdateSessionRequest,
+  type UpsertMemoryRequest,
   type UpsertProviderRequest,
   type UpsertSkillRequest,
   type WsClientEvent,
   type WsServerEvent,
 } from '@agent-office/shared';
-import { initDatabase } from './db/database.js';
+import { getAgentHubRootDir, initDatabase } from './db/database.js';
 import { KernelRepository } from './db/repository.js';
 import { AgentOfficeMcpServer } from './mcp/mcp-server.js';
 import { ProviderRouter } from './providers/provider-router.js';
@@ -187,6 +189,10 @@ export async function startKernelServer(options?: {
   const firstInstalledCli = initialCliStore.find((c) => c.installed)?.id ?? 'claude';
   repo.ensureDefaultSession(defaultWorkspacePath, firstInstalledCli);
 
+  // 后台异步清理残留的孤儿 worktree 目录，避免占用磁盘空间
+  const activeSessionIds = new Set(repo.listSessions().map((s) => s.id));
+  void worktreeManager.pruneStaleWorktrees(activeSessionIds).catch(() => {});
+
   // WebSocket 客户端注册表与广播函数
   const wsClients = new Set<WsClientContext>();
   const broadcast = (event: WsServerEvent): void => {
@@ -195,7 +201,7 @@ export async function startKernelServer(options?: {
       if (client.socket.readyState !== WebSocket.OPEN) continue;
 
       if (
-        event.type === 'PTY_DATA' &&
+        (event.type === 'PTY_DATA' || event.type === 'MESSAGE_STREAM_DELTA') &&
         client.subscribedSessionId &&
         client.subscribedSessionId !== event.sessionId
       ) {
@@ -319,6 +325,13 @@ export async function startKernelServer(options?: {
     await quotaTracker.refreshAll(repo.listProviders(false), repo.listCustomAgents());
     const agents = orchestrator.getAgents(getSupervisorIdFallback());
     broadcast({ type: 'AGENTS_UPDATED', agents, cliStore });
+    void localRelayScanner
+      .scan({
+        providers: repo.listProviders(true),
+        cliModelOverrides: repo.getCliModelOverrides(),
+        force: true,
+      })
+      .catch(() => {});
     return c.json({ agents, cliStore });
   });
 
@@ -401,6 +414,15 @@ export async function startKernelServer(options?: {
     const deleted = repo.deleteSession(sessionId);
     if (!deleted) {
       return errorJson(c, 404, '会话不存在', 'SESSION_NOT_FOUND');
+    }
+    orchestrator.cleanupSessionState(sessionId);
+    if (sessionId && !sessionId.includes('/') && !sessionId.includes('\\') && !sessionId.includes('..')) {
+      const uploadsBase = path.resolve(getAgentHubRootDir(), 'uploads');
+      const sessionUploadsDir = path.resolve(uploadsBase, sessionId);
+      if (sessionUploadsDir.startsWith(`${uploadsBase}${path.sep}`)) {
+        void fs.promises.rm(sessionUploadsDir, { recursive: true, force: true }).catch(() => {});
+      }
+      void worktreeManager.cleanupSessionWorktrees(sessionId).catch(() => {});
     }
     return c.json({ ok: true });
   });
@@ -771,6 +793,34 @@ export async function startKernelServer(options?: {
     return c.json({ report, policy: effectivePolicy, pool });
   });
 
+  app.get('/api/routing-policy/dispatch-logs', (c) => {
+    const rawLimit = Number(c.req.query('limit') || 30);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(100, Math.round(rawLimit)))
+      : 30;
+    const sessionId = c.req.query('sessionId')?.trim() || undefined;
+    return c.json({ logs: orchestrator.listRecentDispatchTranscripts(limit, sessionId) });
+  });
+
+  app.delete('/api/routing-policy/dispatch-logs', (c) => {
+    const sessionId = c.req.query('sessionId')?.trim() || undefined;
+    const deleted = repo.clearDispatchTranscripts(sessionId);
+    return c.json({ ok: true, deleted });
+  });
+
+  app.get('/api/office3d/diy-config', (c) => {
+    return c.json({ config: repo.getOffice3DDiyConfig() });
+  });
+
+  app.put('/api/office3d/diy-config', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as Partial<Office3DDiyConfig> | null;
+    if (!body || typeof body !== 'object') {
+      return errorJson(c, 400, '无效的 3D 工作室 DIY 配置', 'INVALID_OFFICE3D_DIY_CONFIG');
+    }
+    const config = repo.saveOffice3DDiyConfig(body);
+    return c.json({ config });
+  });
+
   // ==========================================================================
   // 本地智能代理 / 中转程序扫描与受控导入 (Magpie / CC Switch / 本地代理)
   // ==========================================================================
@@ -785,10 +835,20 @@ export async function startKernelServer(options?: {
   });
 
   app.post('/api/local-relays/scan', async (c) => {
+    quotaTracker.probeLocalCliModels();
     const snapshot = await localRelayScanner.scan({
       providers: repo.listProviders(true),
       cliModelOverrides: repo.getCliModelOverrides(),
       force: true,
+    });
+    const supervisorId = getSupervisorIdFallback();
+    const agents = orchestrator.getAgents(supervisorId);
+    const pool = buildCurrentRoutingPool(supervisorId);
+    broadcast({ type: 'AGENTS_UPDATED', agents, cliStore: scanner.getCachedCliStore() });
+    broadcast({
+      type: 'ROUTING_POLICY_UPDATED',
+      policy: repo.getModelRoutingPolicy(),
+      pool,
     });
     return c.json(snapshot);
   });
@@ -973,6 +1033,71 @@ export async function startKernelServer(options?: {
     }
   });
 
+  const WORKSPACE_ASSET_MIME_BY_EXT: Record<string, string> = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.bmp': 'image/bmp',
+    '.avif': 'image/avif',
+    '.svg': 'image/svg+xml',
+    '.html': 'text/html; charset=utf-8',
+    '.htm': 'text/html; charset=utf-8',
+    '.pdf': 'application/pdf',
+  };
+
+  app.get('/api/workspace/asset', async (c) => {
+    const relPath = (c.req.query('path') ?? '').trim();
+    const sessionId = c.req.query('sessionId');
+    const threadId = c.req.query('threadId');
+    if (!relPath) {
+      return errorJson(c, 400, '缺少文件路径参数 path', 'MISSING_PATH');
+    }
+    if (path.isAbsolute(relPath) || relPath.split(/[\\/]/).includes('..')) {
+      return errorJson(c, 403, '禁止越权访问工作区之外的路径', 'PATH_FORBIDDEN');
+    }
+    if (isSensitiveRelPath(relPath)) {
+      return errorJson(c, 403, '安全策略禁止读取敏感配置文件', 'SENSITIVE_FILE_BLOCKED');
+    }
+
+    const ext = path.extname(relPath).toLowerCase();
+    const mimeType = WORKSPACE_ASSET_MIME_BY_EXT[ext];
+    if (!mimeType) {
+      return errorJson(c, 403, '仅允许预览图片、SVG、HTML 或 PDF 资产文件', 'UNSUPPORTED_ASSET_TYPE');
+    }
+
+    const { rootPath } = resolveWorkspaceRootForQuery(sessionId, threadId);
+    const resolvedRoot = path.resolve(rootPath);
+    const targetPath = path.resolve(resolvedRoot, relPath);
+    const relCheck = path.relative(resolvedRoot, targetPath);
+    if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+      return errorJson(c, 403, '禁止越权访问工作区之外的路径', 'PATH_FORBIDDEN');
+    }
+
+    try {
+      const lstat = await fs.promises.lstat(targetPath);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        return errorJson(c, 404, '目标资产不存在或不可访问', 'FILE_NOT_FOUND');
+      }
+      if (lstat.size > 10 * 1024 * 1024) {
+        return errorJson(c, 403, '资产文件超过 10MB 预览上限', 'FILE_TOO_LARGE');
+      }
+      const data = await fs.promises.readFile(targetPath);
+      return new Response(data, {
+        status: 200,
+        headers: {
+          'Content-Type': mimeType,
+          'Content-Length': String(data.length),
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'private, max-age=60',
+        },
+      });
+    } catch {
+      return errorJson(c, 404, '资产文件不存在或无法读取', 'FILE_NOT_FOUND');
+    }
+  });
+
   // ==========================================================================
   // 项目长期记忆 (Memories)
   // ==========================================================================
@@ -983,6 +1108,48 @@ export async function startKernelServer(options?: {
       ? repo.listMemoriesByWorkspace(workspacePath)
       : repo.listAllMemories();
     return c.json({ memories });
+  });
+
+  app.post('/api/memories', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as UpsertMemoryRequest | null;
+    if (!body || !body.workspacePath?.trim() || !body.ruleSummary?.trim()) {
+      return errorJson(c, 400, '工作区路径与记忆内容不能为空', 'INVALID_MEMORY');
+    }
+    const memory = repo.upsertMemory({
+      id: body.id,
+      workspacePath: body.workspacePath.trim(),
+      ruleSummary: body.ruleSummary.trim(),
+      category: body.category,
+      pinned: body.pinned,
+    });
+    broadcast({ type: 'MEMORY_ADDED', memory });
+    const memories = repo.listMemoriesByWorkspace(memory.workspacePath);
+    return c.json({ memory, memories });
+  });
+
+  app.patch('/api/memories/:id', async (c) => {
+    const memoryId = c.req.param('id');
+    const existing = repo.getMemoryById(memoryId);
+    if (!existing) {
+      return errorJson(c, 404, '记忆条目不存在', 'MEMORY_NOT_FOUND');
+    }
+    const body = (await c.req.json().catch(() => null)) as Partial<UpsertMemoryRequest> | null;
+    if (!body || typeof body !== 'object') {
+      return errorJson(c, 400, '无效的记忆更新请求', 'INVALID_MEMORY_PATCH');
+    }
+    const memory = repo.upsertMemory({
+      id: existing.id,
+      workspacePath: existing.workspacePath,
+      ruleSummary:
+        typeof body.ruleSummary === 'string' && body.ruleSummary.trim()
+          ? body.ruleSummary.trim()
+          : existing.ruleSummary,
+      category: body.category ?? existing.category,
+      pinned: body.pinned !== undefined ? body.pinned : existing.pinned,
+    });
+    broadcast({ type: 'MEMORY_ADDED', memory });
+    const memories = repo.listMemoriesByWorkspace(memory.workspacePath);
+    return c.json({ memory, memories });
   });
 
   app.delete('/api/memories/:id', (c) => {

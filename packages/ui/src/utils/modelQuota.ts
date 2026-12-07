@@ -12,6 +12,8 @@ const FALLBACK_CLI_MODELS: Record<string, { modelId: string; limitTokens: number
   codex: { modelId: 'o4-mini', limitTokens: 200_000 },
   opencode: { modelId: 'opencode-default', limitTokens: 128_000 },
   aider: { modelId: 'claude-3-7-sonnet', limitTokens: 128_000 },
+  antigravity: { modelId: 'gemini-2.5-pro', limitTokens: 1_000_000 },
+  grok: { modelId: 'grok-4', limitTokens: 256_000 },
 };
 
 function inferFallbackLimit(modelId: string): number {
@@ -20,6 +22,8 @@ function inferFallbackLimit(modelId: string): number {
   if (lower.includes('gpt-5') || lower.includes('gpt-6')) return 256_000;
   if (lower.includes('o3') || lower.includes('o4')) return 200_000;
   if (lower.includes('gemini')) return 1_000_000;
+  if (lower.includes('grok-4')) return 256_000;
+  if (lower.includes('grok')) return 131_072;
   return 128_000;
 }
 
@@ -207,12 +211,14 @@ export function resolveAgentQuota(params: {
     'default-model';
   const limitTokens = cliFallback?.limitTokens ?? inferFallbackLimit(modelId);
 
-  // 汇聚该 Agent 在当前会话的终端日志以做前向兼容解析
-  const agentThreads = threads.filter((t) => t.agentId === targetId);
+  // 汇聚该 Agent 最近 4 个线程的末尾 8KB 终端日志以做前向兼容解析
+  const agentThreads = threads
+    .filter((t) => t.agentId === targetId)
+    .slice(-4);
   let combinedLog = '';
   for (const t of agentThreads) {
     const buf = ptyBuffers[t.id] || t.logSnapshot || '';
-    if (buf) combinedLog += `\n${buf}`;
+    if (buf) combinedLog += `\n${buf.length > 8000 ? buf.slice(-8000) : buf}`;
   }
 
   const cleanLog = combinedLog.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');

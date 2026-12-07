@@ -1,10 +1,19 @@
 import React, { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Crown, Sparkles, Users } from 'lucide-react';
-import type { AgentInfo, PlanStatus, ThreadNode } from '@agent-office/shared';
+import { Box, Clock, Crown, Lamp, Sparkles, Users } from 'lucide-react';
+import {
+  DEFAULT_OFFICE3D_DIY_CONFIG,
+  type AgentInfo,
+  type Office3DDiyConfig,
+  type Office3DLightingMode,
+  type PlanStatus,
+  type ThreadNode,
+} from '@agent-office/shared';
+import { apiClient } from '../api/client';
 import { useOfficeStore } from '../store/useOfficeStore';
 import { SIGNAL_COLORS, getThreadStatusMeta } from '../utils/format';
 import { getCliTheme } from '../utils/cliTheme';
 import { groupThreadsIntoRuns } from '../utils/threadBatches';
+import { Office3DDiyDrawer } from './Office3DDiyDrawer';
 import {
   MAGPIE_SCENES,
   loadMagpieScene3D,
@@ -197,6 +206,7 @@ function buildMagpieSceneData(
         color: resolveAgentColor(agent.id, agent.name),
       },
       status: magpieStatus,
+      isSupervisor: isSup,
       title: isSup ? '皇冠主控' : agent.roleTag || '待命工位',
       project: workspacePath,
       idle: magpieStatus === 'idle',
@@ -229,6 +239,8 @@ const Office3DInner: React.FC = () => {
   const stageHeightMode = useOfficeStore((s) => s.stageHeightMode);
   const stageCustomHeightPx = useOfficeStore((s) => s.stageCustomHeightPx);
   const inspectorOpen = useOfficeStore((s) => s.inspectorOpen);
+  const stageDisplayMode = useOfficeStore((s) => s.stageDisplayMode);
+  const stageDockedWidthPercent = useOfficeStore((s) => s.stageDockedWidthPercent);
   const stageFloatMaximized = useOfficeStore((s) => s.stageFloatMaximized);
   const resolvedTheme = useOfficeStore((s) => s.resolvedTheme);
   const officeSceneTheme = useOfficeStore((s) => s.officeSceneTheme);
@@ -245,9 +257,90 @@ const Office3DInner: React.FC = () => {
   const sceneRef = useRef<MagpieScene3DInstance | null>(null);
   const labelRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
+  const DIY_STORAGE_KEY = 'ao.office3d.diy.v1';
+
+  const readInitialDiyConfig = (): Office3DDiyConfig => {
+    try {
+      const raw = window.localStorage.getItem(DIY_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<Office3DDiyConfig>;
+        return {
+          lightingMode:
+            parsed.lightingMode === 'on' || parsed.lightingMode === 'off'
+              ? parsed.lightingMode
+              : 'auto',
+          items: Array.isArray(parsed.items) ? parsed.items : [],
+          ...(typeof parsed.avatarGlbUrl === 'string' && parsed.avatarGlbUrl.trim()
+            ? { avatarGlbUrl: parsed.avatarGlbUrl.trim() }
+            : {}),
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return { ...DEFAULT_OFFICE3D_DIY_CONFIG, items: [] };
+  };
+
   const [initError, setInitError] = useState<string | null>(null);
   const [sceneReady, setSceneReady] = useState(false);
   const [routeOnly, setRouteOnly] = useState(false);
+  const [diyOpen, setDiyOpen] = useState(false);
+  const [diyConfig, setDiyConfig] = useState<Office3DDiyConfig>(readInitialDiyConfig);
+  const [selectedDiyId, setSelectedDiyId] = useState<string | null>(null);
+  const [pickMode, setPickMode] = useState(false);
+  const [previewHour, setPreviewHour] = useState<number | null>(null);
+  const [liveClock, setLiveClock] = useState(() => {
+    const d = new Date();
+    return {
+      timeText: d.toTimeString().slice(0, 8),
+      lampsOn: d.getHours() >= 18 || d.getHours() < 7,
+    };
+  });
+  const diyConfigRef = useRef(diyConfig);
+  diyConfigRef.current = diyConfig;
+  const saveTimerRef = useRef<number | null>(null);
+
+  const handleUpdateDiyConfig = useCallback((next: Office3DDiyConfig) => {
+    setDiyConfig(next);
+    try {
+      window.localStorage.setItem(DIY_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+    if (saveTimerRef.current != null) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = window.setTimeout(() => {
+      void apiClient.saveOffice3DDiyConfig(next).catch(() => {
+        // 离线或内核重启时保留本地副本即可
+      });
+    }, 350);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void apiClient
+      .getOffice3DDiyConfig()
+      .then((res) => {
+        if (!active || !res?.config) return;
+        setDiyConfig(res.config);
+        setSelectedDiyId((prev) => prev ?? res.config.items[0]?.id ?? null);
+        try {
+          window.localStorage.setItem(DIY_STORAGE_KEY, JSON.stringify(res.config));
+        } catch {
+          // ignore
+        }
+      })
+      .catch(() => {
+        // ignore startup race
+      });
+    return () => {
+      active = false;
+      if (saveTimerRef.current != null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+    };
+  }, []);
 
   const scopedThreads = useMemo(() => {
     if (threads.length === 0) return [];
@@ -286,23 +379,40 @@ const Office3DInner: React.FC = () => {
     [mappedData.metaByKey],
   );
 
-  // 60fps 帧回调：直接更新悬浮名牌 transform，不触发 React 重渲染
+  const visibleKeysRef = useRef<Set<string>>(new Set());
+  const lastAnchorStateRef = useRef<Map<string, string>>(new Map());
+
+  // 60fps 帧回调：复用 Set 并做坐标脏检查，避免每帧分配对象与无效 DOM style 写入
   const handleFrame = useCallback((anchors: MagpieAnchor[]) => {
-    const visibleKeys = new Set<string>();
+    const visibleKeys = visibleKeysRef.current;
+    const lastState = lastAnchorStateRef.current;
+    visibleKeys.clear();
     for (const anchor of anchors) {
       visibleKeys.add(anchor.key);
       const el = labelRefs.current.get(anchor.key);
       if (!el) continue;
       if (!anchor.visible) {
-        el.style.display = 'none';
+        if (lastState.get(anchor.key) !== 'hidden') {
+          el.style.display = 'none';
+          lastState.set(anchor.key, 'hidden');
+        }
       } else {
-        el.style.display = 'flex';
-        el.style.transform = `translate3d(${Math.round(anchor.x)}px, ${Math.round(anchor.y)}px, 0) translate(-50%, -100%)`;
+        const rx = Math.round(anchor.x * 2) / 2;
+        const ry = Math.round(anchor.y * 2) / 2;
+        const nextKey = `${rx},${ry}`;
+        if (lastState.get(anchor.key) !== nextKey) {
+          if (lastState.get(anchor.key) === 'hidden' || !lastState.has(anchor.key)) {
+            el.style.display = 'flex';
+          }
+          el.style.transform = `translate3d(${rx}px, ${ry}px, 0) translate(-50%, -100%)`;
+          lastState.set(anchor.key, nextKey);
+        }
       }
     }
     labelRefs.current.forEach((el, key) => {
-      if (!visibleKeys.has(key)) {
+      if (!visibleKeys.has(key) && lastState.get(key) !== 'hidden') {
         el.style.display = 'none';
+        lastState.set(key, 'hidden');
       }
     });
   }, []);
@@ -347,7 +457,10 @@ const Office3DInner: React.FC = () => {
           scene: state.officeSceneTheme,
           quality: state.officeSceneQuality,
           zoom: 1.05,
-          now: state.resolvedTheme === 'light' ? new Date(2026, 5, 1, 12, 30, 0) : new Date(),
+          now: new Date(),
+          lightingMode: diyConfigRef.current.lightingMode,
+          diyItems: diyConfigRef.current.items,
+          avatarGlbUrl: diyConfigRef.current.avatarGlbUrl,
           onFrame: handleFrame,
         });
 
@@ -424,13 +537,36 @@ const Office3DInner: React.FC = () => {
     sceneRef.current.setQuality(officeSceneQuality);
   }, [sceneReady, officeSceneQuality]);
 
-  // 浅色模式同步正午明亮天光，深色模式恢复真实昼夜时间
+  // 实时同步本机时间（自动开关灯 + 3D 挂钟），主题高亮改变后不再硬编码锁定中午
   useEffect(() => {
     if (!sceneReady || !sceneRef.current) return;
-    sceneRef.current.setTime(
-      resolvedTheme === 'light' ? new Date(2026, 5, 1, 12, 30, 0) : new Date(),
-    );
-  }, [sceneReady, resolvedTheme]);
+    if (previewHour == null) {
+      sceneRef.current.setTime(null);
+    }
+    const syncClock = () => {
+      const ls = sceneRef.current?.getLightingState?.();
+      if (ls) {
+        setLiveClock({ timeText: ls.timeText, lampsOn: ls.lampsOn });
+      }
+    };
+    syncClock();
+    const timer = window.setInterval(syncClock, 1000);
+    return () => window.clearInterval(timer);
+  }, [sceneReady, resolvedTheme, previewHour, diyConfig.lightingMode]);
+
+  // 同步 DIY 模型列表、灯光模式与自定义 3D 人物模型至 3D 引擎
+  useEffect(() => {
+    if (!sceneReady || !sceneRef.current) return;
+    sceneRef.current.setLightingMode?.(diyConfig.lightingMode);
+    sceneRef.current.setCustomProps?.(diyConfig.items);
+    sceneRef.current.setAvatarGlbUrl?.(diyConfig.avatarGlbUrl ?? null);
+  }, [sceneReady, diyConfig]);
+
+  // 同步昼夜预览时间至 3D 引擎
+  useEffect(() => {
+    if (!sceneReady || !sceneRef.current) return;
+    sceneRef.current.setPreviewHour?.(previewHour);
+  }, [sceneReady, previewHour]);
 
   // 舞台高度、浮窗最大化或监视抽屉开闭后触发 resize 贴合容器
   useEffect(() => {
@@ -438,9 +574,16 @@ const Office3DInner: React.FC = () => {
       sceneRef.current?.resize();
     }, 220);
     return () => window.clearTimeout(timer);
-  }, [stageHeightMode, stageCustomHeightPx, inspectorOpen, stageFloatMaximized]);
+  }, [
+    stageHeightMode,
+    stageCustomHeightPx,
+    inspectorOpen,
+    stageFloatMaximized,
+    stageDisplayMode,
+    stageDockedWidthPercent,
+  ]);
 
-  // Canvas 点击命中检测（区分拖拽与点击）
+  // Canvas 点击命中检测（区分拖拽与点击，支持 DIY 地面选点定位）
   const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const scene = sceneRef.current;
     const canvas = canvasRef.current;
@@ -448,11 +591,61 @@ const Office3DInner: React.FC = () => {
     const rect = canvas.getBoundingClientRect();
     const px = e.clientX - rect.left;
     const py = e.clientY - rect.top;
+    if (diyOpen && pickMode && scene.pickFloorPoint) {
+      const pt = scene.pickFloorPoint(px, py);
+      if (pt) {
+        const targetId = selectedDiyId ?? diyConfig.items[0]?.id ?? null;
+        if (targetId) {
+          handleUpdateDiyConfig({
+            ...diyConfig,
+            items: diyConfig.items.map((item) =>
+              item.id === targetId ? { ...item, x: pt.x, z: pt.z } : item
+            ),
+          });
+        } else {
+          const created = {
+            id: `diy_${Date.now().toString(36)}`,
+            name: '自定义立方体 1',
+            shape: 'box' as const,
+            x: pt.x,
+            y: 0,
+            z: pt.z,
+            sx: 1,
+            sy: 1,
+            sz: 1,
+            rotationY: 0,
+            color: '#38bdf8',
+            material: 'matte' as const,
+            animation: 'none' as const,
+            visible: true,
+          };
+          handleUpdateDiyConfig({ ...diyConfig, items: [created] });
+          setSelectedDiyId(created.id);
+        }
+        setPickMode(false);
+        return;
+      }
+    }
     const hitKey = scene.hit(px, py);
     if (hitKey) {
       handleActivateKey(hitKey);
     }
   };
+
+  const cycleLightingMode = () => {
+    const order: Office3DLightingMode[] = ['auto', 'on', 'off'];
+    const next = order[(order.indexOf(diyConfig.lightingMode) + 1) % order.length];
+    handleUpdateDiyConfig({ ...diyConfig, lightingMode: next });
+  };
+
+  const lightingLabel =
+    diyConfig.lightingMode === 'auto'
+      ? liveClock.lampsOn
+        ? '自动开灯'
+        : '自动关灯'
+      : diyConfig.lightingMode === 'on'
+        ? '常亮开灯'
+        : '已关灯';
 
   if (initError) {
     return (
@@ -555,10 +748,45 @@ const Office3DInner: React.FC = () => {
           <Users className="w-3 h-3 text-ao-accent" />
           <span>完整列表</span>
         </button>
+
+        <button
+          type="button"
+          data-testid="office3d-clock-lamp-btn"
+          onClick={cycleLightingMode}
+          title="同步本机时间与自动开关灯，点击切换：自动 → 常亮 → 关灯"
+          className="h-6 px-2 rounded bg-ao-glass backdrop-blur-sm border border-ao-hairline hover:border-ao-strong text-[10.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1.5 font-mono-tabular transition-colors cursor-pointer"
+        >
+          <Clock className="w-3 h-3 text-sky-500 shrink-0" />
+          <span>{liveClock.timeText.slice(0, 5)}</span>
+          <Lamp
+            className={`w-3 h-3 shrink-0 ${
+              liveClock.lampsOn ? 'text-amber-500' : 'text-ao-muted'
+            }`}
+          />
+          <span className="font-sans">{lightingLabel}</span>
+        </button>
       </div>
 
-      {/* 右上角极简 11 场景与画质切换条 */}
+      {/* 右上角极简 11 场景 + 画质 + DIY 建模按钮 */}
       <div className="pointer-events-auto absolute top-2.5 right-3 z-10 flex items-center gap-1.5">
+        <button
+          type="button"
+          data-testid="office3d-diy-btn"
+          onClick={() => setDiyOpen((v) => !v)}
+          className={`h-7 px-2.5 rounded-md backdrop-blur-md border text-[11px] font-medium flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer ${
+            diyOpen
+              ? 'bg-sky-500/20 border-sky-500/50 text-sky-600 dark:text-sky-300'
+              : 'bg-ao-glass border-ao-hairline hover:border-ao-strong text-ao-primary'
+          }`}
+        >
+          <Box className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+          <span>DIY 建模</span>
+          {diyConfig.items.length > 0 && (
+            <span className="text-[10px] font-mono-tabular px-1 rounded bg-ao-elevated border border-ao-hairline text-ao-secondary">
+              {diyConfig.items.length}
+            </span>
+          )}
+        </button>
         <div className="h-7 px-2 rounded-md bg-ao-glass backdrop-blur-md border border-ao-hairline flex items-center gap-1.5 shadow-sm">
           <Sparkles className="w-3 h-3 text-ao-muted shrink-0" />
           <select
@@ -600,6 +828,25 @@ const Office3DInner: React.FC = () => {
           })}
         </div>
       </div>
+
+      {/* 右侧 DIY 建模与灯光控制悬浮抽屉 */}
+      <Office3DDiyDrawer
+        open={diyOpen}
+        onClose={() => {
+          setDiyOpen(false);
+          setPickMode(false);
+        }}
+        config={diyConfig}
+        onChangeConfig={handleUpdateDiyConfig}
+        selectedId={selectedDiyId}
+        onSelectId={setSelectedDiyId}
+        pickMode={pickMode}
+        onTogglePickMode={() => setPickMode((v) => !v)}
+        previewHour={previewHour}
+        onChangePreviewHour={setPreviewHour}
+        liveTimeText={liveClock.timeText}
+        lampsOn={liveClock.lampsOn}
+      />
     </div>
   );
 };

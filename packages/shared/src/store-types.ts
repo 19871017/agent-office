@@ -130,7 +130,12 @@ export interface Attachment {
 }
 
 /**
- * 本地 Skill 技能库条目（对应 ~/.agenthub/skills/*.md）
+ * 前置技能生效作用域：主控规划 / 子 Agent 执行 / 全链路
+ */
+export type PrerequisiteScope = 'both' | 'supervisor' | 'worker';
+
+/**
+ * 本地 Skill 技能库条目（对应 ~/.agenthub/skills/*.md 或工作区 .agenthub/skills/*.md）
  */
 export interface SkillItem {
   /** 技能唯一标识 */
@@ -147,6 +152,12 @@ export interface SkillItem {
   content: string;
   /** 是否启用该技能 */
   enabled: boolean;
+  /** 是否为前置技能（工程任务规划与派发前自动优先挂载，不挤占领域技能匹配槽位） */
+  isPrerequisite?: boolean;
+  /** 前置技能作用域（仅当 isPrerequisite 为 true 时生效，默认 both） */
+  prerequisiteScope?: PrerequisiteScope;
+  /** 技能来源（全局 ~/.agenthub/skills 或当前工作区 .agenthub/skills） */
+  source?: 'global' | 'workspace';
   /** 最后更新时间戳（毫秒） */
   updatedAt: number;
 }
@@ -280,11 +291,20 @@ export interface SessionSummary {
   planStatus: PlanStatus;
   /** 会话全局完成度（0-100） */
   progress: number;
+  /** 超长会话早期对话的持久化滚动摘要（前情提要） */
+  rollingSummary?: string;
+  /** 已被纳入 rollingSummary 的历史消息条数 */
+  summarizedCount?: number;
   /** 创建时间戳（毫秒） */
   createdAt: number;
   /** 更新时间戳（毫秒） */
   updatedAt: number;
 }
+
+/**
+ * 项目级长期记忆分类：用户偏好 / 架构决策 / 避坑经验 / 通用经验
+ */
+export type ProjectMemoryCategory = 'preference' | 'architecture' | 'pitfall' | 'experience';
 
 /**
  * 项目级长期经验记忆条目
@@ -296,6 +316,10 @@ export interface ProjectMemory {
   workspacePath: string;
   /** 提炼后的项目规范或经验摘要 */
   ruleSummary: string;
+  /** 记忆分类（默认 experience） */
+  category?: ProjectMemoryCategory;
+  /** 是否置顶（置顶项跨会话强制优先注入） */
+  pinned?: boolean;
   /** 最后更新时间戳（毫秒） */
   updatedAt: number;
 }

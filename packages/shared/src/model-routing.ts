@@ -26,13 +26,25 @@ export interface ManualFallbackModel {
   targetKind: 'api' | 'cli';
   /** 当 targetKind 为 api 时指定第三方服务商 ID */
   providerId?: string;
-  /** 当 targetKind 为 cli 时指定 CLI Agent ID（如 claude / codex / opencode / aider） */
+  /** 当 targetKind 为 cli 时指定 CLI Agent ID（如 claude / codex / opencode / aider / antigravity / grok） */
   agentId?: string;
   /** 目标兜底模型 ID */
   modelId: string;
   /** 用户可选备注名称 */
   label?: string;
 }
+
+/**
+ * 默认皇冠主控管理者人设（用于规划、拆解及轻量直答的系统提示词）
+ */
+export const DEFAULT_SUPERVISOR_SYSTEM_PROMPT =
+  '你是 AgentOffice 的高级技术管理者与首席架构师。请站在全局视角统筹需求分析、接口契约设计与模块文件边界划分，将清晰可执行的任务规范分派给下游执行子 Agent。严禁将对话回答、分析记录、方案总结或执行报告自动保存为工作区内的独立 .md/.txt 文档文件（除非用户明确指定创建文档路径）；所有答复与结论必须直接通过对话正文返回。';
+
+/**
+ * 默认主控派发给子 Agent 的统一前置交代话术
+ */
+export const DEFAULT_WORKER_DISPATCH_PREFACE =
+  '[主控管理者派单指示] 你正在执行由皇冠主控拆解下发的工程子任务。请严守目标文件边界，先理清思路或定位根因再实施改动；完成时请用清晰、完整的中文 Markdown 说明你的分析结论、核心改动点与验证结果。严禁擅自新建 SUMMARY.md、REPORT.md、NOTES.md 等回答/总结类占位文档文件；但若用户明确要求制作或展示网页、HTML、SVG、组件或脚本等成品，必须在当前工作区实际保存对应的成品文件并在回复正文中附上完整可渲染代码块与文件路径。';
 
 /**
  * 分层成本感知与兜底模型路由策略配置
@@ -52,8 +64,14 @@ export interface ModelRoutingPolicy {
   maxTokensPerModel: number;
   /** 是否仅允许子 Agent 在本机已安装 CLI 间调度，禁止自动混入未显式指定的第三方 API 中转服务商 */
   workerCliOnly: boolean;
+  /** 子 Agent 单任务超时保护秒数（默认 600 秒 = 10 分钟；设为 0 表示不限时） */
+  workerTimeoutSeconds: number;
   /** 可选：手工指定主控偏好的旗舰模型 ID */
   supervisorPreferredModel?: string;
+  /** 皇冠主控管理者人设（规划与直答的系统提示词） */
+  supervisorSystemPrompt?: string;
+  /** 主控派发给子 Agent 的统一前置交代话术 */
+  workerDispatchPreface?: string;
   /** 可选：当免费与便宜模型均不可用时启用的手工兜底模型 */
   manualFallback?: ManualFallbackModel | null;
   /** 最近更新时间戳（毫秒） */
@@ -68,9 +86,33 @@ export const DEFAULT_MODEL_ROUTING_POLICY: ModelRoutingPolicy = {
   exhaustedThresholdPercent: 0,
   maxTokensPerModel: 0,
   workerCliOnly: true,
+  workerTimeoutSeconds: 600,
+  supervisorSystemPrompt: DEFAULT_SUPERVISOR_SYSTEM_PROMPT,
+  workerDispatchPreface: DEFAULT_WORKER_DISPATCH_PREFACE,
   manualFallback: null,
   updatedAt: 0,
 };
+
+/**
+ * 主控 Agent 实际向子 Agent 派发任务的对话记录（供设置页路由管理面板可观测查看）
+ */
+export interface DispatchTranscriptItem {
+  id: string;
+  sessionId: string;
+  threadId: string;
+  timestamp: number;
+  supervisorId: string;
+  supervisorName: string;
+  workerAgentId: string;
+  workerAgentName: string;
+  modelId: string;
+  routeStage?: RouteStage;
+  taskTitle: string;
+  dispatchedPrompt: string;
+  systemPrompt?: string;
+  prerequisiteSkills: string[];
+  isDirectMention?: boolean;
+}
 
 /**
  * 路由候选池中的单条可调度模型记录
@@ -213,10 +255,10 @@ export function classifyModelTier(modelId: string): {
   }
 
   // 2. 判定高阶推理与旗舰思考模型
-  const isMiniOrFlash = /\bmini\b|nano|flash|haiku|lite/i.test(lower);
+  const isMiniOrFlash = /\bmini\b|nano|flash|haiku|lite|\bfast\b/i.test(lower);
   const isReasoningMini = /(?:^|\/)(o3|o4)-mini/i.test(lower);
   const matchesFlagship =
-    /opus|claude-4|sonnet-4|claude-3-7|gpt-6|gpt-5|\bo[134](?:-|$)|deepseek-(?:reasoner|r1)|gemini.*pro|reasoning|think|\bsol\b|ultra|\bmax\b/i.test(
+    /opus|claude-4|sonnet-4|claude-3-7|gpt-6|gpt-5|\bo[134](?:-|$)|deepseek-(?:reasoner|r1)|gemini.*pro|grok-[34](?![^/]*(?:mini|fast))|reasoning|think|\bsol\b|ultra|\bmax\b/i.test(
       lower
     );
 
@@ -224,9 +266,9 @@ export function classifyModelTier(modelId: string): {
     let thinkingRank = 86;
     if (/gpt-6|opus|claude-4|o3(?!-mini)|ultra/i.test(lower)) {
       thinkingRank = 96;
-    } else if (/gpt-5|sonnet-4|deepseek-(?:reasoner|r1)|reasoning|\bsol\b/i.test(lower)) {
+    } else if (/gpt-5|sonnet-4|grok-4|deepseek-(?:reasoner|r1)|reasoning|\bsol\b/i.test(lower)) {
       thinkingRank = 90;
-    } else if (/claude-3-7|o4-mini|o3-mini|gemini.*pro/i.test(lower)) {
+    } else if (/claude-3-7|o4-mini|o3-mini|gemini.*pro|grok-3/i.test(lower)) {
       thinkingRank = 84;
     }
     return { tier: 'flagship', thinkingRank, label: '旗舰思考模型' };
@@ -234,7 +276,7 @@ export function classifyModelTier(modelId: string): {
 
   // 3. 判定低成本/便宜经济模型
   if (
-    /flash|\bmini\b|nano|haiku|lite|turbo|small|deepseek-(?:chat|v3)|qwen-(?:turbo|flash|plus)|glm-4-flash|\b[78]b\b|\b14b\b|hy4flash/i.test(
+    /flash|\bmini\b|nano|haiku|lite|turbo|small|\bfast\b|grok.*(?:mini|fast)|deepseek-(?:chat|v3)|qwen-(?:turbo|flash|plus)|glm-4-flash|\b[78]b\b|\b14b\b|hy4flash/i.test(
       lower
     )
   ) {

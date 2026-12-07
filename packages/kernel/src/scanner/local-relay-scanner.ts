@@ -20,6 +20,7 @@ interface ParsedCliConfig {
   currentModel?: string;
   magpieBaseUrl?: string;
   magpieApiKey?: string;
+  viaMagpie?: boolean;
   configPath?: string;
 }
 
@@ -126,7 +127,11 @@ export class LocalRelayScanner {
     cliModelOverrides?: Record<string, string>;
     force?: boolean;
   }): Promise<LocalRelaySnapshot> {
-    if (this.cachedSnapshot && !params?.force) {
+    if (
+      this.cachedSnapshot &&
+      !params?.force &&
+      Date.now() - this.cachedSnapshot.scannedAt < 5_000
+    ) {
       return this.enrichSnapshot(
         this.cachedSnapshot,
         params?.providers ?? [],
@@ -159,14 +164,18 @@ export class LocalRelayScanner {
 
     // 4. 构造 CLI 绑定视图
     const cliBindings: LocalRelayCliBinding[] = cliConfigs.map((cfg) => {
-      const cliOrigin = extractOrigin(cfg.baseUrl);
+      const resolvedBaseUrl =
+        cfg.baseUrl ?? (cfg.viaMagpie ? magpieRelay.baseUrl : undefined);
+      const cliOrigin = extractOrigin(resolvedBaseUrl);
       const matchedRelay = cliOrigin
         ? relays.find((r) => extractOrigin(r.baseUrl) === cliOrigin)
-        : undefined;
+        : cfg.viaMagpie
+          ? magpieRelay
+          : undefined;
       return {
         agentId: cfg.agentId,
         agentName: cfg.agentName,
-        ...(cfg.baseUrl ? { baseUrl: cfg.baseUrl } : {}),
+        ...(resolvedBaseUrl ? { baseUrl: resolvedBaseUrl } : {}),
         ...(cfg.currentModel ? { currentModel: cfg.currentModel } : {}),
         ...(matchedRelay ? { viaRelayId: matchedRelay.id } : {}),
       };
@@ -432,6 +441,108 @@ export class LocalRelayScanner {
     }
     results.push(aiderCfg);
 
+    // 5. Antigravity CLI (~/.gemini/antigravity-cli/settings.json + magpie-settings.json)
+    const agyDir = path.join(this.homeDir, '.gemini', 'antigravity-cli');
+    const agySettingsPath = path.join(agyDir, 'settings.json');
+    const agyMagpiePath = path.join(agyDir, 'magpie-settings.json');
+    const agyCfg: ParsedCliConfig = {
+      agentId: 'antigravity',
+      agentName: 'Antigravity CLI',
+      configPath: fs.existsSync(agyMagpiePath) ? agyMagpiePath : agySettingsPath,
+    };
+    for (const candidate of [agySettingsPath, agyMagpiePath]) {
+      try {
+        if (!fs.existsSync(candidate)) continue;
+        const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as {
+          model?: unknown;
+          defaultModel?: unknown;
+          baseUrl?: unknown;
+          apiEndpoint?: unknown;
+          customModelsConfig?: { customModels?: Record<string, unknown> };
+        };
+        if (!agyCfg.currentModel) {
+          if (typeof parsed.model === 'string' && parsed.model.trim()) {
+            agyCfg.currentModel = parsed.model.trim();
+          } else if (typeof parsed.defaultModel === 'string' && parsed.defaultModel.trim()) {
+            agyCfg.currentModel = parsed.defaultModel.trim();
+          }
+        }
+        const urlCandidate =
+          (typeof parsed.baseUrl === 'string' && parsed.baseUrl.trim()) ||
+          (typeof parsed.apiEndpoint === 'string' && parsed.apiEndpoint.trim()) ||
+          undefined;
+        if (urlCandidate && !agyCfg.baseUrl) {
+          agyCfg.baseUrl = normalizeUrl(urlCandidate);
+        }
+        const hasMagpieModels = Object.keys(
+          parsed.customModelsConfig?.customModels ?? {}
+        ).some((k) => k.startsWith('magpie/'));
+        if (
+          candidate === agyMagpiePath ||
+          agyCfg.currentModel?.startsWith('magpie/') ||
+          hasMagpieModels
+        ) {
+          agyCfg.viaMagpie = true;
+          agyCfg.configPath = candidate;
+        }
+      } catch {
+        // ignore invalid config
+      }
+    }
+    results.push(agyCfg);
+
+    // 6. Grok CLI (~/.grok/config.toml [models].default / settings.json)
+    const grokConfigPath = path.join(this.homeDir, '.grok', 'config.toml');
+    const grokSettingsPath = path.join(this.homeDir, '.grok', 'settings.json');
+    const grokCfg: ParsedCliConfig = {
+      agentId: 'grok',
+      agentName: 'Grok CLI',
+      configPath: fs.existsSync(grokConfigPath) ? grokConfigPath : grokSettingsPath,
+    };
+    try {
+      if (fs.existsSync(grokConfigPath)) {
+        const raw = fs.readFileSync(grokConfigPath, 'utf8');
+        const modelsSection = extractTomlSection(raw, 'models');
+        const defaultModel =
+          (modelsSection ? extractTomlField(modelsSection, 'default') : undefined) ||
+          extractTopLevelTomlValue(raw, 'model');
+        if (defaultModel) {
+          grokCfg.currentModel = defaultModel;
+        }
+        const activeSection = grokCfg.currentModel
+          ? extractTomlSection(raw, `model."${grokCfg.currentModel}"`)
+          : undefined;
+        const sectionUrl = activeSection
+          ? extractTomlField(activeSection, 'base_url')
+          : undefined;
+        const fallbackUrlMatch = raw.match(/^\s*base_url\s*=\s*["']([^"']+)["']/m);
+        const resolvedUrl = sectionUrl || fallbackUrlMatch?.[1]?.trim();
+        if (resolvedUrl) {
+          grokCfg.baseUrl = normalizeUrl(resolvedUrl);
+        }
+        if (grokCfg.baseUrl?.includes(':3425') || grokCfg.currentModel?.startsWith('magpie/')) {
+          grokCfg.viaMagpie = true;
+          if (grokCfg.baseUrl) {
+            grokCfg.magpieBaseUrl = grokCfg.baseUrl;
+          }
+        }
+      } else if (fs.existsSync(grokSettingsPath)) {
+        const parsed = JSON.parse(fs.readFileSync(grokSettingsPath, 'utf8')) as {
+          model?: unknown;
+          baseUrl?: unknown;
+        };
+        if (typeof parsed.model === 'string' && parsed.model.trim()) {
+          grokCfg.currentModel = parsed.model.trim();
+        }
+        if (typeof parsed.baseUrl === 'string' && parsed.baseUrl.trim()) {
+          grokCfg.baseUrl = normalizeUrl(parsed.baseUrl.trim());
+        }
+      }
+    } catch {
+      // ignore invalid config
+    }
+    results.push(grokCfg);
+
     return results;
   }
 
@@ -499,9 +610,9 @@ export class LocalRelayScanner {
 
     const boundClis = origin
       ? cliConfigs
-          .filter((c) => extractOrigin(c.baseUrl) === origin)
+          .filter((c) => extractOrigin(c.baseUrl) === origin || c.viaMagpie)
           .map((c) => c.agentId)
-      : [];
+      : cliConfigs.filter((c) => c.viaMagpie).map((c) => c.agentId);
 
     const installed = appExists || Boolean(discoveredMagpieUrl) || online;
     const summary = !installed

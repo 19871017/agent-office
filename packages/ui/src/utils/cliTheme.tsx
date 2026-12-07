@@ -1,6 +1,6 @@
 import React from 'react';
 
-export type CliBrandKey = 'claude' | 'codex' | 'opencode' | 'aider' | 'api';
+export type CliBrandKey = 'claude' | 'codex' | 'opencode' | 'aider' | 'antigravity' | 'grok' | 'api';
 
 export interface CliThemeMeta {
   key: CliBrandKey;
@@ -44,6 +44,22 @@ const CLI_THEME_MAP: Record<CliBrandKey, CliThemeMeta> = {
     badgeLabel: 'CLI',
     displayTag: 'Aider',
   },
+  antigravity: {
+    key: 'antigravity',
+    brandColor: '#4F8BFF',
+    softBg: 'rgba(79, 139, 255, 0.14)',
+    borderTint: 'rgba(79, 139, 255, 0.38)',
+    badgeLabel: 'CLI',
+    displayTag: 'Antigravity CLI',
+  },
+  grok: {
+    key: 'grok',
+    brandColor: '#F59E0B',
+    softBg: 'rgba(245, 158, 11, 0.14)',
+    borderTint: 'rgba(245, 158, 11, 0.38)',
+    badgeLabel: 'CLI',
+    displayTag: 'Grok CLI',
+  },
   api: {
     key: 'api',
     brandColor: '#A855F7',
@@ -63,6 +79,10 @@ export function getCliTheme(agentIdOrName?: string | null, kind?: 'cli' | 'api')
   if (token.includes('codex')) return CLI_THEME_MAP.codex;
   if (token.includes('opencode') || token.includes('open-code')) return CLI_THEME_MAP.opencode;
   if (token.includes('aider')) return CLI_THEME_MAP.aider;
+  if (token.includes('antigravity') || token === 'agy' || token.includes('反重力')) {
+    return CLI_THEME_MAP.antigravity;
+  }
+  if (token.includes('grok') || token.includes('gork')) return CLI_THEME_MAP.grok;
   if (kind === 'api') return CLI_THEME_MAP.api;
   if (kind === 'cli') {
     // 未知 CLI 兜底仍保留 CLI 角标，采用天青/翡翠中性色或定制主题
@@ -156,7 +176,45 @@ export const CliBrandIcon: React.FC<CliBrandIconProps> = ({
   }
 
   if (theme.key === 'aider') {
-    // Aider：标志性终端 a_ 几何徽标
+    // Aider：标志性终端 a_ 几何徽标（实体描边优化比例）
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <rect
+          x="2.2"
+          y="3.2"
+          width="19.6"
+          height="17.6"
+          rx="4"
+          stroke={fillColor}
+          strokeWidth="1.6"
+          strokeOpacity="0.32"
+        />
+        <path
+          d="M6.2 9.4C6.2 7.85 7.45 6.8 9.4 6.8C11.35 6.8 12.5 7.85 12.5 9.6V17.2M12.5 12H8.65C6.9 12 5.8 12.95 5.8 14.5C5.8 16.05 6.95 17.2 8.7 17.2C10.5 17.2 11.75 16.2 12.5 14.9"
+          stroke={fillColor}
+          strokeWidth="2.1"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M14.8 17.2H18.4"
+          stroke={fillColor}
+          strokeWidth="2.3"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'antigravity') {
+    // Antigravity CLI：Google Antigravity 官方对称悬浮弧拱矢量 Logo
     return (
       <svg
         width={size}
@@ -167,17 +225,27 @@ export const CliBrandIcon: React.FC<CliBrandIconProps> = ({
         className={className}
       >
         <path
-          d="M5.5 8.5C5.5 6.84 6.95 5.5 9.25 5.5C11.6 5.5 13 6.85 13 8.9V17.5M13 11.7H8.4C6.45 11.7 5.2 12.75 5.2 14.5C5.2 16.3 6.5 17.5 8.5 17.5C10.55 17.5 12.05 16.45 13 14.9"
-          stroke={fillColor}
-          strokeWidth="2.3"
-          strokeLinecap="round"
-          strokeLinejoin="round"
+          fill={fillColor}
+          d="M19.94 20.59c1.09.82 2.73.27 1.23-1.23C16.67 15 17.62 3 12.03 3S7.39 15 2.89 19.36c-1.64 1.64.14 2.05 1.23 1.23c4.23-2.86 3.95-7.91 7.91-7.91s3.68 5.05 7.91 7.91"
         />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'grok') {
+    // Grok CLI：xAI Grok 官方标志性黑洞奇点斜切矢量 Logo
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 256 246"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
         <path
-          d="M15.6 17.5H20.2"
-          stroke={fillColor}
-          strokeWidth="2.5"
-          strokeLinecap="round"
+          fill={fillColor}
+          d="M63.83 56.843c27.469-27.48 67.635-34.865 101.712-21.87l2.314.917c7.645 2.844 14.309 6.89 19.507 10.651l-28.857 13.342c-26.869-11.286-57.649-3.609-76.435 15.2-25.405 25.414-30.539 69.484-.764 97.96L0 245.764c4.296-5.923 9.457-11.573 14.75-17.178l5.815-6.13 2.608-2.774c15.53-16.655 28.81-33.77 20.496-56.709l-.766-1.98c-14.592-35.497-6.094-77.096 20.928-104.15m156.956-21.587L256 0l-10.128 14.069c-21.094 29.716-30.456 48.424-21.11 88.659l-.065-.065c7.23 30.728-.503 64.803-25.472 89.802-31.478 31.538-81.852 38.558-123.336 10.17l28.923-13.407c26.476 10.41 55.442 5.839 76.26-15.003 20.818-20.844 25.493-51.2 15.03-76.462-1.989-4.79-7.952-5.992-12.125-2.909L98.87 157.755 220.786 35.147z"
         />
       </svg>
     );

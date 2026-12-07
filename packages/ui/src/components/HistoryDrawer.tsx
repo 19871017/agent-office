@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Brain, Plus, Trash2, X } from 'lucide-react';
+import { Brain, ChevronDown, Pencil, Pin, Plus, Trash2, X } from 'lucide-react';
+import type { ProjectMemory, ProjectMemoryCategory } from '@agent-office/shared';
 import { useOfficeStore } from '../store/useOfficeStore';
 import {
   SPRING_CONFIG,
@@ -8,8 +9,30 @@ import {
   getPlanStatusMeta,
 } from '../utils/format';
 
+const MEMORY_CATEGORY_META: Record<
+  ProjectMemoryCategory,
+  { label: string; className: string }
+> = {
+  preference: {
+    label: '偏好',
+    className: 'bg-sky-500/12 text-sky-600 dark:text-sky-300 border-sky-500/30',
+  },
+  architecture: {
+    label: '架构',
+    className: 'bg-purple-500/12 text-purple-600 dark:text-purple-300 border-purple-500/30',
+  },
+  pitfall: {
+    label: '避坑',
+    className: 'bg-amber-500/12 text-amber-600 dark:text-amber-300 border-amber-500/30',
+  },
+  experience: {
+    label: '经验',
+    className: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300 border-emerald-500/30',
+  },
+};
+
 /**
- * 左侧滑出抽屉：历史工作会话管理 + 项目长期记忆（project_memories）
+ * 左侧滑出抽屉：历史工作会话管理 + 会话前情摘要 + 项目长期记忆（project_memories）
  */
 export const HistoryDrawer: React.FC = () => {
   const open = useOfficeStore((s) => s.historyDrawerOpen);
@@ -22,10 +45,56 @@ export const HistoryDrawer: React.FC = () => {
   const createSession = useOfficeStore((s) => s.createSession);
   const switchSession = useOfficeStore((s) => s.switchSession);
   const deleteSession = useOfficeStore((s) => s.deleteSession);
+  const upsertMemory = useOfficeStore((s) => s.upsertMemory);
   const deleteMemory = useOfficeStore((s) => s.deleteMemory);
 
   const [newTitle, setNewTitle] = useState('');
   const [creating, setCreating] = useState(false);
+
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
+  const [memoryFormOpen, setMemoryFormOpen] = useState(false);
+  const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
+  const [memoryText, setMemoryText] = useState('');
+  const [memoryCategory, setMemoryCategory] = useState<ProjectMemoryCategory>('preference');
+  const [memoryPinned, setMemoryPinned] = useState(true);
+  const [savingMemory, setSavingMemory] = useState(false);
+
+  const openNewMemoryForm = () => {
+    setEditingMemoryId(null);
+    setMemoryText('');
+    setMemoryCategory('preference');
+    setMemoryPinned(true);
+    setMemoryFormOpen(true);
+  };
+
+  const openEditMemoryForm = (mem: ProjectMemory) => {
+    setEditingMemoryId(mem.id);
+    setMemoryText(mem.ruleSummary);
+    setMemoryCategory(mem.category ?? 'experience');
+    setMemoryPinned(Boolean(mem.pinned));
+    setMemoryFormOpen(true);
+  };
+
+  const handleSaveMemory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetWorkspace = activeSession?.workspacePath || workspacePath;
+    if (!targetWorkspace || !memoryText.trim()) return;
+    setSavingMemory(true);
+    try {
+      await upsertMemory({
+        id: editingMemoryId ?? undefined,
+        workspacePath: targetWorkspace,
+        ruleSummary: memoryText.trim(),
+        category: memoryCategory,
+        pinned: memoryPinned,
+      });
+      setMemoryFormOpen(false);
+      setEditingMemoryId(null);
+      setMemoryText('');
+    } finally {
+      setSavingMemory(false);
+    }
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -156,45 +225,188 @@ export const HistoryDrawer: React.FC = () => {
               </div>
 
               {/* 项目长期记忆区域 */}
-              <div className="p-3">
-                <div className="text-[11px] font-medium text-ao-muted mb-2 flex items-center justify-between">
+              <div className="p-3 space-y-2">
+                {activeSession?.rollingSummary && (
+                  <div className="rounded-md bg-ao-canvas border border-ao-hairline overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setSummaryExpanded((v) => !v)}
+                      className="w-full px-2.5 py-1.5 flex items-center justify-between text-[11px] text-ao-secondary hover:text-ao-primary cursor-pointer"
+                    >
+                      <span className="font-medium">
+                        当前会话前情摘要（已压缩 {activeSession.summarizedCount ?? 0} 条早期消息）
+                      </span>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 transition-transform ${
+                          summaryExpanded ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+                    {summaryExpanded && (
+                      <div className="px-2.5 pb-2 pt-1 border-t border-ao-hairline text-[11px] text-ao-secondary whitespace-pre-wrap leading-relaxed max-h-[180px] overflow-y-auto">
+                        {activeSession.rollingSummary}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="text-[11px] font-medium text-ao-muted flex items-center justify-between">
                   <span className="flex items-center gap-1.5">
                     <Brain className="w-3.5 h-3.5 text-ao-secondary" />
                     项目长期记忆
+                    <span className="font-mono-tabular">({memories.length})</span>
                   </span>
-                  <span className="font-mono-tabular">{memories.length}</span>
+                  <button
+                    type="button"
+                    onClick={openNewMemoryForm}
+                    className="h-5 px-1.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[10.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-0.5 cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>新增</span>
+                  </button>
                 </div>
+
+                {memoryFormOpen && (
+                  <form
+                    onSubmit={handleSaveMemory}
+                    className="p-2 rounded-md bg-ao-canvas border border-ao-strong space-y-2"
+                  >
+                    <textarea
+                      rows={2}
+                      required
+                      value={memoryText}
+                      onChange={(e) => setMemoryText(e.target.value)}
+                      placeholder="输入跨会话长期有效的规范、偏好或避坑经验..."
+                      className="w-full p-1.5 rounded bg-ao-surface border border-ao-hairline focus:border-ao-strong outline-none text-[11.5px] text-ao-primary resize-none"
+                    />
+                    <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          aria-label="记忆分类"
+                          value={memoryCategory}
+                          onChange={(e) =>
+                            setMemoryCategory(e.target.value as ProjectMemoryCategory)
+                          }
+                          className="h-6 px-1.5 rounded bg-ao-surface border border-ao-hairline text-ao-primary outline-none cursor-pointer"
+                        >
+                          <option value="preference">偏好</option>
+                          <option value="architecture">架构</option>
+                          <option value="pitfall">避坑</option>
+                          <option value="experience">经验</option>
+                        </select>
+                        <label className="flex items-center gap-1 text-ao-secondary cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={memoryPinned}
+                            onChange={(e) => setMemoryPinned(e.target.checked)}
+                            className="rounded accent-amber-500 cursor-pointer"
+                          />
+                          <span>置顶</span>
+                        </label>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMemoryFormOpen(false);
+                            setEditingMemoryId(null);
+                          }}
+                          className="h-6 px-2 rounded bg-ao-surface border border-ao-hairline text-ao-muted hover:text-ao-primary cursor-pointer"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={savingMemory || !memoryText.trim()}
+                          className="h-6 px-2 rounded bg-ao-btn text-ao-btn-text font-medium disabled:opacity-40 cursor-pointer"
+                        >
+                          {savingMemory ? '保存…' : '保存'}
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                )}
 
                 {memories.length === 0 ? (
                   <div className="text-[11.5px] text-ao-muted py-3 border border-dashed border-ao-hairline rounded-md text-center">
-                    任务验收通过后将自动沉淀规范记忆
+                    任务验收通过后将自动提炼，也可点击上方手动新增
                   </div>
                 ) : (
                   <div className="space-y-1.5">
-                    {memories.map((mem) => (
-                      <div
-                        key={mem.id}
-                        className="group p-2 rounded-md bg-ao-canvas border border-ao-hairline flex items-start justify-between gap-2"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <p className="text-[11.5px] text-ao-secondary leading-relaxed break-words">
-                            {mem.ruleSummary}
-                          </p>
-                          <span className="block mt-1 text-[10px] text-ao-muted font-mono-tabular">
-                            {formatRelativeTime(mem.updatedAt)}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          aria-label="移除该记忆条目"
-                          onClick={() => void deleteMemory(mem.id)}
-                          title="移除该记忆条目"
-                          className="opacity-0 group-hover:opacity-100 p-1 text-ao-muted hover:text-red-500 shrink-0 transition-opacity cursor-pointer"
+                    {memories.map((mem) => {
+                      const catMeta = MEMORY_CATEGORY_META[mem.category ?? 'experience'];
+                      return (
+                        <div
+                          key={mem.id}
+                          className={`group p-2 rounded-md bg-ao-canvas border flex items-start justify-between gap-2 ${
+                            mem.pinned ? 'border-amber-500/35' : 'border-ao-hairline'
+                          }`}
                         >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </div>
-                    ))}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 mb-1">
+                              <span
+                                className={`px-1.5 py-0.2 rounded text-[9.5px] font-medium border leading-tight ${catMeta.className}`}
+                              >
+                                {catMeta.label}
+                              </span>
+                              {mem.pinned && (
+                                <span className="inline-flex items-center gap-0.5 text-[9.5px] text-amber-600 dark:text-amber-300">
+                                  <Pin className="w-2.5 h-2.5" />
+                                  置顶
+                                </span>
+                              )}
+                              <span className="text-[10px] text-ao-muted font-mono-tabular ml-auto">
+                                {formatRelativeTime(mem.updatedAt)}
+                              </span>
+                            </div>
+                            <p className="text-[11.5px] text-ao-secondary leading-relaxed break-words">
+                              {mem.ruleSummary}
+                            </p>
+                          </div>
+                          <div className="flex flex-col gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                            <button
+                              type="button"
+                              aria-label={mem.pinned ? '取消置顶记忆' : '置顶记忆'}
+                              title={mem.pinned ? '取消置顶' : '置顶（优先注入全部会话）'}
+                              onClick={() =>
+                                void upsertMemory({
+                                  id: mem.id,
+                                  workspacePath: mem.workspacePath,
+                                  ruleSummary: mem.ruleSummary,
+                                  category: mem.category,
+                                  pinned: !mem.pinned,
+                                })
+                              }
+                              className={`p-1 cursor-pointer ${
+                                mem.pinned
+                                  ? 'text-amber-500'
+                                  : 'text-ao-muted hover:text-amber-500'
+                              }`}
+                            >
+                              <Pin className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="编辑记忆条目"
+                              title="编辑记忆内容与分类"
+                              onClick={() => openEditMemoryForm(mem)}
+                              className="p-1 text-ao-muted hover:text-ao-primary cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="移除该记忆条目"
+                              onClick={() => void deleteMemory(mem.id)}
+                              title="移除该记忆条目"
+                              className="p-1 text-ao-muted hover:text-red-500 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>

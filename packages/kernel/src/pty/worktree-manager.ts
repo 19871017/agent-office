@@ -201,7 +201,7 @@ export class WorktreeManager {
         additions: addCount,
         deletions: delCount,
         status: statusMap.get(filePath) ?? 'modified',
-        diff: fileDiffRes.ok ? fileDiffRes.stdout.slice(0, 60000) : '',
+        diff: fileDiffRes.ok ? fileDiffRes.stdout.slice(0, 20000) : '',
       });
     }
 
@@ -285,5 +285,80 @@ export class WorktreeManager {
     if (ctx.branchName) {
       await runGit(ctx.workspacePath, ['branch', '-D', ctx.branchName]);
     }
+  }
+
+  /**
+   * 清理指定会话在 ~/.agenthub/worktrees/<sessionId> 下的所有残留工作树目录
+   */
+  async cleanupSessionWorktrees(sessionId: string): Promise<void> {
+    if (!sessionId || sessionId.includes('/') || sessionId.includes('\\') || sessionId.includes('..')) {
+      return;
+    }
+    const baseDir = path.resolve(this.getWorktreesBaseDir());
+    const sessionDir = path.resolve(baseDir, sessionId);
+    if (!sessionDir.startsWith(`${baseDir}${path.sep}`)) return;
+    if (!fs.existsSync(sessionDir)) return;
+
+    try {
+      const entries = await fs.promises.readdir(sessionDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const threadDir = path.join(sessionDir, entry.name);
+        if (fs.existsSync(path.join(threadDir, '.git'))) {
+          await runGit(threadDir, ['worktree', 'remove', '--force', threadDir]).catch(() => {});
+        }
+      }
+      await fs.promises.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+    } catch {
+      // 忽略单次清理异常
+    }
+  }
+
+  /**
+   * 清理 ~/.agenthub/worktrees/ 中的孤儿或空残留目录
+   */
+  async pruneStaleWorktrees(activeSessionIds?: Set<string>): Promise<number> {
+    const baseDir = path.resolve(this.getWorktreesBaseDir());
+    if (!fs.existsSync(baseDir)) return 0;
+
+    let removedCount = 0;
+    const now = Date.now();
+    const staleThresholdMs = 24 * 60 * 60 * 1000;
+
+    try {
+      const sessionEntries = await fs.promises.readdir(baseDir, { withFileTypes: true });
+      for (const entry of sessionEntries) {
+        const target = path.resolve(baseDir, entry.name);
+        if (!target.startsWith(`${baseDir}${path.sep}`)) continue;
+
+        if (!entry.isDirectory()) {
+          await fs.promises.rm(target, { force: true }).catch(() => {});
+          removedCount++;
+          continue;
+        }
+
+        const isActive = activeSessionIds ? activeSessionIds.has(entry.name) : false;
+        const subEntries = await fs.promises.readdir(target).catch(() => []);
+        if (subEntries.length === 0) {
+          await fs.promises.rm(target, { recursive: true, force: true }).catch(() => {});
+          removedCount++;
+          continue;
+        }
+
+        if (!isActive) {
+          const stat = await fs.promises.stat(target).catch(() => null);
+          const isOldOrMissingActiveSet =
+            Boolean(activeSessionIds) || (stat !== null && now - stat.mtimeMs > staleThresholdMs);
+          if (isOldOrMissingActiveSet) {
+            await this.cleanupSessionWorktrees(entry.name);
+            removedCount++;
+          }
+        }
+      }
+    } catch {
+      return removedCount;
+    }
+
+    return removedCount;
   }
 }

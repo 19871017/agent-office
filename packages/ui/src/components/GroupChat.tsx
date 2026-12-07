@@ -3,21 +3,30 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  AlertTriangle,
   ArrowUpRight,
   AtSign,
   Box,
   Brain,
   Check,
   ChevronDown,
+  Code2,
+  Copy,
   Crown,
+  Download,
+  ExternalLink,
+  Eye,
   FileText,
   Image as ImageIcon,
   LayoutGrid,
   Loader2,
+  Maximize2,
+  Minimize2,
   Paperclip,
   Pencil,
   Puzzle,
   Send,
+  ShieldCheck,
   Sparkles,
   Terminal,
   Upload,
@@ -26,11 +35,13 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  SUPERVISOR_STREAM_THREAD_ID,
   assessTaskComplexity,
   getThinkingLevelMeta,
   type AgentInfo,
   type Attachment,
   type ChatMessage,
+  type DeliveryVerificationResult,
   type PlanPayload,
   type ThinkingMode,
 } from '@agent-office/shared';
@@ -48,23 +59,467 @@ import { CliBrandIcon, getCliTheme } from '../utils/cliTheme';
 import { groupThreadsIntoRuns } from '../utils/threadBatches';
 
 /**
- * 清洗主 Agent 汇报正文：剥离任何原始终端日志代码块与命令行回显，保证主聊天窗仅呈现自然工作回报
+ * 清洗主 Agent 汇报正文：保留完整模型 Markdown 与代码块，剥离 Codex 思考/exec 内部流转储与内核系统噪音行
  */
-function sanitizeSupervisorReport(rawContent: string): string {
-  const withoutTermBlocks = (rawContent || '').replace(
-    /```(?:text|bash|sh|shell|console|terminal)?\s*\n[\s\S]*?```/gi,
-    '',
-  );
-  const cleanLines = withoutTermBlocks
-    .split(/\r?\n/)
-    .filter((line) => {
-      const t = line.trim();
-      if (t.startsWith('$ ')) return false;
-      if (t.startsWith('[AgentOffice]')) return false;
-      if (t.startsWith('[进程退出')) return false;
-      return true;
+function sanitizeSupervisorReport(rawContent: string, isStreaming = false): string {
+  const withoutThinking = (rawContent || '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/<(?:think|thinking|thought)>[\s\S]*?<\/(?:think|thinking|thought)>/gi, '')
+    .replace(/<(?:think|thinking|thought)>[\s\S]*$/gi, '');
+
+  const lines = withoutThinking.split('\n');
+  // 兼容清理历史已入库的 Codex 原始终端流转储（保留首行状态摘要 + 最后一个独立 `codex` 行后的纯净回答）
+  const hasCodexRawDump =
+    lines.some((l) => l.trim().toLowerCase() === 'codex') &&
+    lines.some(
+      (l) =>
+        l.trim().toLowerCase().startsWith('user [推理模式:') ||
+        l.trim().toLowerCase() === 'user' ||
+        l.trim().toLowerCase() === 'exec'
+    );
+
+  if (hasCodexRawDump) {
+    let lastCodexIdx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].trim().toLowerCase() === 'codex') {
+        lastCodexIdx = i;
+      }
+    }
+    if (lastCodexIdx !== -1) {
+      const headerLine = lines.find((l) => /^\s*(?:✅|❌|本轮工作任务)/.test(l));
+      const answerLines: string[] = [];
+      for (let i = lastCodexIdx + 1; i < lines.length; i++) {
+        const t = lines[i].trim();
+        if (
+          t.toLowerCase() === 'tokens used' ||
+          t.startsWith('[进程退出 code=') ||
+          t.startsWith('[超时保护]')
+        ) {
+          break;
+        }
+        answerLines.push(lines[i]);
+      }
+      while (answerLines.length > 0 && /^\d{1,3}(?:,\d{3})+$/.test(answerLines[answerLines.length - 1].trim())) {
+        answerLines.pop();
+      }
+      const pureAnswer = answerLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+      if (pureAnswer) {
+        return headerLine ? `${headerLine.trim()}\n\n${pureAnswer}` : pureAnswer;
+      }
+    }
+  }
+
+  const cleanLines: string[] = [];
+  let skippingCompaction = false;
+  for (const line of lines) {
+    const t = line.trim();
+    if (t === '## Objective') {
+      skippingCompaction = true;
+      continue;
+    }
+    if (skippingCompaction) {
+      if (
+        t.startsWith('---') ||
+        t.startsWith('#### ') ||
+        (t.length >= 20 &&
+          !t.startsWith('#') &&
+          !t.startsWith('-') &&
+          !t.startsWith('*') &&
+          !/^(?:Ran |Investigating |Cannot |Repo |Working tree|No source)/i.test(t))
+      ) {
+        skippingCompaction = false;
+      } else {
+        continue;
+      }
+    }
+    if (
+      t.startsWith('[AgentOffice]') ||
+      t.startsWith('[成本路由]') ||
+      t.startsWith('[进程退出') ||
+      t.startsWith('[API 推理]') ||
+      t.startsWith('[思考调度]') ||
+      t.startsWith('[模型自适应切换]') ||
+      t.startsWith('[路由自动降级]') ||
+      t.startsWith('[claude-code:') ||
+      /^warning:\s+/i.test(t) ||
+      /^Fetching available models/i.test(t) ||
+      /^>\s+[\w.-]+\s+·\s+[\w./:-]+$/.test(t)
+    ) {
+      continue;
+    }
+    cleanLines.push(line);
+  }
+  let normalized = cleanLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (!isStreaming && normalized) {
+    const fenceCount = (normalized.match(/```/g) || []).length;
+    if (fenceCount % 2 === 1) {
+      normalized += '\n```';
+    }
+  }
+  return normalized;
+}
+
+/** 构造安全的独立预览 HTML 文档 */
+function buildPreviewSrcDoc(code: string, lang: string): string {
+  const trimmed = code.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.includes('<!doctype') || lower.includes('<html')) {
+    return trimmed;
+  }
+  const isPureSvg = lang === 'svg' || (lower.startsWith('<svg') && !lower.includes('<body'));
+  if (isPureSvg) {
+    return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; background: #f8fafc; display: flex; align-items: center; justify-content: center; overflow: auto; }
+    svg { max-width: 96%; max-height: 96%; height: auto; display: block; }
+  </style>
+</head>
+<body>${trimmed}</body>
+</html>`;
+  }
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+</head>
+<body>${trimmed}</body>
+</html>`;
+}
+
+/** HTML / SVG 成品实时可视化预览组件（默认展示渲染结果，支持切换源码/放大/新窗口/下载） */
+const HtmlSvgPreviewBlock: React.FC<{ code: string; lang: string }> = ({ code, lang }) => {
+  const [viewMode, setViewMode] = useState<'preview' | 'code'>('preview');
+  const [tall, setTall] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const lineCount = useMemo(() => code.split('\n').length, [code]);
+  const srcDoc = useMemo(() => buildPreviewSrcDoc(code, lang), [code, lang]);
+  const isSvg = lang === 'svg' || (!code.toLowerCase().includes('<html') && code.toLowerCase().includes('<svg'));
+
+  const handleCopy = () => {
+    void navigator.clipboard?.writeText(code).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
     });
-  return cleanLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  };
+
+  const handleOpenWindow = () => {
+    const blob = new Blob([srcDoc], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    window.open(url, '_blank', 'noopener,noreferrer');
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  };
+
+  const handleDownload = () => {
+    const blob = new Blob([srcDoc], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = isSvg ? 'svg-preview.html' : 'preview.html';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  return (
+    <div className="my-2.5 rounded-lg border border-ao-hairline bg-ao-canvas overflow-hidden shadow-xs">
+      <div className="px-3 py-1.5 border-b border-ao-hairline bg-ao-rail flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div className="flex items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 font-medium text-ao-primary">
+            <Eye className="w-3.5 h-3.5 text-emerald-500" />
+            <span>{isSvg ? 'SVG 实时预览' : 'HTML 实时预览'}</span>
+          </span>
+          <span className="text-ao-muted font-mono-tabular">{lineCount} 行</span>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setViewMode('preview')}
+            className={`h-6 px-2 rounded border text-[11px] flex items-center gap-1 cursor-pointer ${
+              viewMode === 'preview'
+                ? 'bg-ao-active border-ao-hairline text-ao-primary font-medium'
+                : 'bg-transparent border-transparent text-ao-muted hover:text-ao-primary'
+            }`}
+          >
+            <Eye className="w-3 h-3" />
+            <span>预览</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('code')}
+            className={`h-6 px-2 rounded border text-[11px] flex items-center gap-1 cursor-pointer ${
+              viewMode === 'code'
+                ? 'bg-ao-active border-ao-hairline text-ao-primary font-medium'
+                : 'bg-transparent border-transparent text-ao-muted hover:text-ao-primary'
+            }`}
+          >
+            <Code2 className="w-3 h-3" />
+            <span>源码</span>
+          </button>
+          {viewMode === 'preview' && (
+            <button
+              type="button"
+              onClick={() => setTall((v) => !v)}
+              className="h-6 px-2 rounded border border-ao-hairline bg-ao-surface hover:bg-ao-hover text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+            >
+              {tall ? <Minimize2 className="w-3 h-3" /> : <Maximize2 className="w-3 h-3" />}
+              <span>{tall ? '还原' : '放大'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleOpenWindow}
+            className="h-6 px-2 rounded border border-ao-hairline bg-ao-surface hover:bg-ao-hover text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+          >
+            <ExternalLink className="w-3 h-3" />
+            <span>新窗口</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleDownload}
+            className="h-6 px-2 rounded border border-ao-hairline bg-ao-surface hover:bg-ao-hover text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+          >
+            <Download className="w-3 h-3" />
+            <span>下载</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="h-6 px-2 rounded border border-ao-hairline bg-ao-surface hover:bg-ao-hover text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+          >
+            {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+            <span>{copied ? '已复制' : '复制'}</span>
+          </button>
+        </div>
+      </div>
+
+      {viewMode === 'preview' ? (
+        <iframe
+          title="HTML/SVG 实时预览"
+          sandbox="allow-scripts"
+          srcDoc={srcDoc}
+          style={{ height: tall ? '560px' : '380px' }}
+          className="w-full bg-white border-0 block"
+        />
+      ) : (
+        <pre className="p-3 text-[11.5px] leading-relaxed font-mono-tabular text-ao-secondary overflow-x-auto max-h-[380px] overflow-y-auto m-0">
+          <code>{code}</code>
+        </pre>
+      )}
+    </div>
+  );
+};
+
+/** 常规代码块卡片（带语言标签与一键复制） */
+const CodeBlockCard: React.FC<{ code: string; lang: string }> = ({ code, lang }) => {
+  const [copied, setCopied] = useState(false);
+  const handleCopy = () => {
+    void navigator.clipboard?.writeText(code).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    });
+  };
+  return (
+    <div className="my-2 rounded-md border border-ao-hairline bg-ao-canvas overflow-hidden">
+      <div className="px-2.5 py-1 border-b border-ao-hairline bg-ao-rail flex items-center justify-between text-[10.5px] text-ao-muted font-mono-tabular">
+        <span>{lang || 'code'}</span>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="flex items-center gap-1 text-ao-secondary hover:text-ao-primary cursor-pointer"
+        >
+          {copied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+          <span>{copied ? '已复制' : '复制'}</span>
+        </button>
+      </div>
+      <pre className="p-2.5 text-[11.5px] leading-relaxed font-mono-tabular text-ao-primary overflow-x-auto m-0">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+};
+
+function isSafeLinkHref(href?: string): boolean {
+  if (!href) return false;
+  const trimmed = href.trim();
+  return /^(?:https?:\/\/|mailto:|\/api\/)/i.test(trimmed);
+}
+
+function buildWorkspaceAssetUrl(
+  rawPath: string,
+  sessionId?: string,
+  threadId?: string,
+): string | null {
+  const cleaned = rawPath.trim();
+  if (!cleaned) return null;
+  if (/^(?:https?:\/\/|\/api\/|data:image\/)/i.test(cleaned)) {
+    return cleaned;
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(cleaned)) {
+    return null;
+  }
+  const rel = cleaned.replace(/^\.\//, '').replace(/\\/g, '/');
+  if (!rel || rel.startsWith('/') || rel.split('/').includes('..')) {
+    return null;
+  }
+  const query = new URLSearchParams({ path: rel });
+  if (sessionId) query.set('sessionId', sessionId);
+  if (threadId) query.set('threadId', threadId);
+  return `/api/workspace/asset?${query.toString()}`;
+}
+
+/** Markdown 内嵌图片预览卡片（自动解析工作区相对路径与断图降级） */
+const MarkdownImageCard: React.FC<{
+  src?: string;
+  alt?: string;
+  sessionId?: string;
+  threadId?: string;
+}> = ({ src, alt, sessionId, threadId }) => {
+  const [failed, setFailed] = useState(false);
+  const resolvedSrc = useMemo(
+    () => (src ? buildWorkspaceAssetUrl(src, sessionId, threadId) : null),
+    [src, sessionId, threadId],
+  );
+
+  if (!resolvedSrc || failed) {
+    return (
+      <span className="inline-flex items-center gap-1.5 my-1 px-2.5 py-1.5 rounded-md border border-ao-hairline bg-ao-canvas text-[11.5px] text-ao-secondary">
+        <ImageIcon className="w-3.5 h-3.5 text-ao-muted shrink-0" />
+        <span>{alt || '图片产物'}</span>
+        {src && (
+          <code className="text-[10.5px] text-ao-muted font-mono-tabular break-all">{src}</code>
+        )}
+      </span>
+    );
+  }
+
+  return (
+    <span className="block my-2 rounded-lg border border-ao-hairline bg-ao-canvas overflow-hidden max-w-full">
+      <span className="px-2.5 py-1 border-b border-ao-hairline bg-ao-rail flex items-center justify-between gap-2 text-[10.5px] text-ao-muted">
+        <span className="flex items-center gap-1.5 truncate">
+          <ImageIcon className="w-3 h-3 text-emerald-500 shrink-0" />
+          <span className="truncate">{alt || '图片预览'}</span>
+        </span>
+        {!resolvedSrc.startsWith('data:') && (
+          <a
+            href={resolvedSrc}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 text-ao-secondary hover:text-ao-primary shrink-0"
+          >
+            <ExternalLink className="w-3 h-3" />
+            <span>原图</span>
+          </a>
+        )}
+      </span>
+      <span className="block p-2 bg-ao-surface/50 text-center">
+        <img
+          src={resolvedSrc}
+          alt={alt || 'Agent 输出图片'}
+          loading="lazy"
+          onError={() => setFailed(true)}
+          className="max-h-[360px] max-w-full w-auto mx-auto rounded object-contain"
+        />
+      </span>
+    </span>
+  );
+};
+
+function createFeedbackMarkdownComponents(ctx: { sessionId?: string; threadId?: string }) {
+  return {
+    a: ({ href, children }: { href?: string; children?: React.ReactNode }) => {
+      if (!isSafeLinkHref(href)) {
+        return <span className="text-ao-secondary underline decoration-dotted">{children}</span>;
+      }
+      return (
+        <a
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-0.5 text-sky-600 dark:text-sky-400 hover:underline break-all"
+        >
+          <span>{children}</span>
+          <ExternalLink className="w-3 h-3 inline shrink-0 opacity-75" />
+        </a>
+      );
+    },
+    img: ({ src, alt }: { src?: string; alt?: string }) => (
+      <MarkdownImageCard
+        src={src}
+        alt={alt}
+        sessionId={ctx.sessionId}
+        threadId={ctx.threadId}
+      />
+    ),
+    pre: ({ children }: { children?: React.ReactNode }) => {
+      const child = React.Children.toArray(children)[0];
+      if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(child)) {
+        const className = child.props?.className || '';
+        const langMatch = /language-([\w-]+)/i.exec(className);
+        const lang = (langMatch?.[1] || '').toLowerCase();
+        const rawCode = String(child.props?.children ?? '').replace(/\n$/, '');
+        const lower = rawCode.trim().toLowerCase();
+        const isHtmlOrSvg =
+          ((lang === 'html' || lang === 'htm') &&
+            (lower.includes('<html') ||
+              lower.includes('<!doctype') ||
+              lower.includes('<svg') ||
+              lower.includes('<body'))) ||
+          ((lang === 'svg' || lang === 'xml') && lower.includes('<svg')) ||
+          (!lang &&
+            (lower.startsWith('<!doctype html') ||
+              lower.startsWith('<html') ||
+              (lower.startsWith('<svg') && lower.includes('</svg>'))));
+        if (isHtmlOrSvg && rawCode.length > 0) {
+          const resolvedLang =
+            lang || (lower.includes('<svg') && !lower.includes('<html') ? 'svg' : 'html');
+          return <HtmlSvgPreviewBlock code={rawCode} lang={resolvedLang} />;
+        }
+        if (rawCode.length > 0) {
+          return <CodeBlockCard code={rawCode} lang={lang} />;
+        }
+      }
+      return <pre>{children}</pre>;
+    },
+  };
+}
+
+/** 流式期间若末尾存在未闭合的长代码块，则拆出前置说明正文与代码流折叠信息 */
+function splitStreamingCodeFence(
+  text: string,
+  isStreaming: boolean,
+): { prose: string; openFence?: { lang: string; code: string; lines: number } } {
+  if (!isStreaming || !text) return { prose: text };
+  const matches = Array.from(text.matchAll(/```([\w-]*)\n/g));
+  if (matches.length % 2 === 0 || matches.length === 0) {
+    return { prose: text };
+  }
+  const lastOpen = matches[matches.length - 1];
+  const openIdx = lastOpen.index ?? -1;
+  if (openIdx < 0) return { prose: text };
+  const codeBody = text.slice(openIdx + lastOpen[0].length);
+  const lineCount = codeBody.split('\n').length;
+  if (lineCount <= 4) {
+    return { prose: text };
+  }
+  return {
+    prose: text.slice(0, openIdx).trimEnd(),
+    openFence: {
+      lang: (lastOpen[1] || 'code').toLowerCase(),
+      code: codeBody,
+      lines: lineCount,
+    },
+  };
 }
 
 interface PendingAttachmentItem {
@@ -104,6 +559,385 @@ function renderFormattedText(content: string): React.ReactNode {
     return <React.Fragment key={idx}>{part}</React.Fragment>;
   });
 }
+
+/**
+ * 自适应平滑流式逐字展开 Hook：
+ * - 非流式历史消息直接零开销全量返回
+ * - 流式消息通过 rAF 自适应追赶展开，收到小 token 实时显现，收到整段时丝滑逐字展开
+ */
+function useSmoothStreamText(targetText: string, isStreaming: boolean): string {
+  const [shownLen, setShownLen] = useState<number>(() => (isStreaming ? 0 : targetText.length));
+  const targetRef = useRef(targetText);
+  targetRef.current = targetText;
+
+  useEffect(() => {
+    if (!isStreaming) {
+      setShownLen(targetText.length);
+      return;
+    }
+    if (shownLen > targetText.length) {
+      setShownLen(targetText.length);
+      return;
+    }
+    if (shownLen === targetText.length) return;
+
+    let rafId: number | null = null;
+    const step = () => {
+      rafId = null;
+      const latest = targetRef.current;
+      setShownLen((prev) => {
+        if (prev >= latest.length) return latest.length;
+        const remaining = latest.length - prev;
+        let next =
+          remaining <= 6 ? latest.length : prev + Math.max(2, Math.ceil(remaining / 7));
+        if (next < latest.length) {
+          const code = latest.charCodeAt(next - 1);
+          if (code >= 0xd800 && code <= 0xdbff) {
+            next += 1;
+          }
+        }
+        return Math.min(latest.length, next);
+      });
+    };
+    rafId = requestAnimationFrame(step);
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [targetText, isStreaming, shownLen]);
+
+  if (!isStreaming) return targetText;
+  return targetText.slice(0, shownLen);
+}
+
+/** 工作任务汇报与模型原生回答卡片（支持实时流式展开、全文折叠、交付核验条与媒体预览） */
+const ExecutionFeedbackCard: React.FC<{
+  message: ChatMessage;
+}> = ({ message }) => {
+  const openStageFloat = useOfficeStore((s) => s.openStageFloat);
+  const selectThread = useOfficeStore((s) => s.selectThread);
+  const ptyBuffers = useOfficeStore((s) => s.ptyBuffers);
+  const activeSession = useOfficeStore((s) => s.activeSession);
+  const threads = useOfficeStore((s) => s.threads);
+  const [expanded, setExpanded] = useState(false);
+  const [showStreamingRawCode, setShowStreamingRawCode] = useState(false);
+
+  const isStreaming = Boolean(message.streaming);
+
+  const deliveryCheck = useMemo<DeliveryVerificationResult | null>(() => {
+    if (isStreaming || !message.linkedThreadId || threads.length === 0) return null;
+    const linked = threads.find((t) => t.id === message.linkedThreadId);
+    if (!linked) return null;
+    const batchThreads = linked.runId
+      ? threads.filter((t) => t.runId === linked.runId)
+      : [linked];
+    const checksList = batchThreads
+      .map((t) => t.receipt?.deliveryCheck)
+      .filter((d): d is DeliveryVerificationResult => Boolean(d));
+    if (checksList.length === 0) return null;
+    if (checksList.length === 1) return checksList[0];
+
+    const byKind = new Map<string, DeliveryVerificationResult['checks'][number]>();
+    const assetsMap = new Map<string, DeliveryVerificationResult['landedAssets'][number]>();
+    const linkSet = new Set<string>();
+    const expectedSet = new Set<DeliveryVerificationResult['expectedKinds'][number]>();
+    for (const dc of checksList) {
+      dc.expectedKinds.forEach((k) => expectedSet.add(k));
+      dc.links.forEach((u) => linkSet.add(u));
+      dc.landedAssets.forEach((a) => assetsMap.set(a.path, a));
+      for (const item of dc.checks) {
+        const prev = byKind.get(item.kind);
+        if (!prev) {
+          byKind.set(item.kind, { ...item });
+        } else {
+          prev.required = prev.required || item.required;
+          prev.ok = prev.ok && item.ok;
+          prev.count = (prev.count ?? 0) + (item.count ?? 0);
+          prev.detail = `${prev.detail}；${item.detail}`;
+        }
+      }
+    }
+    const mergedChecks = Array.from(byKind.values());
+    const missingLabels = mergedChecks.filter((c) => c.required && !c.ok).map((c) => c.label);
+    const passed = missingLabels.length === 0;
+    return {
+      passed,
+      expectedKinds: Array.from(expectedSet),
+      checks: mergedChecks,
+      missingLabels,
+      links: Array.from(linkSet).slice(0, 12),
+      landedAssets: Array.from(assetsMap.values()).slice(0, 12),
+      summary: passed ? '多任务交付物均已核验落地' : `缺少或未通过交付项：${missingLabels.join('、')}`,
+    };
+  }, [isStreaming, message.linkedThreadId, threads]);
+
+  const markdownComponents = useMemo(
+    () =>
+      createFeedbackMarkdownComponents({
+        sessionId: activeSession?.id,
+        threadId: message.linkedThreadId,
+      }),
+    [activeSession?.id, message.linkedThreadId],
+  );
+
+  const hasWarning =
+    !isStreaming &&
+    (Boolean(deliveryCheck && !deliveryCheck.passed) ||
+      message.content.includes('❌') ||
+      message.content.includes('未能完成') ||
+      message.content.includes('未能通过') ||
+      message.content.includes('⚠️'));
+  const cleanedReport = sanitizeSupervisorReport(message.content, isStreaming);
+  const smoothReport = useSmoothStreamText(cleanedReport, isStreaming);
+  const streamSplit = useMemo(
+    () => splitStreamingCodeFence(smoothReport, isStreaming),
+    [smoothReport, isStreaming],
+  );
+  const isLongReport = !isStreaming && cleanedReport.length > 700;
+  const barColor = isStreaming ? '#38BDF8' : hasWarning ? '#F59E0B' : '#10B981';
+  const terminalThreadId =
+    message.linkedThreadId ||
+    (ptyBuffers[SUPERVISOR_STREAM_THREAD_ID] || isStreaming
+      ? SUPERVISOR_STREAM_THREAD_ID
+      : undefined);
+
+  const previewableAssets = useMemo(
+    () =>
+      (deliveryCheck?.landedAssets ?? []).filter(
+        (a) => a.kind === 'image' || a.kind === 'html_svg',
+      ),
+    [deliveryCheck?.landedAssets],
+  );
+
+  return (
+    <div
+      data-testid={`feedback-card-${message.id}`}
+      className="bg-ao-surface border border-ao-hairline rounded-lg overflow-hidden shadow-sm"
+    >
+      <div
+        className={`h-[2px] w-full ${isStreaming ? 'animate-pulse' : ''}`}
+        style={{ backgroundColor: barColor }}
+      />
+      <div className="px-3.5 py-2 border-b border-ao-hairline flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-[12px]">
+          <Crown className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+          <span className="font-semibold text-ao-primary">
+            {message.senderName || '主控 Agent'} · 工作任务汇报
+          </span>
+          {isStreaming && (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full bg-sky-500/12 border border-sky-500/30 text-[10.5px] text-sky-600 dark:text-sky-300 font-medium">
+              <span className="w-1.5 h-1.5 rounded-full bg-sky-500 animate-pulse" />
+              <span>流式输出中</span>
+            </span>
+          )}
+          <span className="text-[11px] text-ao-muted font-mono-tabular">
+            {formatTimeHms(message.timestamp)}
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          {isLongReport && (
+            <button
+              type="button"
+              onClick={() => setExpanded((v) => !v)}
+              className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+            >
+              <span>{expanded ? '收起' : '展开全文'}</span>
+              <ChevronDown
+                className={`w-3 h-3 transition-transform ${expanded ? 'rotate-180' : ''}`}
+              />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => openStageFloat('2d')}
+            className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+          >
+            <LayoutGrid className="w-3 h-3 text-ao-accent" />
+            <span>2D 路由</span>
+          </button>
+          {message.linkedThreadId && !isStreaming && (
+            <button
+              type="button"
+              data-testid="feedback-open-worktree-btn"
+              onClick={() => selectThread(message.linkedThreadId!, true, true, 'receipt')}
+              className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-emerald-600 dark:text-emerald-400 hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+            >
+              <Check className="w-3 h-3" />
+              <span>代码工作树</span>
+            </button>
+          )}
+          {terminalThreadId && (
+            <button
+              type="button"
+              data-testid="feedback-open-terminal-btn"
+              onClick={() => selectThread(terminalThreadId, true, true, 'terminal')}
+              className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+            >
+              <Terminal className="w-3 h-3 text-ao-accent" />
+              <span>实时终端</span>
+            </button>
+          )}
+        </div>
+      </div>
+      {deliveryCheck && !isStreaming && (
+        <div
+          data-testid={`delivery-check-bar-${message.id}`}
+          className="px-3.5 py-1.5 border-b border-ao-hairline bg-ao-canvas/70 flex flex-wrap items-center gap-1.5 text-[11px]"
+        >
+          <span
+            className={`inline-flex items-center gap-1 font-medium ${
+              deliveryCheck.passed
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : 'text-amber-600 dark:text-amber-400'
+            }`}
+            title={deliveryCheck.summary}
+          >
+            {deliveryCheck.passed ? (
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>{deliveryCheck.passed ? '交付已落地' : '交付待核实'}</span>
+          </span>
+          {deliveryCheck.checks
+            .filter((c) => c.required || c.ok)
+            .map((c) => (
+              <span
+                key={c.kind}
+                title={c.detail}
+                className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border text-[10.5px] font-mono-tabular ${
+                  c.ok
+                    ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-amber-500/12 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                }`}
+              >
+                <span>{c.ok ? '✓' : '✕'}</span>
+                <span>{c.label}</span>
+                {typeof c.count === 'number' && c.count > 0 && <span>({c.count})</span>}
+              </span>
+            ))}
+          {previewableAssets.map((asset) => {
+            const assetUrl = buildWorkspaceAssetUrl(
+              asset.path,
+              activeSession?.id,
+              message.linkedThreadId,
+            );
+            if (!assetUrl) return null;
+            return (
+              <a
+                key={asset.path}
+                href={assetUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={`点击在新窗口预览工作区文件：${asset.path}`}
+                className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded border border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 text-[10.5px] font-mono-tabular"
+              >
+                {asset.kind === 'image' ? (
+                  <ImageIcon className="w-3 h-3 shrink-0" />
+                ) : (
+                  <Eye className="w-3 h-3 shrink-0" />
+                )}
+                <span className="max-w-[140px] truncate">{asset.path}</span>
+                <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-80" />
+              </a>
+            );
+          })}
+        </div>
+      )}
+      <div
+        className={`px-3.5 py-2.5 ao-markdown text-[12.5px] overflow-y-auto ${
+          expanded || isStreaming ? 'max-h-none' : 'max-h-[460px]'
+        }`}
+      >
+        {isStreaming && !smoothReport ? (
+          <div className="flex items-center gap-2 text-[12px] text-ao-muted py-1">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-500" />
+            <span>正在接收 Agent 实时流式响应...</span>
+          </div>
+        ) : (
+          <>
+            {(streamSplit.prose || !streamSplit.openFence) && (
+              <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
+                components={markdownComponents}
+              >
+                {streamSplit.prose ||
+                  '工作任务已执行完毕，请在右侧工作栏查看详细代码工作树与终端信息。'}
+              </ReactMarkdown>
+            )}
+            {streamSplit.openFence && (
+              <div className="my-2 rounded-lg border border-sky-500/30 bg-sky-500/5 overflow-hidden">
+                <div className="px-3 py-2 flex items-center justify-between gap-2 text-[11.5px]">
+                  <div className="flex items-center gap-2 text-ao-primary">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-500 shrink-0" />
+                    <span className="font-medium">
+                      正在生成 {streamSplit.openFence.lang.toUpperCase()} 成品代码
+                    </span>
+                    <span className="text-ao-muted font-mono-tabular">
+                      {streamSplit.openFence.lines} 行 · {streamSplit.openFence.code.length} 字符（完成后自动可视化预览）
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowStreamingRawCode((v) => !v)}
+                    className="h-6 px-2 rounded border border-ao-hairline bg-ao-surface hover:bg-ao-hover text-[11px] text-ao-secondary hover:text-ao-primary cursor-pointer"
+                  >
+                    {showStreamingRawCode ? '隐藏源码' : '查看源码'}
+                  </button>
+                </div>
+                {showStreamingRawCode && (
+                  <pre className="px-3 py-2 border-t border-ao-hairline text-[11px] font-mono-tabular text-ao-secondary max-h-[240px] overflow-y-auto m-0">
+                    <code>{streamSplit.openFence.code}</code>
+                  </pre>
+                )}
+              </div>
+            )}
+            {isStreaming && !streamSplit.openFence && (
+              <span
+                aria-hidden="true"
+                className="inline-block w-1.5 h-3.5 ml-1 align-middle bg-sky-500 animate-pulse rounded-xs"
+              />
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+};
+
+/** 方案流式编排中占位卡片 */
+const StreamingPlanCard: React.FC<{ message: ChatMessage }> = ({ message }) => {
+  const selectThread = useOfficeStore((s) => s.selectThread);
+  const smoothPlan = useSmoothStreamText(message.content, Boolean(message.streaming));
+
+  return (
+    <div className="bg-ao-surface border border-ao-hairline rounded-lg overflow-hidden shadow-sm">
+      <div className="h-[2px] w-full bg-amber-500 animate-pulse" />
+      <div className="px-3.5 py-2 border-b border-ao-hairline flex items-center justify-between gap-2 text-[12px]">
+        <div className="flex items-center gap-2">
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-500 shrink-0" />
+          <span className="font-medium text-ao-primary">
+            {message.senderName || '皇冠主控'} · 正在流式规划技术方案...
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => selectThread(SUPERVISOR_STREAM_THREAD_ID, true, true, 'terminal')}
+          className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+        >
+          <Terminal className="w-3 h-3 text-ao-accent" />
+          <span>实时终端</span>
+        </button>
+      </div>
+      <div className="px-3.5 py-2.5 ao-markdown text-[12.5px]">
+        <ReactMarkdown remarkPlugins={[remarkGfm]}>{smoothPlan}</ReactMarkdown>
+        <span
+          aria-hidden="true"
+          className="inline-block w-1.5 h-3.5 ml-1 align-middle bg-amber-500 animate-pulse rounded-xs"
+        />
+      </div>
+    </div>
+  );
+};
 
 /** 方案确认单精密卡片子组件（支持渐进式展开） */
 const PlanApprovalCard: React.FC<{
@@ -180,6 +1014,20 @@ const PlanApprovalCard: React.FC<{
           <span className="text-ao-primary font-medium truncate">
             {plan.skillName ? `已挂载 [${plan.skillName}]` : '主控执行方案书'}
           </span>
+          {plan.prerequisiteSkills && plan.prerequisiteSkills.length > 0 && (
+            <span
+              title={`本轮前置技能：${plan.prerequisiteSkills.join('、')}`}
+              className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/12 border border-amber-500/30 text-[10.5px] text-amber-700 dark:text-amber-300 font-medium"
+            >
+              <ShieldCheck className="w-3 h-3 shrink-0" />
+              <span>
+                前置: {plan.prerequisiteSkills[0]}
+                {plan.prerequisiteSkills.length > 1
+                  ? ` +${plan.prerequisiteSkills.length - 1}`
+                  : ''}
+              </span>
+            </span>
+          )}
           <span className="text-ao-muted">·</span>
           <span style={{ color: topLineColor }} className="font-medium shrink-0">
             {statusText}
@@ -396,6 +1244,7 @@ export const GroupChat: React.FC = () => {
   const [draggingOver, setDraggingOver] = useState(false);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachmentItem[]>([]);
   const [thinkingMenuOpen, setThinkingMenuOpen] = useState(false);
+  const [prerequisitesActive, setPrerequisitesActive] = useState(true);
 
   // @ / / Command 快捷补全浮层状态
   const [commandMenu, setCommandMenu] = useState<{
@@ -405,6 +1254,7 @@ export const GroupChat: React.FC = () => {
   } | null>(null);
   const [commandHighlight, setCommandHighlight] = useState(0);
 
+  const timelineScrollRef = useRef<HTMLDivElement | null>(null);
   const timelineEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -449,9 +1299,23 @@ export const GroupChat: React.FC = () => {
   const hasComposerDraft =
     inputText.trim().length > 0 || pendingAttachments.length > 0;
 
+  const lastMessage = messages[messages.length - 1];
+  const lastMsgStreaming = Boolean(lastMessage?.streaming);
+  const lastMsgContentLen = lastMessage?.content?.length ?? 0;
+
   useEffect(() => {
     timelineEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages.length]);
+
+  useEffect(() => {
+    if (!lastMsgStreaming) return;
+    const scroller = timelineScrollRef.current;
+    if (!scroller) return;
+    const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    if (distanceFromBottom < 140) {
+      timelineEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+    }
+  }, [lastMsgStreaming, lastMsgContentLen]);
 
   // 监听来自全局 ⌘K 面板 / 底部栏等外部组件的文本插入事件
   useEffect(() => {
@@ -497,6 +1361,10 @@ export const GroupChat: React.FC = () => {
   }, []);
 
   const enabledSkills = useMemo(() => skills.filter((s) => s.enabled), [skills]);
+  const enabledPrerequisiteSkills = useMemo(
+    () => enabledSkills.filter((s) => s.isPrerequisite),
+    [enabledSkills]
+  );
   const readyAgents = useMemo(() => agents.filter((a) => a.installed), [agents]);
 
   const supervisorAgent = useMemo(() => {
@@ -540,15 +1408,29 @@ export const GroupChat: React.FC = () => {
         }));
     }
     return enabledSkills
-      .filter((sk) => sk.name.toLowerCase().includes(q))
-      .map((sk) => ({
-        id: sk.id,
-        agentId: undefined,
-        label: sk.name,
-        subLabel: sk.description || 'Skill SOP',
-        insertText: `/skill:${sk.name} `,
-        kind: 'skill' as const,
-      }));
+      .filter(
+        (sk) =>
+          sk.name.toLowerCase().includes(q) ||
+          sk.filename.replace(/\.md$/i, '').toLowerCase().includes(q)
+      )
+      .map((sk) => {
+        const slug = sk.filename.replace(/\.md$/i, '');
+        const scopeTag = sk.isPrerequisite
+          ? sk.prerequisiteScope === 'supervisor'
+            ? '[前置·主控] '
+            : sk.prerequisiteScope === 'worker'
+              ? '[前置·执行] '
+              : '[前置] '
+          : '';
+        return {
+          id: sk.id,
+          agentId: undefined,
+          label: sk.name,
+          subLabel: `${scopeTag}${sk.description || 'Skill SOP'}`,
+          insertText: `/skill:${slug} `,
+          kind: 'skill' as const,
+        };
+      });
   }, [commandMenu, readyAgents, enabledSkills]);
 
   const detectCommandTrigger = (value: string, cursorPos: number) => {
@@ -672,6 +1554,7 @@ export const GroupChat: React.FC = () => {
         attachmentIds: readyAtts.map((a) => a.id),
         targetAgentId,
         skillName,
+        disablePrerequisites: enabledPrerequisiteSkills.length > 0 ? !prerequisitesActive : false,
       });
       setInputText('');
       setCommandMenu(null);
@@ -975,7 +1858,7 @@ export const GroupChat: React.FC = () => {
       </div>
 
       {/* 居中阅读时间轴区（主 Agent 对话 + 工作任务反馈） */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6">
+      <div ref={timelineScrollRef} className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6">
         <div className="w-full max-w-[840px] mx-auto h-full flex flex-col">
           {mainChatMessages.length === 0 && !showSyntheticLatestFeedback ? (
             <div className="flex-1 flex flex-col items-center justify-end pb-6 text-center">
@@ -1099,7 +1982,11 @@ export const GroupChat: React.FC = () => {
                   );
                 }
 
-                // 2. 方案确认单 / 主控规划卡片
+                // 2. 方案确认单 / 主控规划卡片（含流式规划中状态）
+                if (msg.type === 'SUPERVISOR_PLAN' && !msg.planPayload) {
+                  return <StreamingPlanCard key={msg.id} message={msg} />;
+                }
+
                 if (
                   (msg.type === 'PLAN_APPROVAL_CARD' || msg.type === 'SUPERVISOR_PLAN') &&
                   msg.planPayload
@@ -1119,76 +2006,9 @@ export const GroupChat: React.FC = () => {
                   );
                 }
 
-                // 3. 主 Agent 工作任务完成汇报卡片（纯自然语言回报，不含终端黑框）
+                // 3. 主 Agent 工作任务完成汇报卡片（保留完整模型回答与代码块，支持展开全文）
                 if (msg.type === 'EXECUTION_FEEDBACK') {
-                  const hasWarning =
-                    msg.content.includes('❌') ||
-                    msg.content.includes('未能完成') ||
-                    msg.content.includes('未能通过');
-                  const cleanedReport = sanitizeSupervisorReport(msg.content);
-                  const barColor = hasWarning ? '#F59E0B' : '#10B981';
-
-                  return (
-                    <div
-                      key={msg.id}
-                      data-testid={`feedback-card-${msg.id}`}
-                      className="bg-ao-surface border border-ao-hairline rounded-lg overflow-hidden shadow-sm"
-                    >
-                      <div className="h-[2px] w-full" style={{ backgroundColor: barColor }} />
-                      <div className="px-3.5 py-2 border-b border-ao-hairline flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-[12px]">
-                          <Crown className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                          <span className="font-semibold text-ao-primary">
-                            {msg.senderName || '主控 Agent'} · 工作任务汇报
-                          </span>
-                          <span className="text-[11px] text-ao-muted font-mono-tabular">
-                            {formatTimeHms(msg.timestamp)}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => openStageFloat('2d')}
-                            className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
-                          >
-                            <LayoutGrid className="w-3 h-3 text-ao-accent" />
-                            <span>2D 路由</span>
-                          </button>
-                          {msg.linkedThreadId && (
-                            <>
-                              <button
-                                type="button"
-                                data-testid="feedback-open-worktree-btn"
-                                onClick={() =>
-                                  selectThread(msg.linkedThreadId!, true, true, 'receipt')
-                                }
-                                className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-emerald-600 dark:text-emerald-400 hover:text-ao-primary flex items-center gap-1 cursor-pointer"
-                              >
-                                <Check className="w-3 h-3" />
-                                <span>代码工作树</span>
-                              </button>
-                              <button
-                                type="button"
-                                data-testid="feedback-open-terminal-btn"
-                                onClick={() =>
-                                  selectThread(msg.linkedThreadId!, true, true, 'terminal')
-                                }
-                                className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
-                              >
-                                <Terminal className="w-3 h-3 text-ao-accent" />
-                                <span>实时终端</span>
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                      <div className="px-3.5 py-2.5 ao-markdown text-[12.5px] max-h-[320px] overflow-y-auto">
-                        <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                          {cleanedReport || '工作任务已执行完毕，请在右侧工作栏查看详细代码工作树与终端信息。'}
-                        </ReactMarkdown>
-                      </div>
-                    </div>
-                  );
+                  return <ExecutionFeedbackCard key={msg.id} message={msg} />;
                 }
 
                 // 4. 必要全局系统事件条目
@@ -1534,6 +2354,49 @@ export const GroupChat: React.FC = () => {
                     /
                   </kbd>
                 </button>
+
+                {/* 胶囊微按钮 2.5：前置规范快捷开关 */}
+                {enabledPrerequisiteSkills.length > 0 ? (
+                  <button
+                    type="button"
+                    data-testid="composer-pill-prerequisites"
+                    onClick={() => setPrerequisitesActive((v) => !v)}
+                    title={
+                      prerequisitesActive
+                        ? `当前已启用 ${enabledPrerequisiteSkills.length} 项前置技能（${enabledPrerequisiteSkills
+                            .map((s) => s.name)
+                            .join('、')}），点击可在本轮临时暂停自动注入`
+                        : '前置技能已在本轮暂停注入，点击恢复自动注入'
+                    }
+                    className={`h-7 px-2.5 rounded-full border text-[11.5px] flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+                      prerequisitesActive
+                        ? 'bg-amber-500/12 hover:bg-amber-500/20 border-amber-500/35 text-amber-700 dark:text-amber-300'
+                        : 'bg-ao-elevated hover:bg-ao-active border-ao-hairline text-ao-muted'
+                    }`}
+                  >
+                    <ShieldCheck
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        prerequisitesActive ? 'text-amber-500' : 'text-ao-muted'
+                      }`}
+                    />
+                    <span className="font-mono-tabular">
+                      {prerequisitesActive
+                        ? `前置 · ${enabledPrerequisiteSkills.length}`
+                        : '前置 · 已暂停'}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="composer-pill-prerequisites-empty"
+                    onClick={() => openSettings('skills')}
+                    title="暂无启用中的前置技能，点击前往技能库配置"
+                    className="h-7 px-2.5 rounded-full bg-ao-elevated hover:bg-ao-active border border-ao-hairline text-[11.5px] text-ao-muted hover:text-ao-primary flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5 text-ao-muted shrink-0" />
+                    <span>前置 · 未启用</span>
+                  </button>
+                )}
 
                 {/* 胶囊微按钮 3：📎 文档/截图 */}
                 <button

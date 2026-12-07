@@ -6,12 +6,14 @@ import type {
   CreateCustomAgentRequest,
   CreateSessionRequest,
   CustomAgentConfig,
+  DispatchTranscriptItem,
   FileDiffEntry,
   ImportLocalRelayRequest,
   ImportSkillRequest,
   InterveneThreadRequest,
   LocalRelaySnapshot,
   ModelRoutingPolicy,
+  Office3DDiyConfig,
   PlanApproveRequest,
   PlanCancelRequest,
   PlanReviseRequest,
@@ -31,6 +33,7 @@ import type {
   UpdateModelRoutingPolicyRequest,
   UpdateSessionRequest,
   UploadAttachmentResponse,
+  UpsertMemoryRequest,
   UpsertProviderRequest,
   UpsertSkillRequest,
 } from '@agent-office/shared';
@@ -296,6 +299,16 @@ export const apiClient = {
     return Array.isArray(res) ? res : res.memories ?? [];
   },
 
+  /** 新增或编辑项目长期记忆条目 */
+  upsertMemory(
+    payload: UpsertMemoryRequest,
+  ): Promise<{ memory: ProjectMemory; memories: ProjectMemory[] }> {
+    return requestJson('/api/memories', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   /** 删除指定项目长期记忆条目 */
   deleteMemory(memoryId: string): Promise<{ ok: boolean }> {
     return requestJson(`/api/memories/${encodeURIComponent(memoryId)}`, {
@@ -353,6 +366,41 @@ export const apiClient = {
     return requestJson('/api/routing-policy/simulate', {
       method: 'POST',
       body: JSON.stringify(payload ?? {}),
+    });
+  },
+
+  /** 查询最近由皇冠主控派发给子 Agent 的完整对话记录（支持按 sessionId 筛选） */
+  listDispatchTranscripts(
+    limit = 30,
+    sessionId?: string
+  ): Promise<{ logs: DispatchTranscriptItem[] }> {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (sessionId?.trim()) {
+      qs.set('sessionId', sessionId.trim());
+    }
+    return requestJson(`/api/routing-policy/dispatch-logs?${qs.toString()}`);
+  },
+
+  /** 清空持久化派单对话记录（可选仅清空当前会话） */
+  clearDispatchTranscripts(sessionId?: string): Promise<{ ok: boolean; deleted: number }> {
+    const qs = sessionId?.trim()
+      ? `?sessionId=${encodeURIComponent(sessionId.trim())}`
+      : '';
+    return requestJson(`/api/routing-policy/dispatch-logs${qs}`, {
+      method: 'DELETE',
+    });
+  },
+
+  /** 获取 3D 工作室自定义 DIY 建模与灯光模式配置 */
+  getOffice3DDiyConfig(): Promise<{ config: Office3DDiyConfig }> {
+    return requestJson('/api/office3d/diy-config');
+  },
+
+  /** 保存 3D 工作室自定义 DIY 建模与灯光模式配置 */
+  saveOffice3DDiyConfig(config: Office3DDiyConfig): Promise<{ config: Office3DDiyConfig }> {
+    return requestJson('/api/office3d/diy-config', {
+      method: 'PUT',
+      body: JSON.stringify(config),
     });
   },
 

@@ -69,6 +69,29 @@ export const BUILTIN_CLI_LIST: readonly BuiltinCliDefinition[] = [
     description: 'Git 深度集成结对编程 CLI，自动生成整洁提交与代码补丁',
     roleTag: '结对编程助手',
   },
+  {
+    id: 'antigravity',
+    name: 'agy',
+    displayName: 'Antigravity CLI',
+    packageName: 'antigravity-cli',
+    installCommand:
+      process.platform === 'win32'
+        ? 'powershell -NoProfile -Command "irm https://antigravity.google/cli/install.ps1 | iex"'
+        : 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+    binaryName: 'agy',
+    description: 'Google Antigravity 官方终端智能体（agy），支持深度推理、多工具协同与流式输出',
+    roleTag: '全栈智能体',
+  },
+  {
+    id: 'grok',
+    name: 'grok',
+    displayName: 'Grok CLI',
+    packageName: '@xai-official/grok',
+    installCommand: 'npm install -g @xai-official/grok',
+    binaryName: 'grok',
+    description: 'xAI 官方 Grok 终端编码助手，擅长高速推理、实时代码生成与问题排查',
+    roleTag: '高速推理工程师',
+  },
 ];
 
 export interface AgentRuntimeOverlay {
@@ -129,6 +152,9 @@ export class CliScanner {
     dirs.add(path.join(home, '.npm-global', 'bin'));
     dirs.add(path.join(home, 'Library', 'pnpm'));
     dirs.add(path.join(home, '.local', 'share', 'pnpm'));
+    dirs.add(path.join(home, '.antigravity', 'bin'));
+    dirs.add(path.join(home, '.gemini', 'antigravity', 'bin'));
+    dirs.add(path.join(home, '.gemini', 'antigravity-cli', 'bin'));
 
     // 探测 nvm 安装的各版本 node bin 目录
     const nvmDir = path.join(home, '.nvm', 'versions', 'node');

@@ -18,6 +18,7 @@ import { getAgentHubRootDir } from '../db/database.js';
 export interface MatchSkillToolInput {
   taskDescription: string;
   explicitSkillName?: string;
+  workspacePath?: string;
 }
 
 export interface ProposePlanToolInput {
@@ -25,6 +26,7 @@ export interface ProposePlanToolInput {
   planMarkdown: string;
   proposedTasks: ProposedTask[];
   skillName?: string;
+  prerequisiteSkills?: string[];
   thinkingLevel?: ThinkingLevel;
   thinkingMode?: ThinkingMode;
   complexityScore?: number;
@@ -50,6 +52,7 @@ export interface InspectVerifyToolInput {
  */
 export interface SupervisorToolHandlers {
   matchAndLoadSkill: (input: MatchSkillToolInput) => Promise<SkillItem | null>;
+  listPrerequisiteSkills?: (role?: 'supervisor' | 'worker', workspacePath?: string) => SkillItem[];
   proposeExecutionPlan: (input: ProposePlanToolInput) => Promise<PlanPayload>;
   dispatchWorker: (input: DispatchWorkerToolInput) => Promise<ThreadNode>;
   inspectAndVerify: (input: InspectVerifyToolInput) => Promise<ExecutionReceipt>;
@@ -57,7 +60,7 @@ export interface SupervisorToolHandlers {
 
 const ProposedTaskSchema = z.object({
   id: z.string().optional(),
-  agentId: z.string().describe('目标执行智能体 ID，如 claude / codex / opencode / aider / api_xxx'),
+  agentId: z.string().describe('目标执行智能体 ID，如 claude / codex / opencode / aider / antigravity / grok / api_xxx'),
   agentName: z.string().optional().describe('智能体展示名称'),
   title: z.string().describe('子任务标题'),
   executionSpec: z.string().describe('详细执行规范与验收要求'),
@@ -83,7 +86,8 @@ export class AgentOfficeMcpServer {
     this.mcp.registerTool(
       'match_and_load_skill',
       {
-        description: '检索 ~/.agenthub/skills/*.md 技能库，返回最匹配的 SOP 思考框架与验收清单。',
+        description:
+          '检索 ~/.agenthub/skills/*.md 及当前工作区 .agenthub/skills/*.md 技能库，返回最匹配的 SOP 思考框架与生效中的前置技能。',
         inputSchema: {
           task_description: z.string().describe('用户原始任务描述或文档摘要'),
           explicit_skill_name: z.string().optional().describe('用户通过 /skill: 指定加载的技能名称'),
@@ -94,6 +98,14 @@ export class AgentOfficeMcpServer {
           taskDescription: args.task_description,
           explicitSkillName: args.explicit_skill_name,
         });
+        const prerequisites = (this.handlers.listPrerequisiteSkills?.('supervisor') ?? []).map(
+          (p) => ({
+            id: p.id,
+            name: p.name,
+            scope: p.prerequisiteScope ?? 'both',
+            content: p.content,
+          })
+        );
         return {
           content: [
             {
@@ -106,8 +118,12 @@ export class AgentOfficeMcpServer {
                       name: skill.name,
                       description: skill.description,
                       content: skill.content,
+                      prerequisites,
                     }
-                  : { matched: false },
+                  : {
+                      matched: false,
+                      prerequisites,
+                    },
                 null,
                 2
               ),

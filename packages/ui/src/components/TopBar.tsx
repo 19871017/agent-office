@@ -6,6 +6,7 @@ import {
   Crown,
   PanelRightClose,
   PanelRightOpen,
+  PictureInPicture2,
   RefreshCw,
   ShieldCheck,
   Square,
@@ -35,6 +36,7 @@ export const TopBar: React.FC = () => {
   const workspacePath = useOfficeStore((s) => s.workspacePath);
   const viewMode = useOfficeStore((s) => s.viewMode);
   const stageFloatOpen = useOfficeStore((s) => s.stageFloatOpen);
+  const stageDisplayMode = useOfficeStore((s) => s.stageDisplayMode);
   const inspectorOpen = useOfficeStore((s) => s.inspectorOpen);
   const scanningAgents = useOfficeStore((s) => s.scanningAgents);
   const wsStatus = useOfficeStore((s) => s.wsStatus);
@@ -153,31 +155,37 @@ export const TopBar: React.FC = () => {
       {/* 左侧：几何品牌 Logo + 工作区路径 + MCP SYNC 心跳 + 扫描刷新 */}
       <div className="flex items-center gap-2.5 min-w-0 flex-1">
         <div className="flex items-center gap-2 min-w-0">
-          {/* 定制几何品牌 SVG 徽标 */}
+          {/* AgentOffice 精密几何指挥室品牌 Logo */}
           <svg
-            width="20"
-            height="20"
-            viewBox="0 0 24 24"
+            width="22"
+            height="22"
+            viewBox="0 0 28 28"
             fill="none"
             aria-hidden="true"
             className="shrink-0"
           >
             <rect
-              x="3"
-              y="3"
-              width="18"
-              height="18"
-              rx="5"
-              stroke="var(--ao-accent)"
-              strokeWidth="1.8"
+              x="1.5"
+              y="1.5"
+              width="25"
+              height="25"
+              rx="6.5"
+              fill="var(--ao-bg-surface)"
+              stroke="var(--ao-border-hairline)"
+              strokeWidth="1.2"
             />
-            <path
-              d="M8 15l4-7 4 7M9.5 13h5"
-              stroke="var(--ao-text-primary)"
-              strokeWidth="1.8"
-              strokeLinecap="round"
+            <polygon
+              points="14,5.2 21.5,9.5 21.5,18.5 14,22.8 6.5,18.5 6.5,9.5"
+              stroke="var(--ao-accent)"
+              strokeWidth="1.4"
+              strokeOpacity="0.55"
               strokeLinejoin="round"
             />
+            <path
+              d="M14 7.8L19.4 18.6H16.6L14 13.1L11.4 18.6H8.6L14 7.8Z"
+              fill="var(--ao-text-primary)"
+            />
+            <circle cx="14" cy="17.8" r="2.1" fill="#10B981" />
           </svg>
           <span className="text-[13px] font-semibold tracking-tight text-ao-primary shrink-0">
             AgentOffice
@@ -232,6 +240,14 @@ export const TopBar: React.FC = () => {
         >
           {VIEW_MODE_TABS.map((item) => {
             const active = stageFloatOpen && viewMode === item.key;
+            const isFloating = active && stageDisplayMode === 'floating';
+            const titleText = !stageFloatOpen
+              ? `点击在侧边铺满显示「${item.label}」`
+              : !active
+                ? `切换至「${item.label}」`
+                : isFloating
+                  ? `再次点击关闭「${item.label}」浮窗`
+                  : `再次点击将「${item.label}」弹出为可拉动浮窗`;
             return (
               <button
                 key={item.key}
@@ -239,9 +255,9 @@ export const TopBar: React.FC = () => {
                 data-testid={`view-tab-${item.key}`}
                 aria-selected={active}
                 type="button"
-                title={active ? `再次点击关闭「${item.label}」浮窗` : `点击弹出「${item.label}」浮窗`}
+                title={titleText}
                 onClick={() => toggleStageFloat(item.key)}
-                className={`relative px-2.5 h-full rounded-[6px] text-[11.5px] font-medium transition-colors z-10 cursor-pointer whitespace-nowrap ${
+                className={`relative px-2.5 h-full rounded-[6px] text-[11.5px] font-medium transition-colors z-10 cursor-pointer whitespace-nowrap flex items-center gap-1 ${
                   active ? 'text-ao-primary' : 'text-ao-muted hover:text-ao-secondary'
                 }`}
               >
@@ -252,7 +268,13 @@ export const TopBar: React.FC = () => {
                     className="absolute inset-0 bg-ao-elevated border border-ao-accent rounded-[6px] shadow-sm -z-10"
                   />
                 )}
-                {item.label}
+                <span>{item.label}</span>
+                {isFloating && (
+                  <PictureInPicture2
+                    className="w-3 h-3 text-sky-500 shrink-0"
+                    aria-hidden="true"
+                  />
+                )}
               </button>
             );
           })}

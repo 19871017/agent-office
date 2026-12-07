@@ -1,0 +1,7 @@
+Kenney 3D Assets (CC0 1.0 Universal Public Domain Dedication)
+
+- Furniture Kit (23 GLB models in ./furniture/)
+- Mini Characters (8 animated GLB character models + Textures/colormap.png in ./characters/)
+
+Source: Kenney.nl (https://kenney.nl) / GLB mirror (https://github.com/shorepine/kenney)
+License: CC0 1.0 Universal (Public Domain — free for personal and commercial use without attribution required).

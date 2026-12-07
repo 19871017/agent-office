@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ImportSkillRequest, SkillItem, UpsertSkillRequest } from '@agent-office/shared';
+import type {
+  ImportSkillRequest,
+  PrerequisiteScope,
+  SkillItem,
+  UpsertSkillRequest,
+} from '@agent-office/shared';
 import { getAgentHubRootDir } from '../db/database.js';
 
 interface ParsedFrontmatter {
@@ -9,16 +14,71 @@ interface ParsedFrontmatter {
   description?: string;
   triggers?: string[];
   enabled?: boolean;
+  prerequisite?: boolean;
+  prerequisiteScope?: PrerequisiteScope;
   body: string;
 }
+
+function normalizeScope(raw?: string): PrerequisiteScope {
+  const lower = (raw || '').trim().toLowerCase();
+  if (lower === 'supervisor' || lower === 'worker' || lower === 'both') {
+    return lower;
+  }
+  return 'both';
+}
+
+const LEGACY_SUPERPOWERS_HEADING = '# Superpowers 工程前置规范 (Prerequisite Workflow)';
 
 const DEFAULT_SKILLS: Array<{
   filename: string;
   name: string;
   description: string;
   triggers: string[];
+  isPrerequisite?: boolean;
+  prerequisiteScope?: PrerequisiteScope;
   body: string;
 }> = [
+  {
+    filename: 'superpowers.md',
+    name: 'Superpowers 规划前置',
+    description: '皇冠主控前置流程：在方案规划前强制执行需求澄清、设计先于编码、无冲突文件拆分与验收命令定义',
+    triggers: ['superpowers', '前置', '规划', 'brainstorming', 'plan', '设计', '拆解'],
+    isPrerequisite: true,
+    prerequisiteScope: 'supervisor',
+    body: `# Superpowers 规划前置规范 (Supervisor Planning Workflow)
+
+## 主控规划铁律
+1. **流程优先于实现（Using Superpowers）**：拆解任务前先确认适用的工作流与领域规范——先锁定方案边界，再套用架构/UI/QA 等专业规范。
+2. **澄清与设计先于编码（Brainstorming）**：面对新功能、组件改造或行为变更，先梳理清晰真实目标、接口契约、约束条件与影响文件清单，严禁未经设计直接发散派单。
+3. **小步精准拆解（Writing Plans & Parallel Dispatch）**：将复杂任务拆为边界清晰、目标文件互不冲突的小粒度子任务；每个子任务必须写明精确文件路径、关键符号改动与验证命令；仅对无共享状态冲突的任务并行派发。
+4. **明确验收标准**：每个涉及代码改动的子任务都必须在 \`executionSpec\` 中写明交付前需执行的验证命令（如 \`typecheck\` / \`build\` / \`test\`）。
+
+## 规划前检查点
+- [ ] 目标范围、模块边界与共享类型契约清晰无歧义
+- [ ] 并行子任务之间无核心文件写冲突
+- [ ] 已为下游子 Agent 指定明确的验证命令与完成判据
+- [ ] 禁止自动落盘回答/总结文档：除非用户明确要求写文档并指定路径，否则严禁将回答、分析记录或汇报写为新建的 \`.md\`/\`.txt\` 文件，直接通过响应流返回`,
+  },
+  {
+    filename: 'superpowers-worker.md',
+    name: 'Superpowers 执行验收前置',
+    description: '子 Agent 执行前置纪律：强制系统化根因调试、最小精准改动、TDD 闭环与交付前实证验收',
+    triggers: ['superpowers-worker', '调试', 'debug', 'tdd', 'verify', '验收', '修复'],
+    isPrerequisite: true,
+    prerequisiteScope: 'worker',
+    body: `# Superpowers 执行与验收前置纪律 (Worker Execution Workflow)
+
+## 执行铁律
+1. **系统化根因调试（Systematic Debugging）**：遇到报错、Bug 或测试失败时，严禁拍脑袋堆补丁；必须先复现问题、读取完整报错堆栈与上下文定位根因，再实施最小精准修复。
+2. **测试驱动与回归防护（TDD）**：实现新逻辑或修复缺陷时，优先明确失败复现条件或最小回归验证点，以「确认问题 → 精准实现 → 复验通过」形成闭环。
+3. **严守改动边界**：只修改与当前任务相关的目标文件，不擅自重构无关代码，不残留临时调试日志或类型逃逸（\`any\`）。
+4. **证据先于宣称（Verification Before Completion）**：在未实际运行 \`typecheck\` / \`build\` / \`test\` 等验证命令并确认输出通过前，严禁宣称“已完成”或“已修复”；最终回复必须附带真实命令与结果摘要。
+5. **禁止自动落盘回答/总结文档**：除非用户或任务目标文件明确要求创建文档，否则严禁将对话回答、分析过程、执行汇报另存为工作区中的 \`.md\`/\`.txt\` 占用空间文档，直接输出到回复文本即可。
+
+## 交付前自检
+- [ ] 若为修复任务：已定位并消除根因，而非掩盖表象
+- [ ] 若改动代码：已实际执行类型检查/构建/测试并确认通过`,
+  },
   {
     filename: 'architecture-spec.md',
     name: '架构规范',
@@ -101,18 +161,84 @@ export class SkillManager {
     if (!fs.existsSync(this.skillsDir)) {
       fs.mkdirSync(this.skillsDir, { recursive: true });
     }
-    const existing = fs.readdirSync(this.skillsDir).filter((f) => f.endsWith('.md'));
-    if (existing.length > 0) return;
 
+    const seededManifestPath = path.join(this.skillsDir, '.seeded-defaults.json');
+    const existingMdFiles = fs
+      .readdirSync(this.skillsDir)
+      .filter((f) => f.toLowerCase().endsWith('.md'));
+
+    let seededSet: Set<string>;
+    if (fs.existsSync(seededManifestPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(seededManifestPath, 'utf8'));
+        seededSet = new Set(Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : []);
+      } catch {
+        seededSet = new Set(existingMdFiles);
+      }
+    } else {
+      seededSet = new Set(existingMdFiles);
+    }
+
+    let manifestDirty = !fs.existsSync(seededManifestPath);
     for (const item of DEFAULT_SKILLS) {
-      const markdown = this.serializeSkillMarkdown({
-        name: item.name,
-        description: item.description,
-        triggers: item.triggers,
-        enabled: true,
-        body: item.body,
-      });
-      fs.writeFileSync(path.join(this.skillsDir, item.filename), markdown, 'utf8');
+      const targetPath = path.join(this.skillsDir, item.filename);
+      const existsOnDisk = fs.existsSync(targetPath);
+      if (!existsOnDisk && !seededSet.has(item.filename)) {
+        const markdown = this.serializeSkillMarkdown({
+          name: item.name,
+          description: item.description,
+          triggers: item.triggers,
+          enabled: true,
+          isPrerequisite: Boolean(item.isPrerequisite),
+          prerequisiteScope: item.prerequisiteScope ?? 'both',
+          body: item.body,
+        });
+        fs.writeFileSync(targetPath, markdown, 'utf8');
+        seededSet.add(item.filename);
+        manifestDirty = true;
+      } else if (existsOnDisk) {
+        if (item.filename === 'superpowers.md' || item.filename === 'superpowers-worker.md') {
+          try {
+            const currentRaw = fs.readFileSync(targetPath, 'utf8');
+            if (
+              item.filename === 'superpowers.md' &&
+              currentRaw.includes(LEGACY_SUPERPOWERS_HEADING) &&
+              !/^scope\s*:/im.test(currentRaw)
+            ) {
+              const parsedLegacy = this.parseFrontmatter(currentRaw, item.name);
+              const upgraded = this.serializeSkillMarkdown({
+                name: item.name,
+                description: item.description,
+                triggers: item.triggers,
+                enabled: parsedLegacy.enabled ?? true,
+                isPrerequisite: parsedLegacy.prerequisite ?? true,
+                prerequisiteScope: item.prerequisiteScope ?? 'supervisor',
+                body: item.body,
+              });
+              fs.writeFileSync(targetPath, upgraded, 'utf8');
+            } else if (
+              !currentRaw.includes('禁止自动落盘回答') &&
+              (currentRaw.includes('Superpowers') || currentRaw.includes('前置'))
+            ) {
+              const noDocRule =
+                item.filename === 'superpowers.md'
+                  ? '\n- [ ] 禁止自动落盘回答/总结文档：除非用户明确要求写文档并指定路径，否则严禁将回答、分析记录或汇报写为新建的 `.md`/`.txt` 文件，直接通过响应流返回'
+                  : '\n- [ ] 禁止自动落盘回答/总结文档：除非用户或任务目标文件明确要求创建文档，否则严禁将对话回答、分析过程、执行汇报另存为工作区中的 `.md`/`.txt` 占用空间文档，直接输出到回复文本即可';
+              fs.writeFileSync(targetPath, `${currentRaw.trimEnd()}${noDocRule}\n`, 'utf8');
+            }
+          } catch {
+            // 忽略单次平滑升级读写异常
+          }
+        }
+        if (!seededSet.has(item.filename)) {
+          seededSet.add(item.filename);
+          manifestDirty = true;
+        }
+      }
+    }
+
+    if (manifestDirty) {
+      fs.writeFileSync(seededManifestPath, JSON.stringify(Array.from(seededSet), null, 2), 'utf8');
     }
   }
 
@@ -128,6 +254,8 @@ export class SkillManager {
         description: '',
         triggers: [],
         enabled: true,
+        prerequisite: false,
+        prerequisiteScope: 'both',
         body: normalized,
       };
     }
@@ -138,6 +266,8 @@ export class SkillManager {
     let description = '';
     const triggers: string[] = [];
     let enabled = true;
+    let prerequisite = false;
+    let prerequisiteScope: PrerequisiteScope = 'both';
     let readingTriggersList = false;
 
     for (const line of yamlBlock.split('\n')) {
@@ -162,6 +292,10 @@ export class SkillManager {
         description = rawVal.replace(/^['"]|['"]$/g, '');
       } else if (key === 'enabled') {
         enabled = rawVal.toLowerCase() !== 'false';
+      } else if (key === 'prerequisite' || key === 'isprerequisite' || key === 'alwaysapply') {
+        prerequisite = rawVal.toLowerCase() === 'true';
+      } else if (key === 'scope' || key === 'prerequisitescope') {
+        prerequisiteScope = normalizeScope(rawVal.replace(/^['"]|['"]$/g, ''));
       } else if (key === 'triggers') {
         if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
           const inner = rawVal.slice(1, -1);
@@ -185,7 +319,7 @@ export class SkillManager {
       name = headingMatch ? headingMatch[1].trim() : fallbackName;
     }
 
-    return { name, description, triggers, enabled, body };
+    return { name, description, triggers, enabled, prerequisite, prerequisiteScope, body };
   }
 
   private serializeSkillMarkdown(params: {
@@ -193,41 +327,53 @@ export class SkillManager {
     description: string;
     triggers: string[];
     enabled: boolean;
+    isPrerequisite?: boolean;
+    prerequisiteScope?: PrerequisiteScope;
     body: string;
   }): string {
     const cleanBody = params.body.replace(/^---\n[\s\S]*?\n---\n?/, '').trimStart();
     const triggerList = params.triggers.map((t) => `"${t.replace(/"/g, '\\"')}"`).join(', ');
-    return [
+    const frontmatterLines = [
       '---',
       `name: "${params.name.replace(/"/g, '\\"')}"`,
       `description: "${params.description.replace(/"/g, '\\"')}"`,
       `triggers: [${triggerList}]`,
       `enabled: ${params.enabled ? 'true' : 'false'}`,
+      ...(params.isPrerequisite
+        ? [
+            'prerequisite: true',
+            `scope: ${normalizeScope(params.prerequisiteScope)}`,
+          ]
+        : []),
       '---',
+    ];
+    return [
+      ...frontmatterLines,
       '',
       cleanBody,
       '',
     ].join('\n');
   }
 
-  listSkills(): SkillItem[] {
-    if (!fs.existsSync(this.skillsDir)) {
+  private readSkillsFromDir(dir: string, source: 'global' | 'workspace'): SkillItem[] {
+    if (!fs.existsSync(dir)) {
       return [];
     }
     const files = fs
-      .readdirSync(this.skillsDir)
+      .readdirSync(dir)
       .filter((f) => f.toLowerCase().endsWith('.md'))
       .sort();
 
     const items: SkillItem[] = [];
     for (const filename of files) {
-      const fullPath = path.join(this.skillsDir, filename);
+      const fullPath = path.join(dir, filename);
       try {
         const stat = fs.statSync(fullPath);
         if (!stat.isFile()) continue;
         const raw = fs.readFileSync(fullPath, 'utf8');
         const fallbackName = path.basename(filename, '.md');
         const parsed = this.parseFrontmatter(raw, fallbackName);
+        const isPre = Boolean(parsed.prerequisite);
         items.push({
           id: computeSkillId(filename),
           filename,
@@ -236,6 +382,9 @@ export class SkillManager {
           triggers: parsed.triggers ?? [],
           content: raw,
           enabled: parsed.enabled ?? true,
+          isPrerequisite: isPre,
+          prerequisiteScope: isPre ? (parsed.prerequisiteScope ?? 'both') : undefined,
+          source,
           updatedAt: stat.mtimeMs,
         });
       } catch {
@@ -243,6 +392,39 @@ export class SkillManager {
       }
     }
     return items;
+  }
+
+  listSkills(workspacePath?: string): SkillItem[] {
+    const mergedByFilename = new Map<string, SkillItem>();
+    for (const item of this.readSkillsFromDir(this.skillsDir, 'global')) {
+      mergedByFilename.set(item.filename.toLowerCase(), item);
+    }
+
+    if (workspacePath) {
+      const wsDir = path.join(workspacePath, '.agenthub', 'skills');
+      if (path.resolve(wsDir) !== path.resolve(this.skillsDir) && fs.existsSync(wsDir)) {
+        for (const item of this.readSkillsFromDir(wsDir, 'workspace')) {
+          mergedByFilename.set(item.filename.toLowerCase(), item);
+        }
+      }
+    }
+
+    const items = Array.from(mergedByFilename.values());
+    items.sort((a, b) => {
+      const preDiff = Number(Boolean(b.isPrerequisite)) - Number(Boolean(a.isPrerequisite));
+      return preDiff !== 0 ? preDiff : a.filename.localeCompare(b.filename);
+    });
+    return items;
+  }
+
+  listPrerequisiteSkills(role?: 'supervisor' | 'worker', workspacePath?: string): SkillItem[] {
+    return this.listSkills(workspacePath).filter((s) => {
+      if (!s.enabled || !s.isPrerequisite) return false;
+      if (!role) return true;
+      const scope = s.prerequisiteScope ?? 'both';
+      if (role === 'supervisor') return scope !== 'worker';
+      return scope !== 'supervisor';
+    });
   }
 
   getSkillById(skillId: string): SkillItem | null {
@@ -269,12 +451,23 @@ export class SkillManager {
           ? parsedIncoming.triggers
           : existing?.triggers ?? [];
     const mergedEnabled = req.enabled !== undefined ? req.enabled : existing?.enabled ?? true;
+    const mergedPrerequisite =
+      req.isPrerequisite !== undefined
+        ? req.isPrerequisite
+        : parsedIncoming.prerequisite || Boolean(existing?.isPrerequisite);
+    const mergedScope =
+      req.prerequisiteScope ??
+      (parsedIncoming.prerequisiteScope && parsedIncoming.prerequisiteScope !== 'both'
+        ? parsedIncoming.prerequisiteScope
+        : existing?.prerequisiteScope ?? 'both');
 
     const fullMarkdown = this.serializeSkillMarkdown({
       name: mergedName,
       description: mergedDesc,
       triggers: mergedTriggers,
       enabled: mergedEnabled,
+      isPrerequisite: mergedPrerequisite,
+      prerequisiteScope: mergedScope,
       body: parsedIncoming.body || req.content,
     });
 
@@ -301,6 +494,8 @@ export class SkillManager {
       description: parsed.description || `导入技能 (${filename})`,
       triggers: parsed.triggers ?? [],
       enabled: req.enabled ?? parsed.enabled ?? true,
+      isPrerequisite: req.isPrerequisite ?? parsed.prerequisite ?? false,
+      prerequisiteScope: req.prerequisiteScope ?? parsed.prerequisiteScope ?? 'both',
       body: parsed.body || req.content,
     });
 
@@ -326,8 +521,12 @@ export class SkillManager {
   /**
    * 根据用户指令或显式 /skill:技能名 自动检索并加载最匹配的 SOP Skill
    */
-  matchAndLoadSkill(taskDescription: string, explicitSkillName?: string): SkillItem | null {
-    const skills = this.listSkills();
+  matchAndLoadSkill(
+    taskDescription: string,
+    explicitSkillName?: string,
+    workspacePath?: string
+  ): SkillItem | null {
+    const skills = this.listSkills(workspacePath);
     if (skills.length === 0) return null;
 
     if (explicitSkillName) {
@@ -342,14 +541,14 @@ export class SkillManager {
       if (explicitMatch) return explicitMatch;
     }
 
-    const enabledSkills = skills.filter((s) => s.enabled);
-    if (enabledSkills.length === 0) return null;
+    const enabledDomainSkills = skills.filter((s) => s.enabled && !s.isPrerequisite);
+    if (enabledDomainSkills.length === 0) return null;
 
     const queryLower = taskDescription.toLowerCase();
     let bestSkill: SkillItem | null = null;
     let bestScore = 0;
 
-    for (const skill of enabledSkills) {
+    for (const skill of enabledDomainSkills) {
       let score = 0;
       if (queryLower.includes(skill.name.toLowerCase())) {
         score += 5;

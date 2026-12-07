@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import {
+  SUPERVISOR_STREAM_THREAD_ID,
   assessTaskComplexity,
+  DEFAULT_SUPERVISOR_SYSTEM_PROMPT,
+  DEFAULT_WORKER_DISPATCH_PREFACE,
   getRouteStageMeta,
   getThinkingLevelMeta,
   selectBestSupervisorCandidate,
@@ -13,6 +15,7 @@ import {
   type Attachment,
   type ChatMessage,
   type ComplexityAssessment,
+  type DispatchTranscriptItem,
   type ExecutionReceipt,
   type FileDiffEntry,
   type InterveneThreadRequest,
@@ -23,6 +26,7 @@ import {
   type PlanPayload,
   type PlanReviseRequest,
   type ProjectMemory,
+  type ProjectMemoryCategory,
   type ProposedTask,
   type SendMessageRequest,
   type SkillItem,
@@ -45,9 +49,29 @@ import { WorktreeManager, type WorktreeContext } from '../pty/worktree-manager.j
 import type { CliScanner } from '../scanner/cli-scanner.js';
 import { estimateTokenCount, type ModelQuotaTracker } from '../scanner/model-quota-tracker.js';
 import type { UploadManager } from '../uploads/upload-manager.js';
+import {
+  ClaudeStreamJsonParser,
+  CodexLiveStreamParser,
+  GenericStreamJsonParser,
+  OpenCodeJsonStreamParser,
+  StreamingThinkingFilter,
+  extractUnifiedAgentResponse,
+  stripAnsiAndControl,
+  stripModelThinkingTags,
+} from './cli-output-cleaner.js';
+import {
+  buildDeliveryRequirementHint,
+  inferExpectedDeliverables,
+  verifyTaskDelivery,
+} from './delivery-verifier.js';
+import {
+  buildDeterministicRollingSummary,
+  buildDeterministicTaskStatusReport,
+  buildSessionMemoryContext,
+  getRelevantConversationMessages,
+  isTaskStatusInquiry,
+} from './session-memory.js';
 import type { SkillManager } from './skill-manager.js';
-
-const execFileAsync = promisify(execFile);
 
 interface ThreadRuntimeState {
   threadId: string;
@@ -60,6 +84,7 @@ interface ThreadRuntimeState {
   startedAt: number;
   exitCode: number | null;
   logBuffer: string;
+  assistantOutput: string;
 }
 
 interface RunBatchState {
@@ -69,6 +94,9 @@ interface RunBatchState {
   threadIds: string[];
   feedbackEmitted: boolean;
   startedAt: number;
+  streamMessageId?: string;
+  streamTextByThread: Map<string, string>;
+  lastStreamPersistAt: number;
 }
 
 const ACTIVE_THREAD_STATUSES = new Set([
@@ -79,59 +107,17 @@ const ACTIVE_THREAD_STATUSES = new Set([
   'REWORKING',
 ]);
 
-/** 剥离 ANSI 控制符并提取干净可读的执行结果文本摘要 */
-function extractCleanOutputExcerpt(rawLogs: string, maxChars = 900): string {
-  const clean = (rawLogs || '')
-    .replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '')
-    .replace(/\r\n/g, '\n')
-    .replace(/\r/g, '\n');
-
-  const lines = clean.split('\n');
-  const filtered: string[] = [];
-  for (const rawLine of lines) {
-    const line = rawLine.trimEnd();
-    const trimmed = line.trim();
-    if (
-      trimmed.startsWith('[AgentOffice] 启动执行成员:') ||
-      trimmed.startsWith('工作目录:') ||
-      trimmed.startsWith('尝试轮次:') ||
-      trimmed.startsWith('$ ') ||
-      trimmed.startsWith('[进程退出 code=') ||
-      trimmed.startsWith('[超时保护]')
-    ) {
-      continue;
-    }
-    filtered.push(line);
-  }
-
-  const normalized = filtered.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-  if (!normalized) return '';
-  if (normalized.length <= maxChars) return normalized;
-  return `…\n${normalized.slice(-maxChars).trimStart()}`;
-}
-
-/** 从清洗后的输出中提取最多 2 句自然语言结论（过滤命令行、路径和系统噪音） */
-function extractNaturalBriefConclusion(rawLogs: string): string {
-  const clean = extractCleanOutputExcerpt(rawLogs, 800);
-  if (!clean) return '';
-  const candidates = clean
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(
-      (l) =>
-        l.length >= 6 &&
-        !l.startsWith('$') &&
-        !l.startsWith('>') &&
-        !l.startsWith('/') &&
-        !l.startsWith('{') &&
-        !l.startsWith('}') &&
-        !l.startsWith('[') &&
-        !/^(workdir|model|provider|approval|sandbox|reasoning|session id):/i.test(l) &&
-        !/^\s*(at\s+|Traceback|Error:|npm\s+ERR)/i.test(l)
-    );
-  if (candidates.length === 0) return '';
-  return candidates.slice(0, 2).join(' ').slice(0, 220);
-}
+const CLI_AGENT_ALIASES: Record<string, string> = {
+  agy: 'antigravity',
+  antigravity: 'antigravity',
+  antigravitycli: 'antigravity',
+  '反重力': 'antigravity',
+  '反重力cli': 'antigravity',
+  grok: 'grok',
+  gork: 'grok',
+  grokcli: 'grok',
+  gorkcli: 'grok',
+};
 
 /**
  * 识别不可重试的环境/配置致命错误，避免无意义返工 3 次刷屏
@@ -206,7 +192,17 @@ export function buildPurifiedCliArgs(
 ): { args: string[]; envPatch: Record<string, string | undefined> } {
   const model = modelOverride?.trim();
   if (agentId === 'claude') {
-    const args = ['-p', prompt, '--effort', thinkingLevel, '--dangerously-skip-permissions'];
+    const args = [
+      '-p',
+      prompt,
+      '--effort',
+      thinkingLevel,
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--include-partial-messages',
+      '--dangerously-skip-permissions',
+    ];
     if (model) {
       args.push('--model', model);
     }
@@ -235,7 +231,7 @@ export function buildPurifiedCliArgs(
     };
   }
   if (agentId === 'opencode') {
-    const args = ['run'];
+    const args = ['run', '--format', 'json'];
     if (model) {
       args.push('-m', model);
     }
@@ -246,7 +242,13 @@ export function buildPurifiedCliArgs(
     };
   }
   if (agentId === 'aider') {
-    const args = ['--yes', '--no-auto-commits'];
+    const args = [
+      '--yes',
+      '--no-auto-commits',
+      '--no-pretty',
+      '--stream',
+      '--no-show-model-warnings',
+    ];
     if (model) {
       args.push('--model', model);
     }
@@ -254,6 +256,36 @@ export function buildPurifiedCliArgs(
     return {
       args,
       envPatch: {},
+    };
+  }
+  if (agentId === 'antigravity') {
+    const args = [
+      '-p',
+      prompt,
+      '--output-format',
+      'stream-json',
+      '--dangerously-skip-permissions',
+      '--effort',
+      thinkingLevel,
+      '--add-dir',
+      executionDir,
+    ];
+    if (model) {
+      args.push('--model', model);
+    }
+    return {
+      args,
+      envPatch: {},
+    };
+  }
+  if (agentId === 'grok') {
+    const args = ['-p', prompt, '--output-format', 'streaming-json', '--always-approve'];
+    if (model) {
+      args.push('-m', model);
+    }
+    return {
+      args,
+      envPatch: { GROK_DISABLE_AUTOUPDATER: '1' },
     };
   }
   return {
@@ -299,8 +331,59 @@ export class Orchestrator implements SupervisorToolHandlers {
     { usedTokens: number; promptTokens: number; completionTokens: number }
   >();
   private readonly exhaustedRouteKeys = new Map<string, { reason: string; until: number }>();
+  private readonly sessionPrerequisitesDisabled = new Map<string, boolean>();
+  private readonly directMentionThreadIds = new Set<string>();
+  private readonly summarizingSessions = new Set<string>();
+  private readonly lastThreadLogPersistAt = new Map<string, number>();
 
   constructor(private readonly deps: OrchestratorDeps) {}
+
+  listRecentDispatchTranscripts(limit = 30, sessionId?: string): DispatchTranscriptItem[] {
+    return this.deps.repo.listDispatchTranscripts(limit, sessionId);
+  }
+
+  private recordWorkerDispatchTranscript(params: {
+    thread: ThreadNode;
+    workerAgent: AgentInfo;
+    modelId: string;
+    routeStage?: ModelRouteDecision['stage'];
+    dispatchedPrompt: string;
+    systemPrompt?: string;
+    thinkingLevel: ThinkingLevel;
+  }): void {
+    const session = this.deps.repo.getSessionById(params.thread.sessionId);
+    const supervisorId = session?.supervisorAgentId ?? 'claude';
+    const supervisor = this.findAgentByIdOrName(supervisorId, supervisorId);
+    const disabled = this.sessionPrerequisitesDisabled.get(params.thread.sessionId) ?? false;
+    const prereqNames =
+      params.thinkingLevel !== 'low' && !disabled
+        ? this.listPrerequisiteSkills('worker', session?.workspacePath).map((s) => s.name)
+        : [];
+
+    const item: DispatchTranscriptItem = {
+      id: `disp_${randomUUID().slice(0, 8)}`,
+      sessionId: params.thread.sessionId,
+      threadId: params.thread.id,
+      timestamp: Date.now(),
+      supervisorId,
+      supervisorName: supervisor?.displayName ?? supervisorId,
+      workerAgentId: params.workerAgent.id,
+      workerAgentName: params.workerAgent.displayName,
+      modelId: params.modelId,
+      routeStage: params.routeStage,
+      taskTitle: params.thread.title,
+      dispatchedPrompt: params.dispatchedPrompt,
+      ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
+      prerequisiteSkills: prereqNames,
+      isDirectMention: this.directMentionThreadIds.has(params.thread.id),
+    };
+
+    try {
+      this.deps.repo.addDispatchTranscript(item);
+    } catch {
+      // 避免日志入库异常阻断主控派单流程
+    }
+  }
 
   private markRouteExhausted(route: ModelRouteDecision, reason: string): void {
     const until = Date.now() + 10 * 60_000;
@@ -475,11 +558,41 @@ export class Orchestrator implements SupervisorToolHandlers {
   async matchAndLoadSkill(input: MatchSkillToolInput): Promise<SkillItem | null> {
     return this.deps.skillManager.matchAndLoadSkill(
       input.taskDescription,
-      input.explicitSkillName
+      input.explicitSkillName,
+      input.workspacePath
     );
   }
 
-  async proposeExecutionPlan(input: ProposePlanToolInput): Promise<PlanPayload> {
+  listPrerequisiteSkills(role?: 'supervisor' | 'worker', workspacePath?: string): SkillItem[] {
+    return this.deps.skillManager.listPrerequisiteSkills(role, workspacePath);
+  }
+
+  private buildSessionMemoryBlock(
+    sessionId: string,
+    role: 'supervisor' | 'worker',
+    options?: { excludeMessageId?: string; excludeThreadId?: string; currentQuery?: string }
+  ): string {
+    const session = this.deps.repo.getSessionById(sessionId);
+    const allThreads = this.deps.repo.listThreadsBySession(sessionId);
+    const threads = options?.excludeThreadId
+      ? allThreads.filter((t) => t.id !== options.excludeThreadId)
+      : allThreads;
+    const messages = this.deps.repo.listMessagesBySession(sessionId);
+    const memories = session ? this.deps.repo.listMemoriesByWorkspace(session.workspacePath) : [];
+    return buildSessionMemoryContext({
+      threads,
+      messages,
+      excludeMessageId: options?.excludeMessageId,
+      role,
+      rollingSummary: session?.rollingSummary,
+      memories,
+      currentQuery: options?.currentQuery,
+    });
+  }
+
+  async proposeExecutionPlan(
+    input: ProposePlanToolInput & { existingMessageId?: string }
+  ): Promise<PlanPayload> {
     const session = this.deps.repo.getSessionById(input.sessionId);
     if (!session) {
       throw new Error(`Session not found: ${input.sessionId}`);
@@ -498,6 +611,9 @@ export class Orchestrator implements SupervisorToolHandlers {
       planId: `plan_${randomUUID().slice(0, 8)}`,
       status: session.requirePlanApproval ? 'PENDING' : 'APPROVED',
       skillName: input.skillName,
+      ...(input.prerequisiteSkills && input.prerequisiteSkills.length > 0
+        ? { prerequisiteSkills: input.prerequisiteSkills }
+        : {}),
       planMarkdown: input.planMarkdown,
       proposedTasks: input.proposedTasks,
       revisionCount,
@@ -521,18 +637,31 @@ export class Orchestrator implements SupervisorToolHandlers {
       });
     }
 
-    const supervisor = this.findAgentByIdOrName(session.supervisorAgentId, session.supervisorAgentId);
-    const msg = this.deps.repo.addMessage({
-      sessionId: input.sessionId,
-      senderId: session.supervisorAgentId,
-      senderName: supervisor?.displayName ?? session.supervisorAgentId,
-      type: session.requirePlanApproval ? 'PLAN_APPROVAL_CARD' : 'SUPERVISOR_PLAN',
-      content: input.planMarkdown,
-      attachments: [],
-      skillUsed: input.skillName,
-      planPayload,
-    });
-    this.emit({ type: 'MESSAGE_ADDED', message: msg });
+    const targetType = session.requirePlanApproval ? 'PLAN_APPROVAL_CARD' : 'SUPERVISOR_PLAN';
+    if (input.existingMessageId) {
+      const updatedMsg = this.deps.repo.updateMessage(input.existingMessageId, {
+        type: targetType,
+        content: input.planMarkdown,
+        skillUsed: input.skillName,
+        planPayload,
+      });
+      if (updatedMsg) {
+        this.emit({ type: 'MESSAGE_UPDATED', message: { ...updatedMsg, streaming: false } });
+      }
+    } else {
+      const supervisor = this.findAgentByIdOrName(session.supervisorAgentId, session.supervisorAgentId);
+      const msg = this.deps.repo.addMessage({
+        sessionId: input.sessionId,
+        senderId: session.supervisorAgentId,
+        senderName: supervisor?.displayName ?? session.supervisorAgentId,
+        type: targetType,
+        content: input.planMarkdown,
+        attachments: [],
+        skillUsed: input.skillName,
+        planPayload,
+      });
+      this.emit({ type: 'MESSAGE_ADDED', message: msg });
+    }
 
     if (session.requirePlanApproval) {
       const updatedSession = this.deps.repo.updateSession(input.sessionId, {
@@ -625,6 +754,8 @@ export class Orchestrator implements SupervisorToolHandlers {
         threadIds: [],
         feedbackEmitted: false,
         startedAt: Date.now(),
+        streamTextByThread: new Map(),
+        lastStreamPersistAt: 0,
       });
     }
 
@@ -655,6 +786,9 @@ export class Orchestrator implements SupervisorToolHandlers {
       });
     this.threadThinkingMap.set(created.id, resolvedAssessment);
     this.threadRouteMap.set(created.id, routeDecision);
+    if (batchContext?.respectAgentId) {
+      this.directMentionThreadIds.add(created.id);
+    }
     this.deps.quotaTracker?.setAgentThinkingLevel(
       targetAgent.id,
       resolvedAssessment.level,
@@ -719,7 +853,12 @@ export class Orchestrator implements SupervisorToolHandlers {
     const isAborted = runtime?.abortedByUser ?? false;
     const exitCode = runtime?.exitCode ?? 0;
     const logs = runtime?.logBuffer ?? thread.logSnapshot;
-    const outputExcerpt = extractCleanOutputExcerpt(logs);
+    const outputExcerpt = extractUnifiedAgentResponse({
+      agentId: thread.agentId,
+      rawLogs: logs,
+      assistantOutput: runtime?.assistantOutput,
+      maxChars: 28000,
+    });
     const hasFatalError =
       isAborted ||
       (exitCode !== 0 &&
@@ -742,7 +881,7 @@ export class Orchestrator implements SupervisorToolHandlers {
         deletions,
         summary: `执行失败：${envFailureReason}（已快速熔断）`,
         outputExcerpt,
-        testOutput: logs.slice(-1500),
+        testOutput: logs.slice(-800),
         files,
         verifiedAt: Date.now(),
       };
@@ -758,7 +897,7 @@ export class Orchestrator implements SupervisorToolHandlers {
         deletions,
         summary: `第 ${thread.attempt} 次执行未通过验收：${reason}`,
         outputExcerpt,
-        testOutput: logs.slice(-1500),
+        testOutput: logs.slice(-800),
         files,
         verifiedAt: Date.now(),
       };
@@ -779,10 +918,69 @@ export class Orchestrator implements SupervisorToolHandlers {
           ? '任务已被用户手动终止'
           : `执行失败（已尝试 ${thread.attempt}/${thread.maxAttempts} 次）`,
         outputExcerpt,
-        testOutput: logs.slice(-1500),
+        testOutput: logs.slice(-800),
         files,
         verifiedAt: Date.now(),
       };
+    }
+
+    const session = this.deps.repo.getSessionById(thread.sessionId);
+    const timedOut = logs.includes('[超时保护]');
+    const timeoutSecMatch = logs.match(/\[超时保护\]\s*子 CLI 执行超过\s*(\d+)\s*秒/);
+    const timeoutSecLabel = timeoutSecMatch?.[1] ? `${timeoutSecMatch[1]}s` : '600s';
+
+    // 通用交付落地核验（检查文本、链接、图片、HTML/SVG 与文件是否真实落地）
+    const deliveryCheck = verifyTaskDelivery({
+      title: thread.title,
+      executionSpec: thread.executionSpec,
+      userGoal: this.sessionLastGoal.get(thread.sessionId),
+      targetFiles: thread.targetFiles,
+      outputExcerpt,
+      files,
+      executionPath: runtime?.worktreeCtx?.executionPath,
+      workspacePath: session?.workspacePath,
+    });
+
+    if (!deliveryCheck.passed && !isAborted && !timedOut) {
+      const maxDeliveryAttempts =
+        !outputExcerpt.trim() && files.length === 0
+          ? thread.maxAttempts
+          : Math.min(thread.maxAttempts, 2);
+
+      if (thread.attempt < maxDeliveryAttempts) {
+        return {
+          status: 'NEEDS_REWORK',
+          durationMs,
+          filesChanged: files.length,
+          additions,
+          deletions,
+          summary: `第 ${thread.attempt} 次交付核验未通过：${deliveryCheck.summary}`,
+          outputExcerpt,
+          testOutput: logs.slice(-800),
+          files,
+          deliveryCheck,
+          verifiedAt: Date.now(),
+        };
+      }
+
+      if (!outputExcerpt.trim() && files.length === 0) {
+        if (runtime?.worktreeCtx) {
+          await this.deps.worktreeManager.cleanupWorktree(runtime.worktreeCtx);
+        }
+        return {
+          status: 'FAILED',
+          durationMs,
+          filesChanged: 0,
+          additions: 0,
+          deletions: 0,
+          summary: `交付落地核验未通过：${deliveryCheck.summary}`,
+          outputExcerpt,
+          testOutput: logs.slice(-800),
+          files,
+          deliveryCheck,
+          verifiedAt: Date.now(),
+        };
+      }
     }
 
     let mergeNote: string | undefined;
@@ -791,14 +989,38 @@ export class Orchestrator implements SupervisorToolHandlers {
       mergeNote = finalizeRes.note;
     }
 
-    const timedOut = logs.includes('[超时保护]');
     const summaryParts = [
       files.length > 0
         ? `已落地 ${files.length} 个文件变更 (+${additions} / -${deletions})`
         : timedOut
-          ? '已输出阶段性结果（触发 90s 超时保护收尾）'
+          ? `已输出阶段性结果（触发 ${timeoutSecLabel} 超时保护收尾）`
           : '已完成规范校验与执行输出',
     ];
+
+    if (!deliveryCheck.passed && !timedOut) {
+      summaryParts.push(`⚠️ 交付核验提醒：${deliveryCheck.summary}`);
+    } else if (
+      deliveryCheck.links.length > 0 ||
+      deliveryCheck.landedAssets.some((a) => a.kind !== 'file')
+    ) {
+      summaryParts.push(`核验：${deliveryCheck.summary}`);
+    }
+
+    // 交付前实证验收检测（Evidence Gate）：启用执行前置且改动代码文件时检测验证命令痕迹
+    const prerequisitesDisabled = this.sessionPrerequisitesDisabled.get(thread.sessionId) ?? false;
+    const hasCodeChanges = files.some((f) => SOURCE_CODE_FILE_RE.test(f.path));
+    if (
+      hasCodeChanges &&
+      !prerequisitesDisabled &&
+      this.listPrerequisiteSkills('worker', session?.workspacePath).length > 0
+    ) {
+      summaryParts.push(
+        detectVerificationEvidence(logs)
+          ? '已附实证验证'
+          : '⚠️ 改动代码但未检测到验证命令输出（建议复核）'
+      );
+    }
+
     if (mergeNote) summaryParts.push(mergeNote);
 
     return {
@@ -809,8 +1031,9 @@ export class Orchestrator implements SupervisorToolHandlers {
       deletions,
       summary: summaryParts.join(' · '),
       outputExcerpt,
-      testOutput: logs.slice(-1500),
+      testOutput: logs.slice(-800),
       files,
+      deliveryCheck,
       verifiedAt: Date.now(),
     };
   }
@@ -846,8 +1069,13 @@ export class Orchestrator implements SupervisorToolHandlers {
     });
     this.emit({ type: 'MESSAGE_ADDED', message: userMsg });
 
+    // 异步刷新超长会话的早期对话滚动摘要（非阻塞）
+    void this.maybeRefreshSessionRollingSummary(sessionId).catch(() => {
+      // 忽略后台滚动摘要失败
+    });
+
     // 异步进入调度流程
-    void this.orchestrateUserDirective(sessionId, parsed, attachments).catch((err) => {
+    void this.orchestrateUserDirective(sessionId, parsed, attachments, userMsg.id).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
       this.emit({ type: 'ERROR', message: msg, sessionId });
     });
@@ -863,11 +1091,13 @@ export class Orchestrator implements SupervisorToolHandlers {
     targetAgentId?: string;
     explicitSkillName?: string;
     thinkingMode: ThinkingMode;
+    disablePrerequisites: boolean;
   } {
     let text = req.content.trim();
     let explicitSkillName = req.skillName?.trim();
     let targetAgentId = req.targetAgentId?.trim();
     const thinkingMode: ThinkingMode = req.thinkingMode ?? 'auto';
+    const disablePrerequisites = Boolean(req.disablePrerequisites);
 
     // 提取 /skill:技能名
     const skillMatch = text.match(/\/skill:([a-zA-Z0-9._\-\u4e00-\u9fa5]+)/i);
@@ -884,9 +1114,11 @@ export class Orchestrator implements SupervisorToolHandlers {
       const allAgents = this.getAgents(supervisorAgentId);
       for (const match of atMatches) {
         const token = match[1].toLowerCase();
+        const canonicalAlias = CLI_AGENT_ALIASES[token];
         const found = allAgents.find(
           (a) =>
             a.id.toLowerCase() === token ||
+            (canonicalAlias !== undefined && a.id.toLowerCase() === canonicalAlias) ||
             a.name.toLowerCase() === token ||
             a.displayName.toLowerCase().replace(/\s+/g, '') === token
         );
@@ -903,6 +1135,7 @@ export class Orchestrator implements SupervisorToolHandlers {
       targetAgentId,
       explicitSkillName,
       thinkingMode,
+      disablePrerequisites,
     };
   }
 
@@ -913,12 +1146,15 @@ export class Orchestrator implements SupervisorToolHandlers {
       targetAgentId?: string;
       explicitSkillName?: string;
       thinkingMode: ThinkingMode;
+      disablePrerequisites: boolean;
     },
-    attachments: Attachment[]
+    attachments: Attachment[],
+    currentMessageId?: string
   ): Promise<void> {
     const session = this.deps.repo.getSessionById(sessionId);
     if (!session) return;
 
+    this.sessionPrerequisitesDisabled.set(sessionId, parsed.disablePrerequisites);
     this.sessionLastGoal.set(sessionId, parsed.cleanContent);
     const attachmentTotalBytes = attachments.reduce((sum, a) => sum + a.size, 0);
     const targetFilesFromText = this.extractFilePathsFromText(parsed.cleanContent);
@@ -956,12 +1192,36 @@ export class Orchestrator implements SupervisorToolHandlers {
         threadIds: [],
         feedbackEmitted: false,
         startedAt: Date.now(),
+        streamTextByThread: new Map(),
+        lastStreamPersistAt: 0,
       });
 
+      const explicitSkill = parsed.explicitSkillName
+        ? await this.matchAndLoadSkill({
+            taskDescription: parsed.cleanContent,
+            explicitSkillName: parsed.explicitSkillName,
+            workspacePath: session.workspacePath,
+          })
+        : null;
+      const directPrerequisites =
+        !parsed.disablePrerequisites && (initialAssessment.level !== 'low' || Boolean(explicitSkill))
+          ? this.listPrerequisiteSkills('worker', session.workspacePath).filter(
+              (s) => s.id !== explicitSkill?.id
+            )
+          : [];
+      const directMemoryBlock = this.buildSessionMemoryBlock(sessionId, 'worker', {
+        excludeMessageId: currentMessageId,
+        currentQuery: parsed.cleanContent,
+      });
       const cliAttHint = this.deps.uploadManager.formatAttachmentsForCli(attachments);
-      const spec = cliAttHint
-        ? `${parsed.cleanContent}\n\n${cliAttHint}`
-        : parsed.cleanContent;
+      const specParts = [
+        directPrerequisites.length > 0 ? buildWorkerPrerequisiteHint(directPrerequisites) : '',
+        explicitSkill ? matchedSkillSection(explicitSkill) : '',
+        directMemoryBlock,
+        parsed.cleanContent,
+        cliAttHint,
+      ];
+      const spec = specParts.filter(Boolean).join('\n\n');
 
       await this.dispatchWorker(
         {
@@ -981,6 +1241,7 @@ export class Orchestrator implements SupervisorToolHandlers {
     const matchedSkill = await this.matchAndLoadSkill({
       taskDescription: parsed.cleanContent,
       explicitSkillName: parsed.explicitSkillName,
+      workspacePath: session.workspacePath,
     });
 
     const policy = this.deps.repo.getModelRoutingPolicy();
@@ -997,6 +1258,186 @@ export class Orchestrator implements SupervisorToolHandlers {
       mode: parsed.thinkingMode,
     });
     this.sessionLastThinking.set(sessionId, finalAssessment);
+
+    const sessionMemory = this.buildSessionMemoryBlock(sessionId, 'supervisor', {
+      excludeMessageId: currentMessageId,
+      currentQuery: parsed.cleanContent,
+    });
+    const isStatusInquiry = isTaskStatusInquiry(parsed.cleanContent);
+
+    // 轻量问答或任务进度追问快速通道：由皇冠主控携带会话记忆与实时任务台账直接自然语言回复
+    const isPureLightweightChat =
+      finalAssessment.level === 'low' &&
+      attachments.length === 0 &&
+      !parsed.explicitSkillName &&
+      !matchedSkill &&
+      targetFilesFromText.length === 0 &&
+      !shouldSplitVerificationTask(parsed.cleanContent, attachments, targetFilesFromText);
+
+    let fallbackPlanMessageId: string | undefined;
+
+    if (isPureLightweightChat || (isStatusInquiry && attachments.length === 0)) {
+      const updatedPlanning = this.deps.repo.updateSession(sessionId, {
+        planStatus: 'PLANNING',
+        progress: 25,
+      });
+      if (updatedPlanning) {
+        this.emit({ type: 'SESSION_UPDATED', session: updatedPlanning });
+      }
+      this.deps.scanner.setAgentRuntimeOverlay(supervisorId, {
+        status: 'PLANNING',
+        progress: 40,
+        currentTaskTitle: isStatusInquiry ? '正在核对会话任务进度' : '皇冠主控正在直接响应',
+      });
+      this.broadcastAgentsUpdated(sessionId);
+
+      const supervisor = this.findAgentByIdOrName(supervisorId, supervisorId);
+      const streamPlaceholder = this.deps.repo.addMessage({
+        sessionId,
+        senderId: supervisorId,
+        senderName: supervisor?.displayName ?? supervisorId,
+        type: 'EXECUTION_FEEDBACK',
+        content: '',
+        attachments: [],
+      });
+      this.emit({
+        type: 'MESSAGE_ADDED',
+        message: { ...streamPlaceholder, streaming: true },
+      });
+      this.emitSupervisorTerminal(
+        sessionId,
+        `\x1b[36m[AgentOffice 主控]\x1b[0m ${supervisor?.displayName ?? supervisorId} 正在直接响应...\r\n\r\n`,
+        true
+      );
+
+      let directAccum = '';
+      let lastDirectPersistAt = 0;
+
+      let directReply = await this.tryDirectSupervisorReply({
+        sessionId,
+        workspacePath: session.workspacePath,
+        supervisorId,
+        userGoal: parsed.cleanContent,
+        sessionMemory,
+        isStatusInquiry,
+        policy,
+        onTerminalChunk: (termChunk) => {
+          this.emitSupervisorTerminal(sessionId, termChunk);
+        },
+        onAssistantDelta: (delta) => {
+          if (!delta) return;
+          directAccum += delta;
+          this.emit({
+            type: 'MESSAGE_STREAM_DELTA',
+            sessionId,
+            messageId: streamPlaceholder.id,
+            delta,
+            content: directAccum,
+            timestamp: Date.now(),
+          });
+          const now = Date.now();
+          if (now - lastDirectPersistAt >= 500) {
+            lastDirectPersistAt = now;
+            this.deps.repo.updateMessage(streamPlaceholder.id, { content: directAccum });
+          }
+        },
+      });
+
+      if (!directReply && isStatusInquiry) {
+        directReply = buildDeterministicTaskStatusReport({
+          threads: this.deps.repo.listThreadsBySession(sessionId),
+          messages: this.deps.repo.listMessagesBySession(sessionId),
+        });
+        if (directReply) {
+          this.emitSupervisorTerminal(
+            sessionId,
+            `${directReply.replace(/\n/g, '\r\n')}\r\n`
+          );
+        }
+      }
+
+      this.deps.scanner.setAgentRuntimeOverlay(supervisorId, null);
+      this.emitSupervisorTerminal(sessionId, '\r\n\x1b[32m[主控流式输出完成]\x1b[0m\r\n');
+
+      if (directReply && !isStatusInquiry) {
+        const directCheck = verifyTaskDelivery({
+          userGoal: parsed.cleanContent,
+          outputExcerpt: directReply,
+          files: [],
+          workspacePath: session.workspacePath,
+        });
+        const needsConcreteArtifact = directCheck.expectedKinds.some(
+          (k) => k === 'file' || k === 'image' || k === 'html_svg'
+        );
+        if (!directCheck.passed && needsConcreteArtifact) {
+          this.emitSupervisorTerminal(
+            sessionId,
+            `\r\n\x1b[33m[交付落地核验未通过]\x1b[0m ${directCheck.summary}，正在转入工位任务拆解并实际落地...\r\n`
+          );
+          directReply = '';
+        } else if (!directCheck.passed) {
+          directReply = `${directReply.trimEnd()}\n\n> ⚠️ **交付落地核验提醒**：${directCheck.summary}`;
+        }
+      }
+
+      if (directReply) {
+        const finalizedMsg = this.deps.repo.updateMessage(streamPlaceholder.id, {
+          content: directReply,
+        });
+        if (finalizedMsg) {
+          this.emit({
+            type: 'MESSAGE_UPDATED',
+            message: { ...finalizedMsg, streaming: false },
+          });
+        }
+
+        const latestThreads = this.deps.repo.listThreadsBySession(sessionId);
+        const hasActiveThreads = latestThreads.some((t) => ACTIVE_THREAD_STATUSES.has(t.status));
+        const hasPendingPlan = this.deps.repo
+          .listMessagesBySession(sessionId)
+          .some((m) => m.type === 'PLAN_APPROVAL_CARD' && m.planPayload?.status === 'PENDING');
+
+        if (hasActiveThreads) {
+          this.recomputeSessionCompletion(sessionId);
+        } else if (hasPendingPlan) {
+          const awaiting = this.deps.repo.updateSession(sessionId, {
+            planStatus: 'AWAITING_PLAN_APPROVAL',
+          });
+          if (awaiting) this.emit({ type: 'SESSION_UPDATED', session: awaiting });
+        } else {
+          const completedSession = this.deps.repo.updateSession(sessionId, {
+            planStatus: 'COMPLETED',
+            progress: 100,
+          });
+          if (completedSession) {
+            this.emit({ type: 'SESSION_UPDATED', session: completedSession });
+          }
+        }
+        this.broadcastAgentsUpdated(sessionId);
+        return;
+      }
+
+      // 主控直复未产生有效回答，复用同一占位消息转入方案规划
+      const reusedPlanMsg = this.deps.repo.updateMessage(streamPlaceholder.id, {
+        type: 'SUPERVISOR_PLAN',
+        content: '正在深度思考并编排技术执行方案...',
+      });
+      if (reusedPlanMsg) {
+        this.emit({
+          type: 'MESSAGE_UPDATED',
+          message: { ...reusedPlanMsg, streaming: true },
+        });
+      }
+      fallbackPlanMessageId = streamPlaceholder.id;
+    }
+
+    const effectivePrerequisites =
+      !parsed.disablePrerequisites &&
+      (finalAssessment.level !== 'low' || Boolean(matchedSkill) || Boolean(parsed.explicitSkillName))
+        ? this.listPrerequisiteSkills('supervisor', session.workspacePath).filter(
+            (s) => s.id !== matchedSkill?.id
+          )
+        : [];
 
     // 仅常规/复杂需求需要拆解时锁定主控旗舰模型；轻量问答保留低思考快速响应
     const supervisorRoute =
@@ -1043,32 +1484,91 @@ export class Orchestrator implements SupervisorToolHandlers {
     this.broadcastAgentsUpdated(sessionId);
 
     const memories = this.deps.repo.listMemoriesByWorkspace(session.workspacePath);
+    const willRunLivePlanner = !(
+      finalAssessment.level === 'low' &&
+      attachments.length === 0 &&
+      !matchedSkill
+    );
 
+    let activePlanMsgId = fallbackPlanMessageId;
+    if (!activePlanMsgId && willRunLivePlanner) {
+      const supervisor = this.findAgentByIdOrName(supervisorId, supervisorId);
+      const planStreamMsg = this.deps.repo.addMessage({
+        sessionId,
+        senderId: supervisorId,
+        senderName: supervisor?.displayName ?? supervisorId,
+        type: 'SUPERVISOR_PLAN',
+        content: '正在深度思考并编排技术执行方案...',
+        attachments: [],
+      });
+      this.emit({
+        type: 'MESSAGE_ADDED',
+        message: { ...planStreamMsg, streaming: true },
+      });
+      activePlanMsgId = planStreamMsg.id;
+      this.emitSupervisorTerminal(
+        sessionId,
+        `\x1b[36m[AgentOffice 主控]\x1b[0m ${supervisor?.displayName ?? supervisorId} 正在规划技术执行方案...\r\n\r\n`,
+        true
+      );
+    }
+
+    let rawPlanAccum = '';
+    let lastPlanPreview = '';
     const draft = await this.generateExecutionPlanDraft({
       session,
       supervisorId,
       userGoal: parsed.cleanContent,
       attachments,
       matchedSkill,
+      prerequisiteSkills: effectivePrerequisites,
+      sessionMemory,
       memories,
       availableAgents,
       feedbackHistory: [],
       assessment: finalAssessment,
       supervisorRoute,
       workerRoutePreview,
+      onTerminalChunk: (termChunk) => {
+        this.emitSupervisorTerminal(sessionId, termChunk);
+      },
+      onPlanChunk: (chunk) => {
+        if (!activePlanMsgId || !chunk) return;
+        rawPlanAccum += chunk;
+        const preview = extractPartialPlanMarkdown(rawPlanAccum);
+        if (preview && preview !== lastPlanPreview) {
+          const delta = preview.startsWith(lastPlanPreview)
+            ? preview.slice(lastPlanPreview.length)
+            : preview;
+          lastPlanPreview = preview;
+          this.emit({
+            type: 'MESSAGE_STREAM_DELTA',
+            sessionId,
+            messageId: activePlanMsgId,
+            delta,
+            content: preview,
+            timestamp: Date.now(),
+          });
+        }
+      },
     });
+    if (willRunLivePlanner) {
+      this.emitSupervisorTerminal(sessionId, '\r\n\x1b[32m[主控流式输出完成]\x1b[0m\r\n');
+    }
 
     const plan = await this.proposeExecutionPlan({
       sessionId,
       planMarkdown: draft.planMarkdown,
       proposedTasks: draft.proposedTasks,
       skillName: matchedSkill?.name,
+      prerequisiteSkills: effectivePrerequisites.map((s) => s.name),
       thinkingLevel: finalAssessment.level,
       thinkingMode: finalAssessment.mode,
       complexityScore: finalAssessment.score,
       thinkingReason: `${finalAssessment.label} (${finalAssessment.score}/100) · ${finalAssessment.reasons.join('；')}`,
       routingDecision: supervisorRoute,
       workerRoutePreview,
+      existingMessageId: activePlanMsgId,
     });
 
     // 若关闭两阶段方案确认，立即自动派发
@@ -1214,6 +1714,7 @@ export class Orchestrator implements SupervisorToolHandlers {
     const matchedSkill = await this.matchAndLoadSkill({
       taskDescription: `${firstUserMsg?.content ?? ''}\n${req.feedback}`,
       explicitSkillName: msg.planPayload.skillName,
+      workspacePath: session.workspacePath,
     });
     const memories = this.deps.repo.listMemoriesByWorkspace(session.workspacePath);
     const availableAgents = this.getAgents(session.supervisorAgentId);
@@ -1232,6 +1733,15 @@ export class Orchestrator implements SupervisorToolHandlers {
       mode: msg.planPayload.thinkingMode ?? 'auto',
     });
     this.sessionLastThinking.set(sessionId, revisedAssessment);
+
+    const prerequisitesDisabled = this.sessionPrerequisitesDisabled.get(sessionId) ?? false;
+    const revisedPrerequisites =
+      !prerequisitesDisabled &&
+      (revisedAssessment.level !== 'low' || Boolean(matchedSkill) || Boolean(msg.planPayload.skillName))
+        ? this.listPrerequisiteSkills('supervisor', session.workspacePath).filter(
+            (s) => s.id !== matchedSkill?.id
+          )
+        : [];
 
     const supervisorRoute =
       policy.enabled && policy.supervisorUseBestThinking && revisedAssessment.level !== 'low'
@@ -1259,24 +1769,80 @@ export class Orchestrator implements SupervisorToolHandlers {
       supervisorRoute?.modelId
     );
 
+    const revisedSessionMemory = this.buildSessionMemoryBlock(sessionId, 'supervisor', {
+      excludeMessageId: feedbackMsg.id,
+      currentQuery: `${firstUserMsg?.content ?? ''}\n${req.feedback}`,
+    });
+    const supervisor = this.findAgentByIdOrName(
+      session.supervisorAgentId,
+      session.supervisorAgentId
+    );
+    const revisePlaceholder = this.deps.repo.addMessage({
+      sessionId,
+      senderId: session.supervisorAgentId,
+      senderName: supervisor?.displayName ?? session.supervisorAgentId,
+      type: 'SUPERVISOR_PLAN',
+      content: '正在根据反馈重新思考并修订技术执行方案...',
+      attachments: [],
+    });
+    this.emit({
+      type: 'MESSAGE_ADDED',
+      message: { ...revisePlaceholder, streaming: true },
+    });
+    this.emitSupervisorTerminal(
+      sessionId,
+      `\x1b[36m[AgentOffice 主控]\x1b[0m ${supervisor?.displayName ?? session.supervisorAgentId} 正在修订方案...\r\n\r\n`,
+      true
+    );
+
+    let reviseRawAccum = '';
+    let reviseLastPreview = '';
     const revisedDraft = await this.generateExecutionPlanDraft({
       session,
       supervisorId: session.supervisorAgentId,
       userGoal: firstUserMsg?.content ?? req.feedback,
       attachments,
       matchedSkill,
+      prerequisiteSkills: revisedPrerequisites,
+      sessionMemory: revisedSessionMemory,
       memories,
       availableAgents,
       feedbackHistory,
       assessment: revisedAssessment,
       supervisorRoute,
       workerRoutePreview,
+      onTerminalChunk: (termChunk) => {
+        this.emitSupervisorTerminal(sessionId, termChunk);
+      },
+      onPlanChunk: (chunk) => {
+        if (!chunk) return;
+        reviseRawAccum += chunk;
+        const preview = extractPartialPlanMarkdown(reviseRawAccum);
+        if (preview && preview !== reviseLastPreview) {
+          const delta = preview.startsWith(reviseLastPreview)
+            ? preview.slice(reviseLastPreview.length)
+            : preview;
+          reviseLastPreview = preview;
+          this.emit({
+            type: 'MESSAGE_STREAM_DELTA',
+            sessionId,
+            messageId: revisePlaceholder.id,
+            delta,
+            content: preview,
+            timestamp: Date.now(),
+          });
+        }
+      },
     });
+    this.emitSupervisorTerminal(sessionId, '\r\n\x1b[32m[主控流式输出完成]\x1b[0m\r\n');
 
     const newPayload: PlanPayload = {
       planId: `plan_${randomUUID().slice(0, 8)}`,
       status: 'PENDING',
       skillName: matchedSkill?.name ?? msg.planPayload.skillName,
+      ...(revisedPrerequisites.length > 0
+        ? { prerequisiteSkills: revisedPrerequisites.map((s) => s.name) }
+        : {}),
       planMarkdown: revisedDraft.planMarkdown,
       proposedTasks: revisedDraft.proposedTasks,
       revisionCount: msg.planPayload.revisionCount + 1,
@@ -1290,21 +1856,18 @@ export class Orchestrator implements SupervisorToolHandlers {
     };
     this.planThinkingMap.set(newPayload.planId, revisedAssessment);
 
-    const supervisor = this.findAgentByIdOrName(
-      session.supervisorAgentId,
-      session.supervisorAgentId
-    );
-    const nextCard = this.deps.repo.addMessage({
-      sessionId,
-      senderId: session.supervisorAgentId,
-      senderName: supervisor?.displayName ?? session.supervisorAgentId,
+    const nextCard = this.deps.repo.updateMessage(revisePlaceholder.id, {
       type: 'PLAN_APPROVAL_CARD',
       content: revisedDraft.planMarkdown,
-      attachments: [],
       skillUsed: newPayload.skillName,
       planPayload: newPayload,
     });
-    this.emit({ type: 'MESSAGE_ADDED', message: nextCard });
+    if (nextCard) {
+      this.emit({
+        type: 'MESSAGE_UPDATED',
+        message: { ...nextCard, streaming: false },
+      });
+    }
 
     const awaitingSession = this.deps.repo.updateSession(sessionId, {
       planStatus: 'AWAITING_PLAN_APPROVAL',
@@ -1385,6 +1948,8 @@ export class Orchestrator implements SupervisorToolHandlers {
       threadIds: [],
       feedbackEmitted: false,
       startedAt: Date.now(),
+      streamTextByThread: new Map(),
+      lastStreamPersistAt: 0,
     });
 
     this.deps.scanner.setAgentRuntimeOverlay(session.supervisorAgentId, null);
@@ -1492,6 +2057,7 @@ export class Orchestrator implements SupervisorToolHandlers {
         runtime.paused = true;
         this.deps.ptyManager.pause(threadId);
         this.appendThreadLog(threadId, '\r\n[指挥官干预] 线程已暂停\r\n');
+        this.flushThreadLog(threadId);
       }
       return this.deps.repo.getThreadById(threadId) ?? thread;
     }
@@ -1517,6 +2083,7 @@ export class Orchestrator implements SupervisorToolHandlers {
         runtime.abortedByUser = true;
         runtime.abortController.abort();
         this.deps.ptyManager.kill(threadId);
+        this.flushThreadLog(threadId);
       }
       const updated = this.deps.repo.updateThread(threadId, {
         status: 'FAILED',
@@ -1600,6 +2167,7 @@ export class Orchestrator implements SupervisorToolHandlers {
       startedAt: Date.now(),
       exitCode: null,
       logBuffer: thread.logSnapshot || '',
+      assistantOutput: '',
     };
     this.activeThreads.set(threadId, runtime);
 
@@ -1661,6 +2229,7 @@ export class Orchestrator implements SupervisorToolHandlers {
       }
 
       // 3. 进入验收审查
+      this.flushThreadLog(threadId);
       const reviewingThread = this.deps.repo.updateThread(threadId, {
         status: 'REVIEWING',
         progress: 88,
@@ -1672,10 +2241,15 @@ export class Orchestrator implements SupervisorToolHandlers {
       }
 
       const receipt = await this.inspectAndVerify({ threadId });
+      const isDeliveryReworkOnly =
+        receipt.status === 'NEEDS_REWORK' &&
+        (runtime.exitCode ?? 0) === 0 &&
+        receipt.deliveryCheck?.passed === false;
 
-      // 4a. 三级成本路由运行时自动降级（免费失败 -> 便宜模型 -> 手工兜底模型）
+      // 4a. 三级成本路由运行时自动降级（免费失败 -> 便宜模型 -> 手工兜底模型；纯交付缺失走原路由返工）
       if (
         receipt.status !== 'PASSED' &&
+        !isDeliveryReworkOnly &&
         !runtime.abortedByUser &&
         activeRoute &&
         (activeRoute.stage === 'worker-free' || activeRoute.stage === 'worker-cheap') &&
@@ -1705,6 +2279,8 @@ export class Orchestrator implements SupervisorToolHandlers {
               threadId,
               `\r\n\x1b[33m[路由自动降级]\x1b[0m ${activeRoute.agentName}(${activeRoute.modelId}) 未通过（${receipt.summary}），立即切换至 ${nextRoute.agentName} (${nextRoute.modelId} · ${nextMeta.label})\r\n\r\n`
             );
+            this.flushThreadLog(threadId);
+            this.resetThreadStreamText(threadId);
 
             const nextRouteWithTrail: ModelRouteDecision = {
               ...nextRoute,
@@ -1756,7 +2332,9 @@ export class Orchestrator implements SupervisorToolHandlers {
       // 4b. 自动返工状态机 (最多 3 次)
       if (receipt.status === 'NEEDS_REWORK' && !runtime.abortedByUser) {
         const nextAttempt = thread.attempt + 1;
-        const reason = this.buildReworkReason(runtime.exitCode ?? 1, runtime.logBuffer);
+        const reason =
+          receipt.deliveryCheck?.reworkReason ||
+          this.buildReworkReason(runtime.exitCode ?? 1, runtime.logBuffer);
         const reworked = this.deps.repo.updateThread(threadId, {
           status: 'REWORKING',
           progress: 35,
@@ -1784,12 +2362,15 @@ export class Orchestrator implements SupervisorToolHandlers {
         if (runtime.worktreeCtx) {
           await this.deps.worktreeManager.cleanupWorktree(runtime.worktreeCtx);
         }
+        this.flushThreadLog(threadId);
+        this.resetThreadStreamText(threadId);
         this.activeThreads.delete(threadId);
         await this.runThreadLifecycle(threadId, agent, workspacePath, activeRoute, cascadeDepth);
         return;
       }
 
       // 5. 终态落盘（DONE / FAILED）
+      this.flushThreadLog(threadId);
       const finalStatus = receipt.status === 'PASSED' ? 'DONE' : 'FAILED';
       const finalThread = this.deps.repo.updateThread(threadId, {
         status: finalStatus,
@@ -1831,6 +2412,7 @@ export class Orchestrator implements SupervisorToolHandlers {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.appendThreadLog(threadId, `\r\n\x1b[31m[执行异常]\x1b[0m ${msg}\r\n`);
+      this.flushThreadLog(threadId);
       const failed = this.deps.repo.updateThread(threadId, {
         status: 'FAILED',
         latestLine: msg,
@@ -1841,6 +2423,7 @@ export class Orchestrator implements SupervisorToolHandlers {
       }
     } finally {
       this.activeThreads.delete(threadId);
+      this.lastThreadLogPersistAt.delete(threadId);
       try {
         this.deps.scanner.setAgentRuntimeOverlay(agent.id, null);
         this.recomputeSessionCompletion(thread.sessionId);
@@ -1876,56 +2459,260 @@ export class Orchestrator implements SupervisorToolHandlers {
     const failedCount = batchThreads.length - passedCount;
     const totalDurationSec = ((Date.now() - batch.startedAt) / 1000).toFixed(1);
 
-    const lines: string[] = [
-      failedCount === 0
-        ? `本轮工作任务已全部完成（${passedCount}/${batchThreads.length} 项落地，用时 ${totalDurationSec}s）：`
-        : `本轮工作任务已结束（${passedCount}/${batchThreads.length} 项完成，${failedCount} 项未通过，用时 ${totalDurationSec}s）：`,
-    ];
+    const resolveAnswer = (thr: ThreadNode): string => {
+      const fromReceipt = (thr.receipt?.outputExcerpt || '').trim();
+      if (fromReceipt) return fromReceipt;
+      return extractUnifiedAgentResponse({
+        agentId: thr.agentId,
+        rawLogs: thr.logSnapshot,
+        maxChars: 28000,
+      });
+    };
 
-    for (const thr of batchThreads) {
-      const dur = thr.receipt?.durationMs
-        ? `${(thr.receipt.durationMs / 1000).toFixed(1)}s`
-        : '--';
+    const lines: string[] = [];
+    const singleNonEditThread =
+      batchThreads.length === 1 &&
+      passedCount === 1 &&
+      (!batchThreads[0].receipt || batchThreads[0].receipt.filesChanged === 0);
 
-      if (thr.status === 'DONE') {
-        if (thr.receipt && thr.receipt.filesChanged > 0) {
-          const fileList = thr.receipt.files
-            .slice(0, 5)
-            .map((f) => `\`${f.path}\``)
-            .join('、');
-          const more =
-            thr.receipt.filesChanged > 5 ? ` 等 ${thr.receipt.filesChanged} 个文件` : '';
-          lines.push(
-            `- ✅ **${thr.agentName}** 已完成「${thr.title}」（${dur}）：更新 ${thr.receipt.filesChanged} 个文件（+${thr.receipt.additions} / -${thr.receipt.deletions}），涉及 ${fileList}${more}。`
-          );
-        } else {
-          const brief = extractNaturalBriefConclusion(thr.logSnapshot);
-          const summaryText = thr.receipt?.summary || '已完成任务执行';
-          lines.push(
-            `- ✅ **${thr.agentName}** 已完成「${thr.title}」（${dur}）：${summaryText}${
-              brief ? ` — ${brief}` : '。'
-            }`
-          );
-        }
+    if (singleNonEditThread) {
+      const thr = batchThreads[0];
+      const dur = thr.receipt?.durationMs ? `${(thr.receipt.durationMs / 1000).toFixed(1)}s` : '--';
+      const agentAnswer = resolveAnswer(thr);
+      const dc = thr.receipt?.deliveryCheck;
+      lines.push(`✅ **${thr.agentName}** 已完成「${thr.title}」（${dur}）：`);
+      if (dc && !dc.passed) {
+        lines.push('', `> ⚠️ **交付落地核验提醒**：${dc.summary}`);
+      }
+      if (agentAnswer) {
+        lines.push('', agentAnswer);
       } else {
-        const failReason = thr.receipt?.summary || thr.latestLine || '执行未通过';
-        lines.push(`- ❌ **${thr.agentName}**「${thr.title}」未能完成（${dur}）：${failReason}`);
+        lines.push('', thr.receipt?.summary || '已完成任务执行。');
+      }
+    } else {
+      lines.push(
+        failedCount === 0
+          ? `本轮工作任务已全部完成（${passedCount}/${batchThreads.length} 项落地，用时 ${totalDurationSec}s）：`
+          : `本轮工作任务已结束（${passedCount}/${batchThreads.length} 项完成，${failedCount} 项未通过，用时 ${totalDurationSec}s）：`
+      );
+
+      for (const thr of batchThreads) {
+        const dur = thr.receipt?.durationMs
+          ? `${(thr.receipt.durationMs / 1000).toFixed(1)}s`
+          : '--';
+
+        if (thr.status === 'DONE') {
+          const dc = thr.receipt?.deliveryCheck;
+          const dcWarn = dc && !dc.passed ? ` · ⚠️ 交付提醒：${dc.summary}` : '';
+          if (thr.receipt && thr.receipt.filesChanged > 0) {
+            const fileList = thr.receipt.files
+              .slice(0, 5)
+              .map((f) => `\`${f.path}\``)
+              .join('、');
+            const more =
+              thr.receipt.filesChanged > 5 ? ` 等 ${thr.receipt.filesChanged} 个文件` : '';
+            lines.push(
+              `- ✅ **${thr.agentName}** 已完成「${thr.title}」（${dur}）：更新 ${thr.receipt.filesChanged} 个文件（+${thr.receipt.additions} / -${thr.receipt.deletions}），涉及 ${fileList}${more} · ${thr.receipt.summary}${dcWarn}`
+            );
+          } else {
+            const summaryText = thr.receipt?.summary || '已完成任务执行';
+            lines.push(`- ✅ **${thr.agentName}** 已完成「${thr.title}」（${dur}）：${summaryText}${dcWarn}`);
+          }
+        } else {
+          const failReason = thr.receipt?.summary || thr.latestLine || '执行未通过';
+          lines.push(`- ❌ **${thr.agentName}**「${thr.title}」未能完成（${dur}）：${failReason}`);
+        }
+      }
+
+      for (const thr of batchThreads) {
+        const agentAnswer = resolveAnswer(thr);
+        if (!agentAnswer) continue;
+        lines.push('', '---', `#### 💬 ${thr.agentName} · 执行说明与回答`, '', agentAnswer);
       }
     }
 
-    lines.push('如需查看实时终端输出或本次具体代码工作树，可在右侧工作栏直接查看。');
-
     const primaryThread = batchThreads[0];
-    const feedbackMsg = this.deps.repo.addMessage({
-      sessionId,
-      senderId: supervisorId,
-      senderName: supervisor?.displayName ?? '执行汇报',
-      type: 'EXECUTION_FEEDBACK',
-      content: lines.join('\n'),
-      attachments: [],
-      linkedThreadId: primaryThread.id,
+    const finalContent = lines.join('\n');
+    if (batch.streamMessageId) {
+      const updatedFeedbackMsg = this.deps.repo.updateMessage(batch.streamMessageId, {
+        content: finalContent,
+        linkedThreadId: primaryThread.id,
+      });
+      if (updatedFeedbackMsg) {
+        this.emit({
+          type: 'MESSAGE_UPDATED',
+          message: { ...updatedFeedbackMsg, streaming: false },
+        });
+      }
+    } else {
+      const feedbackMsg = this.deps.repo.addMessage({
+        sessionId,
+        senderId: supervisorId,
+        senderName: supervisor?.displayName ?? '执行汇报',
+        type: 'EXECUTION_FEEDBACK',
+        content: finalContent,
+        attachments: [],
+        linkedThreadId: primaryThread.id,
+      });
+      this.emit({ type: 'MESSAGE_ADDED', message: feedbackMsg });
+    }
+    batch.streamTextByThread.clear();
+    this.pruneRuntimeCaches();
+    void this.maybeRefreshSessionRollingSummary(sessionId).catch(() => {
+      // 忽略后台滚动摘要失败
     });
-    this.emit({ type: 'MESSAGE_ADDED', message: feedbackMsg });
+  }
+
+  private pruneMapHead<K, V>(map: Map<K, V>, maxSize: number): void {
+    while (map.size > maxSize) {
+      const firstKey = map.keys().next().value;
+      if (firstKey === undefined) break;
+      map.delete(firstKey);
+    }
+  }
+
+  private pruneSetHead<T>(set: Set<T>, maxSize: number): void {
+    while (set.size > maxSize) {
+      const firstVal = set.values().next().value;
+      if (firstVal === undefined) break;
+      set.delete(firstVal);
+    }
+  }
+
+  /** 按 FIFO 淘汰历史运行期缓存，避免长期驻留导致 Node 堆内存增长 */
+  private pruneRuntimeCaches(): void {
+    while (this.runBatches.size > 30) {
+      const oldestRunId = this.runBatches.keys().next().value;
+      if (!oldestRunId) break;
+      const oldBatch = this.runBatches.get(oldestRunId);
+      oldBatch?.streamTextByThread.clear();
+      this.runBatches.delete(oldestRunId);
+    }
+    this.pruneMapHead(this.threadRunIdMap, 80);
+    this.pruneMapHead(this.threadThinkingMap, 80);
+    this.pruneMapHead(this.threadRouteMap, 80);
+    this.pruneMapHead(this.threadUsageMap, 80);
+    this.pruneMapHead(this.lastThreadLogPersistAt, 80);
+    this.pruneSetHead(this.directMentionThreadIds, 80);
+    this.pruneSetHead(this.approvedPlanIds, 40);
+    this.pruneMapHead(this.planThinkingMap, 40);
+    this.pruneMapHead(this.sessionLastGoal, 30);
+    this.pruneMapHead(this.sessionLastThinking, 30);
+    this.pruneMapHead(this.sessionPrerequisitesDisabled, 30);
+    this.pruneMapHead(this.sessionAttachmentsCache, 30);
+  }
+
+  /** 删除会话时同步释放其在编排引擎中的全部内存缓存 */
+  cleanupSessionState(sessionId: string): void {
+    this.sessionLastGoal.delete(sessionId);
+    this.sessionLastThinking.delete(sessionId);
+    this.sessionPrerequisitesDisabled.delete(sessionId);
+    this.sessionAttachmentsCache.delete(sessionId);
+    this.summarizingSessions.delete(sessionId);
+
+    for (const [runId, batch] of this.runBatches.entries()) {
+      if (batch.sessionId !== sessionId) continue;
+      for (const tid of batch.threadIds) {
+        this.threadRunIdMap.delete(tid);
+        this.threadThinkingMap.delete(tid);
+        this.threadRouteMap.delete(tid);
+        this.threadUsageMap.delete(tid);
+        this.directMentionThreadIds.delete(tid);
+        this.lastThreadLogPersistAt.delete(tid);
+      }
+      batch.streamTextByThread.clear();
+      this.runBatches.delete(runId);
+    }
+
+    for (const [tid, runtime] of this.activeThreads.entries()) {
+      if (runtime.sessionId === sessionId) {
+        runtime.abortController.abort();
+        this.activeThreads.delete(tid);
+        this.lastThreadLogPersistAt.delete(tid);
+      }
+    }
+  }
+
+  /** 向右侧实时终端发送皇冠主控的流式终端输出 */
+  private emitSupervisorTerminal(sessionId: string, data: string, reset = false): void {
+    if (!data && !reset) return;
+    this.emit({
+      type: 'PTY_DATA',
+      threadId: SUPERVISOR_STREAM_THREAD_ID,
+      sessionId,
+      data,
+      ...(reset ? { reset: true } : {}),
+      timestamp: Date.now(),
+    });
+  }
+
+  /** 重试/自动降级前重置该子线程的群聊流式片段缓存 */
+  private resetThreadStreamText(threadId: string): void {
+    const runId = this.threadRunIdMap.get(threadId);
+    if (!runId) return;
+    const batch = this.runBatches.get(runId);
+    if (!batch) return;
+    batch.streamTextByThread.delete(threadId);
+  }
+
+  /** 将任意子 Agent（API / CLI）的纯文本增量实时推送到主群聊汇报卡片 */
+  private pushRunStreamDelta(thread: ThreadNode, delta: string): void {
+    if (!delta) return;
+    const runId = this.threadRunIdMap.get(thread.id);
+    if (!runId) return;
+    const batch = this.runBatches.get(runId);
+    if (!batch || batch.feedbackEmitted) return;
+
+    const prevText = batch.streamTextByThread.get(thread.id) ?? '';
+    const nextText = prevText + delta;
+    batch.streamTextByThread.set(thread.id, nextText);
+
+    if (!batch.streamMessageId) {
+      const session = this.deps.repo.getSessionById(batch.sessionId);
+      const supervisorId = session?.supervisorAgentId ?? 'claude';
+      const supervisor = this.findAgentByIdOrName(supervisorId, supervisorId);
+      const placeholder = this.deps.repo.addMessage({
+        sessionId: batch.sessionId,
+        senderId: supervisorId,
+        senderName: supervisor?.displayName ?? '执行汇报',
+        type: 'EXECUTION_FEEDBACK',
+        content: '',
+        attachments: [],
+        linkedThreadId: batch.threadIds[0] ?? thread.id,
+      });
+      batch.streamMessageId = placeholder.id;
+      this.emit({
+        type: 'MESSAGE_ADDED',
+        message: { ...placeholder, streaming: true },
+      });
+    }
+
+    let fullContent = nextText;
+    if (batch.threadIds.length > 1) {
+      const sections: string[] = [];
+      for (const tid of batch.threadIds) {
+        const text = batch.streamTextByThread.get(tid);
+        if (!text || !text.trim()) continue;
+        const thr = this.deps.repo.getThreadById(tid);
+        sections.push(`#### 💬 ${thr?.agentName ?? tid} · 实时输出\n\n${text.trimEnd()}`);
+      }
+      fullContent = sections.join('\n\n---\n\n');
+    }
+
+    this.emit({
+      type: 'MESSAGE_STREAM_DELTA',
+      sessionId: batch.sessionId,
+      messageId: batch.streamMessageId,
+      delta,
+      content: fullContent,
+      timestamp: Date.now(),
+    });
+
+    const now = Date.now();
+    if (now - batch.lastStreamPersistAt >= 600) {
+      batch.lastStreamPersistAt = now;
+      this.deps.repo.updateMessage(batch.streamMessageId, { content: fullContent });
+    }
   }
 
   private async executeApiWorker(
@@ -1978,6 +2765,7 @@ export class Orchestrator implements SupervisorToolHandlers {
     let estCompletionTokens = 0;
     let lastStreamBroadcastAt = 0;
     let telemetryReconciled = false;
+    const apiThinkingFilter = new StreamingThinkingFilter();
 
     const prevThreadUsage = this.threadUsageMap.get(thread.id) ?? {
       usedTokens: 0,
@@ -1992,6 +2780,16 @@ export class Orchestrator implements SupervisorToolHandlers {
     this.broadcastAgentsUpdated(thread.sessionId);
 
     try {
+      this.recordWorkerDispatchTranscript({
+        thread,
+        workerAgent: agent,
+        modelId,
+        routeStage: routeDecision?.stage,
+        dispatchedPrompt: workerPromptText,
+        systemPrompt,
+        thinkingLevel,
+      });
+
       this.appendThreadLog(
         runtime.threadId,
         `\x1b[32m[API 推理]\x1b[0m 模型: ${modelId} (${provider.name})\r\n` +
@@ -2036,6 +2834,11 @@ export class Orchestrator implements SupervisorToolHandlers {
         },
         onChunk: (delta) => {
           this.appendThreadLog(runtime.threadId, delta.replace(/\n/g, '\r\n'));
+          const cleanDelta = apiThinkingFilter.feed(delta);
+          if (cleanDelta) {
+            runtime.assistantOutput = (runtime.assistantOutput + cleanDelta).slice(-32_000);
+            this.pushRunStreamDelta(thread, cleanDelta);
+          }
           const deltaTok =
             this.deps.quotaTracker?.recordStreamDeltaTokens(agent.id, delta, effectiveModelId) ??
             estimateTokenCount(delta);
@@ -2102,6 +2905,11 @@ export class Orchestrator implements SupervisorToolHandlers {
         },
       });
 
+      const flushedApiTail = apiThinkingFilter.flush();
+      if (flushedApiTail) {
+        runtime.assistantOutput = (runtime.assistantOutput + flushedApiTail).slice(-32_000);
+        this.pushRunStreamDelta(thread, flushedApiTail);
+      }
       this.appendThreadLog(runtime.threadId, `\r\n\r\n\x1b[32m[AgentOffice 执行完成]\x1b[0m\r\n`);
       return 0;
     } catch (err) {
@@ -2169,6 +2977,14 @@ export class Orchestrator implements SupervisorToolHandlers {
     const cliPrompt = this.buildWorkerPrompt(thread, thinkingLevel);
     const cliEffectiveModel =
       modelOverride ?? agent.quota?.modelId ?? agent.modelId ?? undefined;
+    this.recordWorkerDispatchTranscript({
+      thread,
+      workerAgent: agent,
+      modelId: cliEffectiveModel ?? 'default-model',
+      routeStage: routeDecision?.stage,
+      dispatchedPrompt: cliPrompt,
+      thinkingLevel,
+    });
     const cliPromptTokens =
       this.deps.quotaTracker?.recordPromptTokens(agent.id, cliPrompt, cliEffectiveModel) ??
       estimateTokenCount(cliPrompt);
@@ -2196,37 +3012,171 @@ export class Orchestrator implements SupervisorToolHandlers {
         ? `--effort ${thinkingLevel}${modelOverride ? ` --model ${modelOverride}` : ''}`
         : agent.id === 'codex'
           ? `-c model_reasoning_effort=${thinkingLevel}${modelOverride ? ` -m ${modelOverride}` : ''}`
-          : modelOverride
-            ? `-m ${modelOverride}`
-            : '';
+          : agent.id === 'antigravity'
+            ? `--effort ${thinkingLevel} --output-format stream-json${modelOverride ? ` --model ${modelOverride}` : ''}`
+            : agent.id === 'grok'
+              ? `--output-format streaming-json${modelOverride ? ` -m ${modelOverride}` : ''}`
+              : modelOverride
+                ? `-m ${modelOverride}`
+                : '';
 
     this.appendThreadLog(
       runtime.threadId,
       `\x1b[36m[思考调度]\x1b[0m ${thinkingMeta.label} (${thinkingLevel.toUpperCase()})${
         assessment ? ` · 评分 ${assessment.score}/100 · ${assessment.reasons.join('；')}` : ''
       }\r\n` +
-        `\x1b[90m$ ${agent.executablePath} ${effortFlagPreview ? `${effortFlagPreview} ` : ''}${args.slice(0, 2).join(' ')} ...\x1b[0m\r\n`
+        `\x1b[90m$ ${path.basename(agent.executablePath)} ${effortFlagPreview ? `${effortFlagPreview} ` : ''}<prompt (${cliPrompt.length} chars)>\x1b[0m\r\n`
+    );
+
+    const opencodeParser = agent.id === 'opencode' ? new OpenCodeJsonStreamParser() : null;
+    const claudeParser = agent.id === 'claude' ? new ClaudeStreamJsonParser() : null;
+    const codexParser = agent.id === 'codex' ? new CodexLiveStreamParser() : null;
+    const genericStreamJsonParser =
+      agent.id === 'antigravity' || agent.id === 'grok' ? new GenericStreamJsonParser() : null;
+    const genericThinkingFilter =
+      !opencodeParser && !claudeParser && !codexParser && !genericStreamJsonParser
+        ? new StreamingThinkingFilter()
+        : null;
+    let genericLineBuffer = '';
+    let cliEstCompletion = 0;
+
+    const finalizeCliOutputs = () => {
+      if (opencodeParser) {
+        const flushed = opencodeParser.flush();
+        if (flushed.terminalText) {
+          this.appendThreadLog(runtime.threadId, flushed.terminalText);
+        }
+        if (flushed.assistantDelta) {
+          this.pushRunStreamDelta(thread, flushed.assistantDelta);
+        }
+        const finalText = opencodeParser.getFinalAssistantText();
+        if (finalText) {
+          runtime.assistantOutput = finalText.slice(-32_000);
+        }
+        const agg = opencodeParser.getAggregatedTokens();
+        if (agg) {
+          this.deps.quotaTracker?.reconcileApiTelemetry(
+            agent.id,
+            cliEffectiveModel ?? agent.modelId ?? 'opencode-default',
+            {
+              promptTokens: agg.inputTokens,
+              completionTokens: agg.outputTokens,
+              totalTokens: agg.totalTokens,
+            },
+            cliPromptTokens,
+            cliEstCompletion
+          );
+          this.broadcastAgentsUpdated(thread.sessionId);
+        }
+      } else if (claudeParser) {
+        const flushed = claudeParser.flush();
+        if (flushed.terminalText) {
+          this.appendThreadLog(runtime.threadId, flushed.terminalText);
+        }
+        if (flushed.assistantDelta) {
+          this.pushRunStreamDelta(thread, flushed.assistantDelta);
+        }
+        const finalText = claudeParser.getFinalAssistantText();
+        if (finalText) {
+          runtime.assistantOutput = finalText.slice(-32_000);
+        }
+        const agg = claudeParser.getAggregatedTokens();
+        if (agg) {
+          this.deps.quotaTracker?.reconcileApiTelemetry(
+            agent.id,
+            cliEffectiveModel ?? agent.modelId ?? 'claude-default',
+            {
+              promptTokens: agg.inputTokens,
+              completionTokens: agg.outputTokens,
+              totalTokens: agg.totalTokens,
+            },
+            cliPromptTokens,
+            cliEstCompletion
+          );
+          this.broadcastAgentsUpdated(thread.sessionId);
+        }
+      } else if (codexParser) {
+        const flushed = codexParser.flush();
+        if (flushed.assistantDelta) {
+          this.pushRunStreamDelta(thread, flushed.assistantDelta);
+        }
+        if (!runtime.assistantOutput) {
+          const finalText = codexParser.getFinalAssistantText();
+          if (finalText) {
+            runtime.assistantOutput = finalText.slice(-32_000);
+          }
+        }
+      } else if (genericStreamJsonParser) {
+        const flushed = genericStreamJsonParser.flush();
+        if (flushed.terminalText) {
+          this.appendThreadLog(runtime.threadId, flushed.terminalText);
+        }
+        if (flushed.assistantDelta) {
+          this.pushRunStreamDelta(thread, flushed.assistantDelta);
+        }
+        const finalText = genericStreamJsonParser.getFinalAssistantText();
+        if (finalText) {
+          runtime.assistantOutput = finalText.slice(-32_000);
+        }
+        const agg = genericStreamJsonParser.getAggregatedTokens();
+        if (agg) {
+          this.deps.quotaTracker?.reconcileApiTelemetry(
+            agent.id,
+            cliEffectiveModel ?? agent.modelId ?? `${agent.id}-default`,
+            {
+              promptTokens: agg.inputTokens,
+              completionTokens: agg.outputTokens,
+              totalTokens: agg.totalTokens,
+            },
+            cliPromptTokens,
+            cliEstCompletion
+          );
+          this.broadcastAgentsUpdated(thread.sessionId);
+        }
+      } else if (genericThinkingFilter) {
+        const tail = genericLineBuffer;
+        genericLineBuffer = '';
+        const cleanedTail = tail.trim();
+        const piece = cleanedTail && !cleanedTail.startsWith('[') ? `${cleanedTail}` : '';
+        const rest = `${piece}${genericThinkingFilter.flush()}`;
+        if (rest.trim()) {
+          runtime.assistantOutput = (runtime.assistantOutput + rest).slice(-32_000);
+          this.pushRunStreamDelta(thread, rest);
+        }
+      }
+      this.flushThreadLog(runtime.threadId);
+    };
+
+    const workerTimeoutSec = Math.max(
+      0,
+      this.deps.repo.getModelRoutingPolicy().workerTimeoutSeconds ?? 600
     );
 
     return new Promise<number>((resolve) => {
       let settled = false;
       let lastQuotaBroadcastAt = 0;
-      const timeoutTimer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        this.appendThreadLog(
-          runtime.threadId,
-          `\r\n\x1b[33m[超时保护]\x1b[0m 子 CLI 执行超过 90 秒，安全收尾当前输出。\r\n`
-        );
-        this.deps.ptyManager.kill(runtime.threadId);
-        resolve(0);
-      }, 90_000);
+      let lastProgressPersistAt = 0;
+      const timeoutTimer: ReturnType<typeof setTimeout> | null =
+        workerTimeoutSec > 0
+          ? setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              this.appendThreadLog(
+                runtime.threadId,
+                `\r\n\x1b[33m[超时保护]\x1b[0m 子 CLI 执行超过 ${workerTimeoutSec} 秒，安全收尾当前输出。\r\n`
+              );
+              this.deps.ptyManager.kill(runtime.threadId);
+              finalizeCliOutputs();
+              resolve(0);
+            }, workerTimeoutSec * 1000)
+          : null;
 
       const onAbort = () => {
         if (settled) return;
         settled = true;
-        clearTimeout(timeoutTimer);
+        if (timeoutTimer) clearTimeout(timeoutTimer);
         this.deps.ptyManager.kill(runtime.threadId);
+        finalizeCliOutputs();
         resolve(1);
       };
       runtime.abortController.signal.addEventListener('abort', onAbort, { once: true });
@@ -2244,48 +3194,116 @@ export class Orchestrator implements SupervisorToolHandlers {
             AGENT_OFFICE_ROLE: 'worker',
           },
           onData: (chunk) => {
-            this.appendThreadLog(runtime.threadId, chunk);
-            const quotaChanged = this.deps.quotaTracker?.ingestPtyChunk(agent.id, chunk) ?? false;
-            const outDelta = estimateTokenCount(chunk);
-            if (outDelta > 0) {
-              const curUsage = this.threadUsageMap.get(thread.id) ?? {
-                usedTokens: 0,
-                promptTokens: 0,
-                completionTokens: 0,
-              };
-              this.threadUsageMap.set(thread.id, {
-                promptTokens: curUsage.promptTokens,
-                completionTokens: curUsage.completionTokens + outDelta,
-                usedTokens: curUsage.usedTokens + outDelta,
-              });
-            }
-            if (quotaChanged) {
-              const now = Date.now();
-              if (now - lastQuotaBroadcastAt >= 600) {
-                lastQuotaBroadcastAt = now;
-                this.broadcastAgentsUpdated(thread.sessionId);
-              }
-            }
-            try {
-              const current = this.deps.repo.getThreadById(runtime.threadId);
-              if (current && current.status === 'RUNNING') {
-                const nextProgress = Math.min(82, current.progress + 3);
-                const updated = this.deps.repo.updateThread(runtime.threadId, {
-                  progress: nextProgress,
-                });
-                if (updated) {
-                  this.emit({ type: 'THREAD_UPDATED', thread: updated });
+            let quotaChanged = false;
+            const structuredParser = opencodeParser ?? claudeParser ?? genericStreamJsonParser;
+            if (structuredParser) {
+              const parsed = structuredParser.feed(chunk);
+              if (parsed.terminalText) {
+                this.appendThreadLog(runtime.threadId, parsed.terminalText);
+                const estOut =
+                  this.deps.quotaTracker?.recordStreamDeltaTokens(
+                    agent.id,
+                    parsed.terminalText,
+                    cliEffectiveModel
+                  ) ?? 0;
+                if (estOut > 0) {
+                  cliEstCompletion += estOut;
+                  quotaChanged = true;
                 }
               }
-            } catch {
-              // 忽略内核关闭后残留流触发的数据库关闭异常
+              if (parsed.assistantDelta) {
+                this.pushRunStreamDelta(thread, parsed.assistantDelta);
+              }
+              if (parsed.tokens?.outputTokens) {
+                const curUsage = this.threadUsageMap.get(thread.id) ?? {
+                  usedTokens: 0,
+                  promptTokens: 0,
+                  completionTokens: 0,
+                };
+                const outTok = parsed.tokens.outputTokens;
+                this.threadUsageMap.set(thread.id, {
+                  promptTokens: parsed.tokens.inputTokens ?? curUsage.promptTokens,
+                  completionTokens: outTok,
+                  usedTokens: parsed.tokens.totalTokens ?? curUsage.promptTokens + outTok,
+                });
+                quotaChanged = true;
+              }
+            } else {
+              this.appendThreadLog(runtime.threadId, chunk);
+              if (codexParser) {
+                const parsedCodex = codexParser.feed(chunk);
+                if (parsedCodex.assistantDelta) {
+                  this.pushRunStreamDelta(thread, parsedCodex.assistantDelta);
+                }
+              } else if (genericThinkingFilter) {
+                const cleanChunk = stripAnsiAndControl(chunk);
+                genericLineBuffer += cleanChunk;
+                const lines = genericLineBuffer.split('\n');
+                genericLineBuffer = lines.pop() ?? '';
+                const kept: string[] = [];
+                for (const rawLine of lines) {
+                  const t = rawLine.trim();
+                  if (
+                    t.startsWith('[AgentOffice]') ||
+                    t.startsWith('[思考调度]') ||
+                    t.startsWith('[成本路由]') ||
+                    t.startsWith('$ ')
+                  ) {
+                    continue;
+                  }
+                  const filtered = genericThinkingFilter.feed(`${rawLine}\n`);
+                  if (filtered) kept.push(filtered);
+                }
+                const delta = kept.join('');
+                if (delta) {
+                  runtime.assistantOutput = (runtime.assistantOutput + delta).slice(-32_000);
+                  this.pushRunStreamDelta(thread, delta);
+                }
+              }
+              quotaChanged = this.deps.quotaTracker?.ingestPtyChunk(agent.id, chunk) ?? false;
+              const outDelta = estimateTokenCount(chunk);
+              if (outDelta > 0) {
+                const curUsage = this.threadUsageMap.get(thread.id) ?? {
+                  usedTokens: 0,
+                  promptTokens: 0,
+                  completionTokens: 0,
+                };
+                this.threadUsageMap.set(thread.id, {
+                  promptTokens: curUsage.promptTokens,
+                  completionTokens: curUsage.completionTokens + outDelta,
+                  usedTokens: curUsage.usedTokens + outDelta,
+                });
+              }
+            }
+            const now = Date.now();
+            if (quotaChanged && now - lastQuotaBroadcastAt >= 600) {
+              lastQuotaBroadcastAt = now;
+              this.broadcastAgentsUpdated(thread.sessionId);
+            }
+            if (now - lastProgressPersistAt >= 500) {
+              lastProgressPersistAt = now;
+              try {
+                const current = this.deps.repo.getThreadById(runtime.threadId);
+                if (current && current.status === 'RUNNING') {
+                  const nextProgress = Math.min(82, current.progress + 3);
+                  const updated = this.deps.repo.updateThread(runtime.threadId, {
+                    progress: nextProgress,
+                  });
+                  if (updated) {
+                    this.emit({ type: 'THREAD_UPDATED', thread: updated });
+                  }
+                }
+              } catch {
+                // 忽略内核关闭后残留流触发的数据库关闭异常
+              }
             }
           },
           onExit: (code) => {
             if (settled) return;
             settled = true;
-            clearTimeout(timeoutTimer);
+            if (timeoutTimer) clearTimeout(timeoutTimer);
             runtime.abortController.signal.removeEventListener('abort', onAbort);
+            finalizeCliOutputs();
             this.appendThreadLog(
               runtime.threadId,
               `\r\n\x1b[90m[进程退出 code=${code}]\x1b[0m\r\n`
@@ -2297,7 +3315,8 @@ export class Orchestrator implements SupervisorToolHandlers {
         .catch((err) => {
           if (settled) return;
           settled = true;
-          clearTimeout(timeoutTimer);
+          if (timeoutTimer) clearTimeout(timeoutTimer);
+          finalizeCliOutputs();
           const msg = err instanceof Error ? err.message : String(err);
           this.appendThreadLog(runtime.threadId, `\r\n\x1b[31m[启动失败]\x1b[0m ${msg}\r\n`);
           resolve(1);
@@ -2313,8 +3332,46 @@ export class Orchestrator implements SupervisorToolHandlers {
         : thinkingLevel === 'low'
           ? '[推理模式: 快速响应] 请直接切入主题并给出精炼准确的结果或最小必要修改。'
           : '';
+    const policy = this.deps.repo.getModelRoutingPolicy();
+    const dispatchPreface =
+      thinkingLevel !== 'low' && !thread.executionSpec.includes('[主控管理者派单指示]')
+        ? policy.workerDispatchPreface?.trim() || DEFAULT_WORKER_DISPATCH_PREFACE
+        : '';
+    const session = this.deps.repo.getSessionById(thread.sessionId);
+    const prerequisitesDisabled = this.sessionPrerequisitesDisabled.get(thread.sessionId) ?? false;
+    const prerequisiteSkills =
+      thinkingLevel !== 'low' &&
+      !prerequisitesDisabled &&
+      !thread.executionSpec.includes('[前置工程纪律:')
+        ? this.listPrerequisiteSkills('worker', session?.workspacePath)
+        : [];
+    const prerequisiteHint =
+      prerequisiteSkills.length > 0 ? buildWorkerPrerequisiteHint(prerequisiteSkills) : '';
+    const hasMemoryAlready =
+      thread.executionSpec.includes('[当前会话任务台账]') ||
+      thread.executionSpec.includes('[最近对话记忆');
+    const sessionMemory = !hasMemoryAlready
+      ? this.buildSessionMemoryBlock(thread.sessionId, 'worker', {
+          excludeThreadId: thread.id,
+          currentQuery: `${thread.title}\n${thread.executionSpec.slice(0, 300)}`,
+        })
+      : '';
+    const noExtraDocRule =
+      '重要：不要把本次回答、思考过程或总结记录单独写成工作区文档文件（如 SUMMARY.md、REPORT.md）；但若用户明确要求制作网页、HTML、SVG、脚本或具体交付文件，请在当前工作区创建保存该成品文件，并在回复正文中完整输出可渲染代码块与文件落地路径。';
+    const expectedDeliverables = inferExpectedDeliverables({
+      title: thread.title,
+      executionSpec: thread.executionSpec,
+      userGoal: this.sessionLastGoal.get(thread.sessionId),
+      targetFiles: thread.targetFiles,
+    });
+    const deliveryHint = buildDeliveryRequirementHint(expectedDeliverables);
     const parts = [
       thinkingHint,
+      dispatchPreface,
+      noExtraDocRule,
+      deliveryHint,
+      prerequisiteHint,
+      sessionMemory,
       `任务标题: ${thread.title}`,
       thread.targetFiles.length > 0 ? `目标文件: ${thread.targetFiles.join(', ')}` : '',
       thread.reworkReason ? `上次返工纠偏要求: ${thread.reworkReason}` : '',
@@ -2327,8 +3384,34 @@ export class Orchestrator implements SupervisorToolHandlers {
   private appendThreadLog(threadId: string, chunk: string): void {
     const runtime = this.activeThreads.get(threadId);
     if (runtime) {
-      runtime.logBuffer = (runtime.logBuffer + chunk).slice(-120_000);
+      runtime.logBuffer = (runtime.logBuffer + chunk).slice(-40_000);
     }
+
+    let sessionId = runtime?.sessionId;
+    if (!sessionId) {
+      try {
+        sessionId = this.deps.repo.getThreadById(threadId)?.sessionId;
+      } catch {
+        sessionId = undefined;
+      }
+    }
+
+    if (sessionId) {
+      this.emit({
+        type: 'PTY_DATA',
+        threadId,
+        sessionId,
+        data: chunk,
+        timestamp: Date.now(),
+      });
+    }
+
+    const now = Date.now();
+    const lastPersist = this.lastThreadLogPersistAt.get(threadId) ?? 0;
+    if (now - lastPersist < 250) {
+      return;
+    }
+    this.lastThreadLogPersistAt.set(threadId, now);
 
     const stripped = chunk
       .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
@@ -2342,19 +3425,34 @@ export class Orchestrator implements SupervisorToolHandlers {
       if (thread) {
         this.deps.repo.updateThread(threadId, {
           latestLine: latestLine ? latestLine.slice(0, 140) : thread.latestLine,
-          logSnapshot: runtime?.logBuffer ?? (thread.logSnapshot + chunk).slice(-120_000),
-        });
-
-        this.emit({
-          type: 'PTY_DATA',
-          threadId,
-          sessionId: thread.sessionId,
-          data: chunk,
-          timestamp: Date.now(),
+          logSnapshot: runtime?.logBuffer ?? (thread.logSnapshot + chunk).slice(-40_000),
         });
       }
     } catch {
       // 忽略服务关闭后残留子进程输出的日志写库异常
+    }
+  }
+
+  private flushThreadLog(threadId: string): void {
+    const runtime = this.activeThreads.get(threadId);
+    if (!runtime) return;
+    this.lastThreadLogPersistAt.set(threadId, Date.now());
+    const stripped = runtime.logBuffer
+      .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const latestLine = stripped[stripped.length - 1];
+    try {
+      const thread = this.deps.repo.getThreadById(threadId);
+      if (thread) {
+        this.deps.repo.updateThread(threadId, {
+          latestLine: latestLine ? latestLine.slice(0, 140) : thread.latestLine,
+          logSnapshot: runtime.logBuffer,
+        });
+      }
+    } catch {
+      // 忽略写库异常
     }
   }
 
@@ -2392,11 +3490,178 @@ export class Orchestrator implements SupervisorToolHandlers {
     }
 
     if (allFinished) {
-      this.distillProjectMemory(session.workspacePath, threads);
+      void this.distillProjectMemory(
+        session.id,
+        session.workspacePath,
+        session.supervisorAgentId,
+        threads
+      ).catch(() => {
+        // 忽略后台记忆提炼异常
+      });
     }
   }
 
-  private distillProjectMemory(workspacePath: string, threads: ThreadNode[]): void {
+  /** 使用当前皇冠主控执行快速无状态摘要/提炼推理（API 或本地 CLI） */
+  private async runFastSupervisorInference(params: {
+    sessionId: string;
+    workspacePath: string;
+    supervisorId: string;
+    systemPrompt: string;
+    userPrompt: string;
+  }): Promise<string | null> {
+    const supervisor = this.findAgentByIdOrName(params.supervisorId, params.supervisorId);
+    if (supervisor?.kind === 'api') {
+      const customAgent = this.deps.repo.getCustomAgentById(supervisor.id);
+      const providerId = customAgent?.providerId ?? supervisor.providerId;
+      const provider = providerId ? this.deps.repo.getProviderRawById(providerId) : null;
+      if (provider && provider.apiKey) {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 15_000);
+          const modelId =
+            customAgent?.modelId ?? supervisor.modelId ?? provider.selectedModel ?? 'gpt-4o';
+          const estPrompt =
+            this.deps.quotaTracker?.recordPromptTokens(
+              supervisor.id,
+              `${params.systemPrompt}\n${params.userPrompt}`,
+              modelId
+            ) ?? estimateTokenCount(`${params.systemPrompt}\n${params.userPrompt}`);
+          const reply = await this.deps.providerRouter.generateResponse({
+            provider,
+            modelId,
+            thinkingLevel: 'low',
+            systemPrompt: params.systemPrompt,
+            userPrompt: params.userPrompt,
+            attachments: [],
+            abortSignal: controller.signal,
+            onTelemetry: (telemetry) => {
+              this.deps.quotaTracker?.reconcileApiTelemetry(
+                supervisor.id,
+                modelId,
+                telemetry,
+                estPrompt,
+                0
+              );
+              this.broadcastAgentsUpdated(params.sessionId);
+            },
+          });
+          clearTimeout(timer);
+          const cleaned = stripModelThinkingTags(reply);
+          return cleaned || null;
+        } catch {
+          return null;
+        }
+      }
+    }
+
+    if (supervisor?.kind === 'cli' && supervisor.installed && supervisor.executablePath) {
+      const combined = `${params.systemPrompt}\n\n${params.userPrompt}`;
+      const cliOut = await this.tryRunCliPlanner(
+        supervisor,
+        combined,
+        params.workspacePath,
+        'low',
+        undefined,
+        params.sessionId
+      );
+      if (cliOut) {
+        return (
+          extractUnifiedAgentResponse({
+            agentId: supervisor.id,
+            rawLogs: cliOut,
+            maxChars: 1200,
+          }) || null
+        );
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * 长对话滚动摘要：当会话超出最近 10 轮保留窗口达到阈值时，把早期对话压缩为前情提要持久化进 sessions 表
+   */
+  private async maybeRefreshSessionRollingSummary(sessionId: string): Promise<void> {
+    if (this.summarizingSessions.has(sessionId)) return;
+    const session = this.deps.repo.getSessionById(sessionId);
+    if (!session) return;
+
+    const allMessages = this.deps.repo.listMessagesBySession(sessionId);
+    const relevant = getRelevantConversationMessages(allMessages);
+    const KEEP_RECENT = 10;
+    if (relevant.length <= KEEP_RECENT) return;
+
+    const overflowCount = relevant.length - KEEP_RECENT;
+    const prevSummarizedCount = session.summarizedCount ?? 0;
+    if (overflowCount - prevSummarizedCount < 4) return;
+
+    const newlyOverflowed = relevant.slice(prevSummarizedCount, overflowCount);
+    if (newlyOverflowed.length === 0) return;
+
+    this.summarizingSessions.add(sessionId);
+    try {
+      // 1. 先立即生成确定性保底摘要并落盘，确保后续轮次零延迟可用
+      const deterministicSummary = buildDeterministicRollingSummary({
+        previousSummary: session.rollingSummary,
+        olderMessages: newlyOverflowed,
+        maxChars: 900,
+      });
+      if (deterministicSummary) {
+        const baselineUpdated = this.deps.repo.updateSession(sessionId, {
+          rollingSummary: deterministicSummary,
+          summarizedCount: overflowCount,
+        });
+        if (baselineUpdated) {
+          this.emit({ type: 'SESSION_UPDATED', session: baselineUpdated });
+        }
+      }
+
+      // 2. 尝试调用主控模型将前情提要进一步语义浓缩为 ≤500 字中文要点
+      const overflowLines = buildDeterministicRollingSummary({
+        previousSummary: undefined,
+        olderMessages: newlyOverflowed,
+        maxChars: 1200,
+      });
+      if (!overflowLines) return;
+
+      const aiSummary = await this.runFastSupervisorInference({
+        sessionId,
+        workspacePath: session.workspacePath,
+        supervisorId: session.supervisorAgentId,
+        systemPrompt:
+          '你是会话记忆压缩助手。请把已有前情摘要与新增早期对话合并浓缩为不超过 450 字的中文项目前情提要，保留：核心目标、已定架构/规范、改动的关键文件、尚未解决或失败的事项。只输出提要列表，不要寒暄。',
+        userPrompt: [
+          session.rollingSummary ? `[已有前情摘要]\n${session.rollingSummary}` : '',
+          `[新增早期对话]\n${overflowLines}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+      });
+
+      if (aiSummary && aiSummary.length >= 12) {
+        const refined = aiSummary.slice(0, 900).trim();
+        const refinedUpdated = this.deps.repo.updateSession(sessionId, {
+          rollingSummary: refined,
+          summarizedCount: overflowCount,
+        });
+        if (refinedUpdated) {
+          this.emit({ type: 'SESSION_UPDATED', session: refinedUpdated });
+        }
+      }
+    } finally {
+      this.summarizingSessions.delete(sessionId);
+    }
+  }
+
+  /**
+   * 提炼高质量跨会话长期记忆（优先由主控提取架构决策/偏好/避坑经验，不可用时使用高信息密度结构化降级）
+   */
+  private async distillProjectMemory(
+    sessionId: string,
+    workspacePath: string,
+    supervisorId: string,
+    threads: ThreadNode[]
+  ): Promise<void> {
     const passed = threads.filter((t) => t.status === 'DONE');
     if (passed.length === 0) return;
 
@@ -2409,11 +3674,72 @@ export class Orchestrator implements SupervisorToolHandlers {
       )
     ).slice(0, 6);
 
-    const taskTitles = passed.map((t) => t.title).slice(0, 3).join('、');
-    const fileNote = changedFiles.length > 0 ? `，涉及核心文件：${changedFiles.join(', ')}` : '';
-    const summary = `已完成「${taskTitles}」${fileNote}；遵循单向 MCP 指挥棒与 Worktree 隔离验收流程。`;
+    const excerpts = passed
+      .map((t) => {
+        const ex = (t.receipt?.outputExcerpt || '').trim();
+        return ex ? `「${t.title}」结论：${ex.slice(0, 260)}` : `「${t.title}」：${t.receipt?.summary || '已完成'}`;
+      })
+      .join('\n');
 
-    const memory: ProjectMemory = this.deps.repo.addMemory(workspacePath, summary);
+    const userGoal = this.sessionLastGoal.get(sessionId) || passed[0]?.title || '';
+    const hasSubstantiveOutcome =
+      changedFiles.length > 0 || passed.some((t) => (t.receipt?.outputExcerpt || '').trim().length >= 30);
+    if (!hasSubstantiveOutcome) return;
+
+    let category: ProjectMemoryCategory = changedFiles.length > 0 ? 'architecture' : 'experience';
+    let distilledSummary = '';
+
+    const aiRaw = await this.runFastSupervisorInference({
+      sessionId,
+      workspacePath,
+      supervisorId,
+      systemPrompt:
+        '你是项目长期记忆提炼器。请从本轮已完成任务中提炼 1 条值得跨会话复用的关键工程决策、用户偏好或避坑经验。严格输出 JSON：{"category":"architecture|pitfall|preference|experience","summary":"不超过120字的中文总结"}，不要输出多余内容。',
+      userPrompt: [
+        userGoal ? `用户目标：${userGoal}` : '',
+        changedFiles.length > 0 ? `涉及文件：${changedFiles.join(', ')}` : '',
+        `任务结果摘录：\n${excerpts}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+    });
+
+    if (aiRaw) {
+      const jsonMatch = aiRaw.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        try {
+          const parsed = JSON.parse(jsonMatch[0]) as { category?: unknown; summary?: unknown };
+          if (typeof parsed.summary === 'string' && parsed.summary.trim().length >= 6) {
+            distilledSummary = parsed.summary.trim().slice(0, 180);
+          }
+          if (
+            parsed.category === 'preference' ||
+            parsed.category === 'architecture' ||
+            parsed.category === 'pitfall' ||
+            parsed.category === 'experience'
+          ) {
+            category = parsed.category;
+          }
+        } catch {
+          // 回退到结构化降级提炼
+        }
+      }
+    }
+
+    if (!distilledSummary) {
+      const taskTitles = passed.map((t) => t.title).slice(0, 3).join('、');
+      const keyConclusion = (passed[0]?.receipt?.outputExcerpt || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.length >= 8 && !l.startsWith('#') && !l.startsWith('```'));
+      const fileNote = changedFiles.length > 0 ? `（涉及：${changedFiles.join(', ')}）` : '';
+      const conclusionNote = keyConclusion ? `：${keyConclusion.slice(0, 90)}` : '';
+      distilledSummary = `完成「${taskTitles}」${fileNote}${conclusionNote}`.slice(0, 180);
+    }
+
+    const memory: ProjectMemory = this.deps.repo.addMemory(workspacePath, distilledSummary, {
+      category,
+    });
     this.emit({ type: 'MEMORY_ADDED', memory });
   }
 
@@ -2427,12 +3753,16 @@ export class Orchestrator implements SupervisorToolHandlers {
     userGoal: string;
     attachments: Attachment[];
     matchedSkill: SkillItem | null;
+    prerequisiteSkills: SkillItem[];
+    sessionMemory?: string;
     memories: ProjectMemory[];
     availableAgents: AgentInfo[];
     feedbackHistory: string[];
     assessment: ComplexityAssessment;
     supervisorRoute?: ModelRouteDecision;
     workerRoutePreview?: ModelRouteDecision;
+    onTerminalChunk?: (text: string) => void;
+    onPlanChunk?: (delta: string) => void;
   }): Promise<PlanDraftResult> {
     const supervisor = this.findAgentByIdOrName(params.supervisorId, params.supervisorId);
     const workers = this.selectCandidateWorkers(params.availableAgents, params.supervisorId);
@@ -2471,9 +3801,12 @@ export class Orchestrator implements SupervisorToolHandlers {
             provider.selectedModel ??
             'gpt-4o';
           let effectivePlannerModelId = plannerModelId;
+          const supervisorPersona =
+            this.deps.repo.getModelRoutingPolicy().supervisorSystemPrompt?.trim() ||
+            DEFAULT_SUPERVISOR_SYSTEM_PROMPT;
           const plannerSystemPrompt =
             customAgent?.systemPrompt ||
-            '你是 AgentOffice 的皇冠主控架构师，正在使用最强思考模型进行完整项目架构设计与任务拆解。请先输出完整可执行蓝图与文件边界，再交给经济型子 Agent 落地，严格输出 JSON 格式。';
+            `${supervisorPersona}\n\n当前请输出完整可执行蓝图与文件边界，再交给子 Agent 落地，严格输出 JSON 格式。`;
           const estPlannerPrompt =
             this.deps.quotaTracker?.recordPromptTokens(
               apiAgentId ?? params.supervisorId,
@@ -2498,6 +3831,10 @@ export class Orchestrator implements SupervisorToolHandlers {
               );
               this.broadcastAgentsUpdated(params.session.id);
             },
+            onChunk: (chunk) => {
+              params.onTerminalChunk?.(chunk.replace(/\n/g, '\r\n'));
+              params.onPlanChunk?.(chunk);
+            },
             onTelemetry: (telemetry) => {
               this.deps.quotaTracker?.reconcileApiTelemetry(
                 apiAgentId ?? params.supervisorId,
@@ -2518,7 +3855,7 @@ export class Orchestrator implements SupervisorToolHandlers {
       }
     }
 
-    // 2. 若主控或选出的最强模型对应已安装本地 CLI，尝试带 MCP 配置的非交互规划（12 秒超时保护）
+    // 2. 若主控或选出的最强模型对应已安装本地 CLI，尝试带 MCP 配置的真流式非交互规划
     const plannerCliAgent =
       (params.supervisorRoute?.targetKind === 'cli'
         ? this.findAgentByIdOrName(params.supervisorRoute.agentId, params.supervisorId)
@@ -2539,7 +3876,12 @@ export class Orchestrator implements SupervisorToolHandlers {
         prompt,
         params.session.workspacePath,
         thinkingLevel,
-        cliModelOverride
+        cliModelOverride,
+        params.session.id,
+        {
+          onTerminalChunk: params.onTerminalChunk,
+          onAssistantDelta: params.onPlanChunk,
+        }
       );
       if (cliOutput) {
         const parsed = this.tryParsePlanJson(cliOutput, workers);
@@ -2551,20 +3893,154 @@ export class Orchestrator implements SupervisorToolHandlers {
     return this.buildDeterministicPlanDraft(params, workers);
   }
 
+  private async tryDirectSupervisorReply(params: {
+    sessionId: string;
+    workspacePath: string;
+    supervisorId: string;
+    userGoal: string;
+    sessionMemory?: string;
+    isStatusInquiry?: boolean;
+    policy: ModelRoutingPolicy;
+    onTerminalChunk?: (text: string) => void;
+    onAssistantDelta?: (delta: string) => void;
+  }): Promise<string | null> {
+    const supervisor = this.findAgentByIdOrName(params.supervisorId, params.supervisorId);
+    const supervisorPersona =
+      params.policy.supervisorSystemPrompt?.trim() || DEFAULT_SUPERVISOR_SYSTEM_PROMPT;
+    const memoryRule =
+      '若下方提供了「[当前会话任务台账]」和「[最近对话记忆]」，请严格依据其中的真实任务状态、失败原因与对话上下文回答；如有未完成/进行中/失败任务，请明确指出具体任务名称与现状，严禁忽略上下文或声称不知道什么任务。重要：不要把本次回答、思考过程或总结记录单独写成工作区文档文件（如 .md/.txt），除非用户明确要求生成文件；直接以文本回复。';
+    const userPromptWithMemory = [
+      params.sessionMemory || '',
+      `[指挥官当前消息]\n${params.userGoal}`,
+      params.isStatusInquiry
+        ? '请严格对照以上实时任务台账与历史对话，客观给出是否完成及具体未完成/已完成事项清单。'
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    if (supervisor?.kind === 'api') {
+      const customAgent = this.deps.repo.getCustomAgentById(supervisor.id);
+      const providerId = customAgent?.providerId ?? supervisor.providerId;
+      const provider = providerId ? this.deps.repo.getProviderRawById(providerId) : null;
+      if (provider && provider.apiKey) {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 25_000);
+          const modelId =
+            customAgent?.modelId ?? supervisor.modelId ?? provider.selectedModel ?? 'gpt-4o';
+          const baseSysPrompt = customAgent?.systemPrompt || supervisorPersona;
+          const sysPrompt = `${baseSysPrompt}\n\n${memoryRule}`;
+          const estPrompt =
+            this.deps.quotaTracker?.recordPromptTokens(
+              supervisor.id,
+              `${sysPrompt}\n${userPromptWithMemory}`,
+              modelId
+            ) ?? estimateTokenCount(`${sysPrompt}\n${userPromptWithMemory}`);
+          const thinkingFilter = new StreamingThinkingFilter();
+          const reply = await this.deps.providerRouter.generateResponse({
+            provider,
+            modelId,
+            thinkingLevel: 'low',
+            systemPrompt: sysPrompt,
+            userPrompt: userPromptWithMemory,
+            attachments: [],
+            abortSignal: controller.signal,
+            onChunk: (chunk) => {
+              params.onTerminalChunk?.(chunk.replace(/\n/g, '\r\n'));
+              const clean = thinkingFilter.feed(chunk);
+              if (clean) {
+                params.onAssistantDelta?.(clean);
+              }
+            },
+            onTelemetry: (telemetry) => {
+              this.deps.quotaTracker?.reconcileApiTelemetry(
+                supervisor.id,
+                modelId,
+                telemetry,
+                estPrompt,
+                0
+              );
+              this.broadcastAgentsUpdated(params.sessionId);
+            },
+          });
+          clearTimeout(timer);
+          const flushed = thinkingFilter.flush();
+          if (flushed) {
+            params.onAssistantDelta?.(flushed);
+          }
+          const cleanedReply = stripModelThinkingTags(reply);
+          if (cleanedReply) return cleanedReply;
+        } catch {
+          return null;
+        }
+      }
+    }
+
+    if (supervisor?.kind === 'cli' && supervisor.installed && supervisor.executablePath) {
+      const directPrompt = [
+        `[皇冠主控管理者人设]\n${supervisorPersona}\n${memoryRule}`,
+        params.sessionMemory || '',
+        `[用户指令]\n请用自然、准确、简洁的中文 Markdown 直接回答以下问题（无需修改代码或输出 JSON 方案书）：\n${params.userGoal}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+      const cliOut = await this.tryRunCliPlanner(
+        supervisor,
+        directPrompt,
+        params.workspacePath,
+        'low',
+        undefined,
+        params.sessionId,
+        {
+          onTerminalChunk: params.onTerminalChunk,
+          onAssistantDelta: params.onAssistantDelta,
+        }
+      );
+      if (cliOut) {
+        return (
+          extractUnifiedAgentResponse({
+            agentId: supervisor.id,
+            rawLogs: cliOut,
+            assistantOutput: cliOut,
+            maxChars: 28000,
+          }) || null
+        );
+      }
+    }
+
+    return null;
+  }
+
   private async tryRunCliPlanner(
     supervisor: AgentInfo,
     prompt: string,
     cwd: string,
     thinkingLevel: ThinkingLevel = 'medium',
-    modelOverride?: string
+    modelOverride?: string,
+    sessionId?: string,
+    streamHooks?: {
+      onTerminalChunk?: (text: string) => void;
+      onAssistantDelta?: (delta: string) => void;
+    }
   ): Promise<string | null> {
     if (!supervisor.executablePath) return null;
+    const executablePath = supervisor.executablePath;
     const mcpConfigPath = this.deps.getSupervisorMcpConfigPath();
     const model = modelOverride?.trim();
 
     let args: string[];
     if (supervisor.id === 'claude') {
-      args = ['-p', prompt, '--effort', thinkingLevel, '--output-format', 'text'];
+      args = [
+        '-p',
+        prompt,
+        '--effort',
+        thinkingLevel,
+        '--output-format',
+        'stream-json',
+        '--verbose',
+        '--include-partial-messages',
+      ];
       if (model) {
         args.push('--model', model);
       }
@@ -2585,11 +4061,30 @@ export class Orchestrator implements SupervisorToolHandlers {
       }
       args.push(prompt);
     } else if (supervisor.id === 'opencode') {
-      args = ['run'];
+      args = ['run', '--format', 'json'];
       if (model) {
         args.push('-m', model);
       }
       args.push(prompt);
+    } else if (supervisor.id === 'antigravity') {
+      args = [
+        '-p',
+        prompt,
+        '--output-format',
+        'stream-json',
+        '--effort',
+        thinkingLevel,
+        '--add-dir',
+        cwd,
+      ];
+      if (model) {
+        args.push('--model', model);
+      }
+    } else if (supervisor.id === 'grok') {
+      args = ['-p', prompt, '--output-format', 'streaming-json'];
+      if (model) {
+        args.push('-m', model);
+      }
     } else {
       return null;
     }
@@ -2597,20 +4092,182 @@ export class Orchestrator implements SupervisorToolHandlers {
     const plannerTimeoutMs =
       thinkingLevel === 'high' ? 60_000 : thinkingLevel === 'medium' ? 30_000 : 15_000;
 
-    try {
-      const { stdout } = await execFileAsync(supervisor.executablePath, args, {
+    const effectiveModel = model ?? supervisor.quota?.modelId ?? supervisor.modelId;
+    const estPrompt =
+      this.deps.quotaTracker?.recordPromptTokens(supervisor.id, prompt, effectiveModel) ??
+      estimateTokenCount(prompt);
+    if (sessionId) {
+      this.broadcastAgentsUpdated(sessionId);
+    }
+
+    const claudeParser = supervisor.id === 'claude' ? new ClaudeStreamJsonParser() : null;
+    const opencodeParser = supervisor.id === 'opencode' ? new OpenCodeJsonStreamParser() : null;
+    const codexParser = supervisor.id === 'codex' ? new CodexLiveStreamParser() : null;
+    const genericStreamJsonParser =
+      supervisor.id === 'antigravity' || supervisor.id === 'grok'
+        ? new GenericStreamJsonParser()
+        : null;
+
+    return new Promise<string | null>((resolve) => {
+      let settled = false;
+      let timedOut = false;
+      let rawStdout = '';
+      let cliEstCompletion = 0;
+
+      const child = spawn(executablePath, args, {
         cwd,
-        timeout: plannerTimeoutMs,
-        maxBuffer: 4 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'pipe'],
         env: {
           ...process.env,
           AGENT_OFFICE_ROLE: 'supervisor',
+          ...(supervisor.id === 'claude'
+            ? { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' }
+            : {}),
+          ...(supervisor.id === 'grok' ? { GROK_DISABLE_AUTOUPDATER: '1' } : {}),
         },
       });
-      return stdout.trim() || null;
-    } catch {
-      return null;
-    }
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        timedOut = true;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+      }, plannerTimeoutMs);
+
+      const finish = (code: number | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+
+        const parser = claudeParser ?? opencodeParser ?? genericStreamJsonParser;
+        if (parser) {
+          const flushed = parser.flush();
+          if (flushed.terminalText) {
+            streamHooks?.onTerminalChunk?.(flushed.terminalText);
+          }
+          if (flushed.assistantDelta) {
+            streamHooks?.onAssistantDelta?.(flushed.assistantDelta);
+          }
+          const finalText = parser.getFinalAssistantText();
+          const agg = parser.getAggregatedTokens();
+          if (agg) {
+            this.deps.quotaTracker?.reconcileApiTelemetry(
+              supervisor.id,
+              effectiveModel ?? `${supervisor.id}-default`,
+              {
+                promptTokens: agg.inputTokens,
+                completionTokens: agg.outputTokens,
+                totalTokens: agg.totalTokens,
+              },
+              estPrompt,
+              cliEstCompletion
+            );
+          } else if (finalText && cliEstCompletion === 0) {
+            this.deps.quotaTracker?.recordStreamDeltaTokens(supervisor.id, finalText, effectiveModel);
+          }
+          if (sessionId) {
+            this.broadcastAgentsUpdated(sessionId);
+          }
+          resolve((code === 0 || timedOut) && finalText ? finalText : null);
+          return;
+        }
+
+        if (codexParser) {
+          const flushed = codexParser.flush();
+          if (flushed.assistantDelta) {
+            streamHooks?.onAssistantDelta?.(flushed.assistantDelta);
+          }
+          const tokMatch = rawStdout.match(
+            /(?:tokens?\s*used|total[_\s]*tokens?)\s*[:=]?\s*[\r\n]*([\d,.]+)/i
+          );
+          const reportedTotal = tokMatch?.[1] ? Number(tokMatch[1].replace(/,/g, '')) : 0;
+          if (reportedTotal > 0) {
+            this.deps.quotaTracker?.reconcileApiTelemetry(
+              supervisor.id,
+              effectiveModel ?? 'o4-mini',
+              { totalTokens: reportedTotal },
+              estPrompt,
+              cliEstCompletion
+            );
+          }
+          if (sessionId) {
+            this.broadcastAgentsUpdated(sessionId);
+          }
+          const finalCodex =
+            codexParser.getFinalAssistantText() || stripModelThinkingTags(rawStdout);
+          resolve((code === 0 || timedOut) && finalCodex ? finalCodex : null);
+          return;
+        }
+
+        if (sessionId) {
+          this.broadcastAgentsUpdated(sessionId);
+        }
+        resolve((code === 0 || timedOut) ? stripModelThinkingTags(rawStdout) || null : null);
+      };
+
+      child.stdout?.on('data', (buf: Buffer) => {
+        const chunk = buf.toString('utf8');
+        rawStdout += chunk;
+
+        const structured = claudeParser ?? opencodeParser ?? genericStreamJsonParser;
+        if (structured) {
+          const res = structured.feed(chunk);
+          if (res.terminalText) {
+            streamHooks?.onTerminalChunk?.(res.terminalText);
+            cliEstCompletion +=
+              this.deps.quotaTracker?.recordStreamDeltaTokens(
+                supervisor.id,
+                res.terminalText,
+                effectiveModel
+              ) ?? 0;
+          }
+          if (res.assistantDelta) {
+            streamHooks?.onAssistantDelta?.(res.assistantDelta);
+          }
+          return;
+        }
+
+        if (codexParser) {
+          const res = codexParser.feed(chunk);
+          if (res.terminalText) {
+            streamHooks?.onTerminalChunk?.(res.terminalText.replace(/\n/g, '\r\n'));
+          }
+          if (res.assistantDelta) {
+            streamHooks?.onAssistantDelta?.(res.assistantDelta);
+            cliEstCompletion +=
+              this.deps.quotaTracker?.recordStreamDeltaTokens(
+                supervisor.id,
+                res.assistantDelta,
+                effectiveModel
+              ) ?? 0;
+          }
+        }
+      });
+
+      child.stderr?.on('data', (buf: Buffer) => {
+        const chunk = buf.toString('utf8');
+        if (chunk.trim()) {
+          streamHooks?.onTerminalChunk?.(`\x1b[90m${chunk.replace(/\n/g, '\r\n')}\x1b[0m`);
+        }
+      });
+
+      child.on('error', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (sessionId) {
+          this.broadcastAgentsUpdated(sessionId);
+        }
+        resolve(null);
+      });
+
+      child.on('close', (code) => {
+        finish(code);
+      });
+    });
   }
 
   private buildSupervisorPlanningPrompt(
@@ -2619,6 +4276,8 @@ export class Orchestrator implements SupervisorToolHandlers {
       userGoal: string;
       attachments: Attachment[];
       matchedSkill: SkillItem | null;
+      prerequisiteSkills: SkillItem[];
+      sessionMemory?: string;
       memories: ProjectMemory[];
       feedbackHistory: string[];
       supervisorRoute?: ModelRouteDecision;
@@ -2644,14 +4303,25 @@ export class Orchestrator implements SupervisorToolHandlers {
         ? `\n[用户修改意见历史]\n${params.feedbackHistory.map((f, i) => `${i + 1}. ${f}`).join('\n')}`
         : '';
 
+    const supervisorPersona =
+      this.deps.repo.getModelRoutingPolicy().supervisorSystemPrompt?.trim() ||
+      DEFAULT_SUPERVISOR_SYSTEM_PROMPT;
+
+    const hasLongTermInSessionMemory = Boolean(
+      params.sessionMemory?.includes('[工作区长期记忆')
+    );
+
     return [
+      `[皇冠主控管理者人设]\n${supervisorPersona}`,
       `你正在为工作区 ${params.session.workspacePath} 制定《技术执行与任务拆解方案书》。`,
       params.supervisorRoute
         ? `[分层成本调度规范]\n主控当前使用最强思考模型（${params.supervisorRoute.modelId}）。请务必先把系统设计、数据流边界、目标文件清单与完整执行规范拆解清楚，再分派给下游低成本子 Agent（${params.workerRoutePreview ? `${params.workerRoutePreview.agentName} / ${params.workerRoutePreview.modelId}` : '经济/免费模型'}）直接落地代码。`
         : '',
       `[用户目标]\n${params.userGoal}`,
+      params.sessionMemory || '',
+      prerequisiteSkillsSection(params.prerequisiteSkills),
       matchedSkillSection(params.matchedSkill),
-      `[项目长期记忆]\n${memoryBlock}`,
+      !hasLongTermInSessionMemory ? `[项目长期记忆]\n${memoryBlock}` : '',
       cliAtt,
       `[可派发成员清单]\n${workerList}`,
       feedbackBlock,
@@ -2736,6 +4406,7 @@ export class Orchestrator implements SupervisorToolHandlers {
       userGoal: string;
       attachments: Attachment[];
       matchedSkill: SkillItem | null;
+      prerequisiteSkills: SkillItem[];
       memories: ProjectMemory[];
       feedbackHistory: string[];
       assessment: ComplexityAssessment;
@@ -2791,6 +4462,7 @@ export class Orchestrator implements SupervisorToolHandlers {
       params.attachments,
       extractedFiles
     );
+    const prerequisiteNames = params.prerequisiteSkills.map((s) => s.name).join('、');
 
     const proposedTasks: ProposedTask[] = [
       {
@@ -2802,6 +4474,9 @@ export class Orchestrator implements SupervisorToolHandlers {
           : params.userGoal.trim().slice(0, 46) || '指令执行',
         executionSpec: needVerificationSplit
           ? `基于目标需求「${params.userGoal}」在工作区 ${params.session.workspacePath} 落地核心代码实现。` +
+            (prerequisiteNames
+              ? `\n前置流程纪律：[${prerequisiteNames}]（先明确设计边界/定位根因，再改动并执行实证验收）。`
+              : '') +
             (params.matchedSkill ? `\n严格遵循技能规范 [${params.matchedSkill.name}]。` : '') +
             revisionInstruction
           : `请直接响应用户指令「${params.userGoal}」，并输出清晰、完整的结果反馈（若无明确代码改动要求则无需扫描或修改无关文件）。` +
@@ -2839,6 +4514,11 @@ export class Orchestrator implements SupervisorToolHandlers {
       ...(params.workerRoutePreview
         ? [
             `- **子任务成本路由**：\`${getRouteStageMeta(params.workerRoutePreview.stage).label}\` · ${params.workerRoutePreview.agentName} (\`${params.workerRoutePreview.modelId}\`) — ${params.workerRoutePreview.reason}`,
+          ]
+        : []),
+      ...(params.prerequisiteSkills.length > 0
+        ? [
+            `- **前置技能**：${params.prerequisiteSkills.map((s) => `\`${s.name}\``).join('、')} — 规划与派发前强制注入工程前置纪律`,
           ]
         : []),
       `- **挂载 Skill**：${params.matchedSkill ? `\`${params.matchedSkill.name}\` — ${params.matchedSkill.description}` : '默认工程规范'}`,
@@ -2892,9 +4572,12 @@ export class Orchestrator implements SupervisorToolHandlers {
   private findAgentByIdOrName(idOrName: string, supervisorId: string): AgentInfo | undefined {
     const all = this.getAgents(supervisorId);
     const lower = idOrName.toLowerCase();
+    const compact = lower.replace(/\s+/g, '');
+    const canonicalAlias = CLI_AGENT_ALIASES[compact] ?? CLI_AGENT_ALIASES[lower];
     return all.find(
       (a) =>
         a.id.toLowerCase() === lower ||
+        (canonicalAlias !== undefined && a.id.toLowerCase() === canonicalAlias) ||
         a.name.toLowerCase() === lower ||
         a.displayName.toLowerCase() === lower
     );
@@ -2907,7 +4590,78 @@ export class Orchestrator implements SupervisorToolHandlers {
   }
 }
 
+const SOURCE_CODE_FILE_RE =
+  /\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|swift|c|cpp|h|hpp|cs|rb|php|vue|svelte)$/i;
+
+function detectVerificationEvidence(logs: string): boolean {
+  if (!logs) return false;
+  return /(?:tsc\b|typecheck|vitest|jest\b|pytest\b|go\s+test|cargo\s+test|cargo\s+check|eslint\b|npm\s+run\s+(?:build|test|typecheck|lint|check)|pnpm\s+(?:-\w+\s+)*(?:build|test|typecheck|lint|check)|yarn\s+(?:build|test|typecheck|lint|check)|\d+\s+passed\b|0\s+errors?\b|✓\s+built\s+in)/i.test(
+    logs
+  );
+}
+
+function stripSkillFrontmatter(raw: string): string {
+  return raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
+}
+
+function prerequisiteSkillsSection(skills: SkillItem[]): string {
+  if (skills.length === 0) return '';
+  const blocks = skills.map((s) => `### ${s.name}\n${s.content.slice(0, 2200)}`);
+  return `[前置技能规范（高优先级，先于具体领域规范执行）]\n${blocks.join('\n\n')}`;
+}
+
+function buildWorkerPrerequisiteHint(skills: SkillItem[]): string {
+  if (skills.length === 0) return '';
+  const names = skills.map((s) => s.name).join('、');
+  const bodies = skills
+    .map((s) => `### ${s.name}\n${stripSkillFrontmatter(s.content).slice(0, 1800)}`)
+    .join('\n\n');
+  return `[前置工程纪律: ${names}]\n${bodies}`;
+}
+
 function matchedSkillSection(skill: SkillItem | null): string {
   if (!skill) return '';
   return `[挂载 Skill: ${skill.name}]\n${skill.content.slice(0, 2500)}`;
+}
+
+/**
+ * 从正在流式生成的规划 JSON 文本中增量提取已生成的 planMarkdown 正文，避免在群聊卡片暴露原始 JSON 骨架
+ */
+function extractPartialPlanMarkdown(rawText: string): string {
+  const match = /"planMarkdown"\s*:\s*"/.exec(rawText);
+  if (!match) return '';
+  let i = match.index + match[0].length;
+  let out = '';
+  while (i < rawText.length) {
+    const ch = rawText[i];
+    if (ch === '\\') {
+      if (i + 1 >= rawText.length) break;
+      const next = rawText[i + 1];
+      if (next === 'n') out += '\n';
+      else if (next === 'r') out += '\r';
+      else if (next === 't') out += '\t';
+      else if (next === '"') out += '"';
+      else if (next === '\\') out += '\\';
+      else if (next === '/') out += '/';
+      else if (next === 'u' && i + 5 < rawText.length) {
+        const hex = rawText.slice(i + 2, i + 6);
+        const code = Number.parseInt(hex, 16);
+        if (!Number.isNaN(code)) {
+          out += String.fromCharCode(code);
+          i += 6;
+          continue;
+        }
+      } else {
+        out += next;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      break;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
 }

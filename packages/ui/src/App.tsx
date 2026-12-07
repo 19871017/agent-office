@@ -3,7 +3,10 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { AlertCircle, RefreshCw, X } from 'lucide-react';
 import { AttachmentPreviewModal } from './components/AttachmentPreviewModal';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
-import { FloatingWorkspaceWindow } from './components/FloatingWorkspaceWindow';
+import {
+  DockedWorkspacePanel,
+  FloatingWorkspaceWindow,
+} from './components/FloatingWorkspaceWindow';
 import { GroupChat } from './components/GroupChat';
 import { HistoryDrawer } from './components/HistoryDrawer';
 import { InspectorPane } from './components/InspectorPane';
@@ -174,10 +177,13 @@ export const App: React.FC = () => {
           {/* 2. 中央主作业区：全高纯净主聊天窗（主 Agent 对话与工作任务反馈） */}
           <div
             data-testid="center-cockpit-column"
-            className="flex-1 min-w-0 flex flex-col overflow-hidden bg-ao-canvas"
+            className="flex-1 min-w-[300px] flex flex-col overflow-hidden bg-ao-canvas"
           >
             <GroupChat />
           </div>
+
+          {/* 2.5. 按需侧边铺满工作台（首次点击顶栏视图时在此自适应铺满，二次点击可拉出为独立浮窗） */}
+          <DockedWorkspacePanel />
 
           {/* 3. 右侧停靠式遥测与代码监视栏（桌面端 Flex 停靠不遮挡节点；窄屏降级滑出） */}
           {isDesktopDock ? (
