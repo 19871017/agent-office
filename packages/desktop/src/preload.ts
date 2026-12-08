@@ -1,0 +1,33 @@
+import { contextBridge, ipcRenderer } from 'electron';
+
+export type DesktopMenuAction =
+  | 'new-session'
+  | 'open-workspace'
+  | 'open-settings'
+  | 'toggle-sidebar'
+  | 'toggle-inspector'
+  | 'command-palette';
+
+const platform: 'macos' | 'windows' | 'linux' =
+  process.platform === 'darwin'
+    ? 'macos'
+    : process.platform === 'win32'
+      ? 'windows'
+      : 'linux';
+
+contextBridge.exposeInMainWorld('agentOfficeDesktop', {
+  platform,
+  selectWorkspaceDirectory: (): Promise<string | null> =>
+    ipcRenderer.invoke('desktop:select-workspace'),
+  openExternal: (url: string): Promise<void> =>
+    ipcRenderer.invoke('desktop:open-external', url),
+  onMenuAction: (callback: (action: DesktopMenuAction) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, action: DesktopMenuAction) => {
+      callback(action);
+    };
+    ipcRenderer.on('desktop:menu-action', handler);
+    return () => {
+      ipcRenderer.removeListener('desktop:menu-action', handler);
+    };
+  },
+});

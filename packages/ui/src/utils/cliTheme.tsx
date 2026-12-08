@@ -1,12 +1,25 @@
 import React from 'react';
 
-export type CliBrandKey = 'claude' | 'codex' | 'opencode' | 'aider' | 'antigravity' | 'grok' | 'api';
+export type CliBrandKey =
+  | 'claude'
+  | 'codex'
+  | 'opencode'
+  | 'aider'
+  | 'antigravity'
+  | 'grok'
+  | 'gemini'
+  | 'deepseek'
+  | 'api';
 
 export interface CliThemeMeta {
   key: CliBrandKey;
   brandColor: string;
   softBg: string;
   borderTint: string;
+  tileBg: string;
+  tileFg: string;
+  tileBorder: string;
+  tileShadow: string;
   badgeLabel: 'CLI' | 'API';
   displayTag: string;
 }
@@ -16,7 +29,11 @@ const CLI_THEME_MAP: Record<CliBrandKey, CliThemeMeta> = {
     key: 'claude',
     brandColor: '#D97757',
     softBg: 'rgba(217, 119, 87, 0.14)',
-    borderTint: 'rgba(217, 119, 87, 0.38)',
+    borderTint: 'rgba(217, 119, 87, 0.34)',
+    tileBg: '#D97757',
+    tileFg: '#FFFFFF',
+    tileBorder: 'rgba(255, 255, 255, 0.14)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.18)',
     badgeLabel: 'CLI',
     displayTag: 'Claude Code',
   },
@@ -24,47 +41,95 @@ const CLI_THEME_MAP: Record<CliBrandKey, CliThemeMeta> = {
     key: 'codex',
     brandColor: '#10A37F',
     softBg: 'rgba(16, 163, 127, 0.14)',
-    borderTint: 'rgba(16, 163, 127, 0.38)',
+    borderTint: 'rgba(16, 163, 127, 0.34)',
+    tileBg: '#FFFFFF',
+    tileFg: '#0D0D0D',
+    tileBorder: 'rgba(15, 23, 42, 0.14)',
+    tileShadow: '0 1px 3px rgba(15, 23, 42, 0.18)',
     badgeLabel: 'CLI',
     displayTag: 'Codex CLI',
   },
   opencode: {
     key: 'opencode',
-    brandColor: '#38BDF8',
-    softBg: 'rgba(56, 189, 248, 0.14)',
-    borderTint: 'rgba(56, 189, 248, 0.38)',
+    brandColor: '#78716C',
+    softBg: 'rgba(120, 113, 108, 0.14)',
+    borderTint: 'rgba(120, 113, 108, 0.34)',
+    tileBg: '#211E1E',
+    tileFg: '#FDFCFC',
+    tileBorder: 'rgba(255, 255, 255, 0.16)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.08)',
     badgeLabel: 'CLI',
     displayTag: 'OpenCode',
   },
   aider: {
     key: 'aider',
-    brandColor: '#14B866',
-    softBg: 'rgba(20, 184, 102, 0.14)',
-    borderTint: 'rgba(20, 184, 102, 0.38)',
+    brandColor: '#14B014',
+    softBg: 'rgba(20, 176, 20, 0.14)',
+    borderTint: 'rgba(20, 176, 20, 0.34)',
+    tileBg: '#042111',
+    tileFg: '#1CFF88',
+    tileBorder: 'rgba(28, 255, 136, 0.28)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(28, 255, 136, 0.14)',
     badgeLabel: 'CLI',
     displayTag: 'Aider',
   },
   antigravity: {
     key: 'antigravity',
-    brandColor: '#4F8BFF',
-    softBg: 'rgba(79, 139, 255, 0.14)',
-    borderTint: 'rgba(79, 139, 255, 0.38)',
+    brandColor: '#4285F4',
+    softBg: 'rgba(66, 133, 244, 0.14)',
+    borderTint: 'rgba(66, 133, 244, 0.34)',
+    tileBg: '#FFFFFF',
+    tileFg: '#4285F4',
+    tileBorder: 'rgba(15, 23, 42, 0.14)',
+    tileShadow: '0 1px 3px rgba(15, 23, 42, 0.18)',
     badgeLabel: 'CLI',
     displayTag: 'Antigravity CLI',
   },
   grok: {
     key: 'grok',
-    brandColor: '#F59E0B',
-    softBg: 'rgba(245, 158, 11, 0.14)',
-    borderTint: 'rgba(245, 158, 11, 0.38)',
+    brandColor: '#71717A',
+    softBg: 'rgba(113, 113, 122, 0.14)',
+    borderTint: 'rgba(113, 113, 122, 0.34)',
+    tileBg: '#09090B',
+    tileFg: '#FFFFFF',
+    tileBorder: 'rgba(255, 255, 255, 0.18)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.10)',
     badgeLabel: 'CLI',
     displayTag: 'Grok CLI',
   },
+  gemini: {
+    key: 'gemini',
+    brandColor: '#4285F4',
+    softBg: 'rgba(66, 133, 244, 0.14)',
+    borderTint: 'rgba(66, 133, 244, 0.34)',
+    tileBg: '#FFFFFF',
+    tileFg: '#4285F4',
+    tileBorder: 'rgba(15, 23, 42, 0.14)',
+    tileShadow: '0 1px 3px rgba(15, 23, 42, 0.18)',
+    badgeLabel: 'API',
+    displayTag: 'Gemini',
+  },
+  deepseek: {
+    key: 'deepseek',
+    brandColor: '#4D6BFE',
+    softBg: 'rgba(77, 107, 254, 0.14)',
+    borderTint: 'rgba(77, 107, 254, 0.34)',
+    tileBg: '#4D6BFE',
+    tileFg: '#FFFFFF',
+    tileBorder: 'rgba(255, 255, 255, 0.16)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.18)',
+    badgeLabel: 'API',
+    displayTag: 'DeepSeek',
+  },
   api: {
     key: 'api',
-    brandColor: '#A855F7',
-    softBg: 'rgba(168, 85, 247, 0.14)',
-    borderTint: 'rgba(168, 85, 247, 0.38)',
+    brandColor: '#6366F1',
+    softBg: 'rgba(99, 102, 241, 0.14)',
+    borderTint: 'rgba(99, 102, 241, 0.34)',
+    tileBg: '#1E293B',
+    tileFg: '#F8FAFC',
+    tileBorder: 'rgba(148, 163, 184, 0.24)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.28)',
     badgeLabel: 'API',
     displayTag: 'API Model',
   },
@@ -83,15 +148,53 @@ export function getCliTheme(agentIdOrName?: string | null, kind?: 'cli' | 'api')
     return CLI_THEME_MAP.antigravity;
   }
   if (token.includes('grok') || token.includes('gork')) return CLI_THEME_MAP.grok;
+  if (token.includes('openai') || token.includes('gpt')) {
+    return kind === 'api'
+      ? { ...CLI_THEME_MAP.codex, badgeLabel: 'API', displayTag: 'OpenAI' }
+      : CLI_THEME_MAP.codex;
+  }
+  if (token.includes('gemini')) {
+    return kind === 'cli'
+      ? { ...CLI_THEME_MAP.gemini, badgeLabel: 'CLI' }
+      : CLI_THEME_MAP.gemini;
+  }
+  if (token.includes('deepseek')) {
+    return kind === 'cli'
+      ? { ...CLI_THEME_MAP.deepseek, badgeLabel: 'CLI' }
+      : CLI_THEME_MAP.deepseek;
+  }
   if (kind === 'api') return CLI_THEME_MAP.api;
   if (kind === 'cli') {
-    // 未知 CLI 兜底仍保留 CLI 角标，采用天青/翡翠中性色或定制主题
     return {
-      ...CLI_THEME_MAP.opencode,
+      ...CLI_THEME_MAP.api,
+      badgeLabel: 'CLI',
       displayTag: 'CLI',
     };
   }
   return CLI_THEME_MAP.api;
+}
+
+/**
+ * 生成原生 App Icon 瓷砖容器样式；主控节点使用外圈金色隔离环而非挤压品牌边框
+ */
+export function getCliTileStyle(
+  theme: CliThemeMeta,
+  options?: { isSupervisor?: boolean; supervisorGapBg?: string },
+): React.CSSProperties {
+  const baseShadow = theme.tileShadow;
+  if (options?.isSupervisor) {
+    const gapBg = options.supervisorGapBg ?? 'var(--ao-bg-rail)';
+    return {
+      backgroundColor: theme.tileBg,
+      border: `1px solid ${theme.tileBorder}`,
+      boxShadow: `0 0 0 1.5px ${gapBg}, 0 0 0 3px #F59E0B, ${baseShadow}`,
+    };
+  }
+  return {
+    backgroundColor: theme.tileBg,
+    border: `1px solid ${theme.tileBorder}`,
+    boxShadow: baseShadow,
+  };
 }
 
 export interface CliBrandIconProps {
@@ -100,6 +203,8 @@ export interface CliBrandIconProps {
   className?: string;
   size?: number;
   color?: string;
+  /** 是否渲染在官方实色 App Icon 瓷砖底板上 */
+  onTile?: boolean;
 }
 
 /**
@@ -111,12 +216,15 @@ export const CliBrandIcon: React.FC<CliBrandIconProps> = ({
   className = '',
   size = 14,
   color,
+  onTile = false,
 }) => {
+  const rawId = React.useId();
+  const gradId = `cli-grad-${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const theme = getCliTheme(agentIdOrName, kind);
-  const fillColor = color ?? theme.brandColor;
 
   if (theme.key === 'claude') {
     // Claude Code：Anthropic Claude 官方非对称 12 芒星品牌矢量 Logo
+    const fillColor = color ?? (onTile ? theme.tileFg : theme.brandColor);
     return (
       <svg
         width={size}
@@ -135,7 +243,8 @@ export const CliBrandIcon: React.FC<CliBrandIconProps> = ({
   }
 
   if (theme.key === 'codex') {
-    // Codex CLI：OpenAI 官方六瓣交织花结品牌矢量 Logo
+    // Codex CLI / OpenAI：官方六瓣交织花结（白底纯黑，行内自适应黑白）
+    const fillColor = color ?? (onTile ? theme.tileFg : 'var(--ao-text-primary)');
     return (
       <svg
         width={size}
@@ -154,7 +263,9 @@ export const CliBrandIcon: React.FC<CliBrandIconProps> = ({
   }
 
   if (theme.key === 'opencode') {
-    // OpenCode：官方双层嵌套几何方框品牌 Logo
+    // OpenCode：官方双层嵌套几何方框品牌 Logo（炭黑底暖白外框 + 暖灰内块）
+    const outerFill = color ?? (onTile ? '#FDFCFC' : 'var(--ao-text-primary)');
+    const innerFill = color ?? (onTile ? '#6E6B6B' : 'var(--ao-text-primary)');
     return (
       <svg
         width={size}
@@ -164,10 +275,14 @@ export const CliBrandIcon: React.FC<CliBrandIconProps> = ({
         aria-hidden="true"
         className={className}
       >
-        <path d="M180 240H60V120H180V240Z" fill={fillColor} opacity="0.34" />
+        <path
+          d="M180 240H60V120H180V240Z"
+          fill={innerFill}
+          opacity={onTile || color ? undefined : 0.36}
+        />
         <path
           d="M180 60H60V240H180V60ZM240 300H0V0H240V300Z"
-          fill={fillColor}
+          fill={outerFill}
           fillRule="evenodd"
           clipRule="evenodd"
         />
@@ -176,7 +291,8 @@ export const CliBrandIcon: React.FC<CliBrandIconProps> = ({
   }
 
   if (theme.key === 'aider') {
-    // Aider：标志性终端 a_ 几何徽标（实体描边优化比例）
+    // Aider：官方 aider.chat 原版 CRT 荧光像素风小写 'a'（GlassTTYVT220 点阵轮廓）
+    const fillColor = color ?? (onTile ? theme.tileFg : theme.brandColor);
     return (
       <svg
         width={size}
@@ -185,36 +301,32 @@ export const CliBrandIcon: React.FC<CliBrandIconProps> = ({
         fill="none"
         aria-hidden="true"
         className={className}
+        style={
+          onTile && !color
+            ? { filter: 'drop-shadow(0 0 2px rgba(28, 255, 136, 0.55))' }
+            : undefined
+        }
       >
-        <rect
-          x="2.2"
-          y="3.2"
-          width="19.6"
-          height="17.6"
-          rx="4"
-          stroke={fillColor}
-          strokeWidth="1.6"
-          strokeOpacity="0.32"
-        />
-        <path
-          d="M6.2 9.4C6.2 7.85 7.45 6.8 9.4 6.8C11.35 6.8 12.5 7.85 12.5 9.6V17.2M12.5 12H8.65C6.9 12 5.8 12.95 5.8 14.5C5.8 16.05 6.95 17.2 8.7 17.2C10.5 17.2 11.75 16.2 12.5 14.9"
-          stroke={fillColor}
-          strokeWidth="2.1"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-        <path
-          d="M14.8 17.2H18.4"
-          stroke={fillColor}
-          strokeWidth="2.3"
-          strokeLinecap="round"
-        />
+        <g fill={fillColor}>
+          {/* 顶横 */}
+          <rect x="5.6" y="2.5" width="9.6" height="3.8" />
+          {/* 右竖 */}
+          <rect x="15.2" y="6.3" width="3.2" height="11.4" />
+          {/* 中横 */}
+          <rect x="5.6" y="10.1" width="9.6" height="3.8" />
+          {/* 左腹 */}
+          <rect x="2.4" y="13.9" width="3.2" height="3.8" />
+          {/* 底横 */}
+          <rect x="5.6" y="17.7" width="9.6" height="3.8" />
+          {/* 右下点阵脚 */}
+          <rect x="18.4" y="17.7" width="3.2" height="3.8" />
+        </g>
       </svg>
     );
   }
 
   if (theme.key === 'antigravity') {
-    // Antigravity CLI：Google Antigravity 官方对称悬浮弧拱矢量 Logo
+    // Antigravity CLI：Google Antigravity 官方悬浮弧拱（Google 四色渐变）
     return (
       <svg
         width={size}
@@ -224,8 +336,18 @@ export const CliBrandIcon: React.FC<CliBrandIconProps> = ({
         aria-hidden="true"
         className={className}
       >
+        {!color && (
+          <defs>
+            <linearGradient id={gradId} x1="10%" y1="18%" x2="90%" y2="85%">
+              <stop offset="0%" stopColor="#4285F4" />
+              <stop offset="35%" stopColor="#EA4335" />
+              <stop offset="68%" stopColor="#FBBC05" />
+              <stop offset="100%" stopColor="#34A853" />
+            </linearGradient>
+          </defs>
+        )}
         <path
-          fill={fillColor}
+          fill={color ?? `url(#${gradId})`}
           d="M19.94 20.59c1.09.82 2.73.27 1.23-1.23C16.67 15 17.62 3 12.03 3S7.39 15 2.89 19.36c-1.64 1.64.14 2.05 1.23 1.23c4.23-2.86 3.95-7.91 7.91-7.91s3.68 5.05 7.91 7.91"
         />
       </svg>
@@ -233,7 +355,8 @@ export const CliBrandIcon: React.FC<CliBrandIconProps> = ({
   }
 
   if (theme.key === 'grok') {
-    // Grok CLI：xAI Grok 官方标志性黑洞奇点斜切矢量 Logo
+    // Grok CLI：xAI Grok 官方标志性黑洞斜切矢量 Logo（纯黑底纯白）
+    const fillColor = color ?? (onTile ? theme.tileFg : 'var(--ao-text-primary)');
     return (
       <svg
         width={size}
@@ -251,14 +374,63 @@ export const CliBrandIcon: React.FC<CliBrandIconProps> = ({
     );
   }
 
+  if (theme.key === 'gemini') {
+    // Google Gemini：标志性平滑四角星三色渐变
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        {!color && (
+          <defs>
+            <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#4285F4" />
+              <stop offset="52%" stopColor="#9B72CB" />
+              <stop offset="100%" stopColor="#D96570" />
+            </linearGradient>
+          </defs>
+        )}
+        <path
+          fill={color ?? `url(#${gradId})`}
+          d="M12 2C12.4 7.5 16.5 11.6 22 12C16.5 12.4 12.4 16.5 12 22C11.6 16.5 7.5 12.4 2 12C7.5 11.6 11.6 7.5 12 2Z"
+        />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'deepseek') {
+    // DeepSeek：钴蓝品牌徽标（极简鲸背跃动轮廓）
+    const fillColor = color ?? (onTile ? theme.tileFg : theme.brandColor);
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          fill={fillColor}
+          d="M18.65 5.45c.88-.55 1.98-.12 2.25.88c.28 1.04-.31 2.13-1.36 2.38c-.47.11-.91.38-1.15.8c-.44 2.4-1.36 4.7-3.04 6.53C13.38 18.2 10.6 19.2 7.6 18.92c-2.54-.23-4.64-1.7-5.32-3.98c-.44-1.46-.14-3.11.79-4.3c.72-.93 1.88-1.48 3.09-1.43c.97.04 1.84.56 2.35 1.38c.32.51.84.82 1.44.82c.98 0 1.72-.9 1.56-1.88c-.21-1.26-.88-2.37-1.91-3.12c2.16-.87 4.6-.72 6.55.44c.78.47 1.46 1.08 1.99 1.81c.13-.91.69-1.72 1.51-2.21ZM7.45 12.8a1.15 1.15 0 1 0 0 2.3a1.15 1.15 0 0 0 0-2.3Z"
+        />
+      </svg>
+    );
+  }
+
   // 第三方 API 模型：云端节点图标
+  const strokeColor = color ?? (onTile ? theme.tileFg : theme.brandColor);
   return (
     <svg
       width={size}
       height={size}
       viewBox="0 0 24 24"
       fill="none"
-      stroke={fillColor}
+      stroke={strokeColor}
       strokeWidth="2"
       strokeLinecap="round"
       strokeLinejoin="round"
@@ -266,8 +438,8 @@ export const CliBrandIcon: React.FC<CliBrandIconProps> = ({
       className={className}
     >
       <path d="M7 18h9.5a4 4 0 0 0 .6-7.95A5.5 5.5 0 0 0 6.4 9.2 3.8 3.8 0 0 0 7 18z" />
-      <circle cx="10" cy="13.5" r="1" fill={fillColor} stroke="none" />
-      <circle cx="14.5" cy="13.5" r="1" fill={fillColor} stroke="none" />
+      <circle cx="10" cy="13.5" r="1" fill={strokeColor} stroke="none" />
+      <circle cx="14.5" cy="13.5" r="1" fill={strokeColor} stroke="none" />
       <path d="M11 13.5h2.5" />
     </svg>
   );

@@ -159,14 +159,37 @@ function buildWorkspaceTree(
   return walk(rootDir, '', 1);
 }
 
+const STATIC_MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.json': 'application/json; charset=utf-8',
+  '.glb': 'model/gltf-binary',
+  '.gltf': 'model/gltf+json',
+  '.bin': 'application/octet-stream',
+  '.wasm': 'application/wasm',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
 /**
  * 启动 AgentOffice 后端调度内核（Hono HTTP + WebSocket + SQLite + MCP）
  */
 export async function startKernelServer(options?: {
   port?: number;
+  hostname?: string;
   workspacePath?: string;
   dbPath?: string;
   mcpEntryPath?: string;
+  uiDistDir?: string;
 }): Promise<KernelServerInstance> {
   const port = options?.port ?? Number(process.env.PORT || DEFAULT_KERNEL_PORT);
   const defaultWorkspacePath = options?.workspacePath ?? process.cwd();
@@ -1388,12 +1411,70 @@ export async function startKernelServer(options?: {
   });
 
   // ==========================================================================
+  // 静态前端 UI 托管（桌面端或单进程生产运行模式）
+  // ==========================================================================
+  const resolvedUiDistRaw = options?.uiDistDir || process.env.AGENT_OFFICE_UI_DIST;
+  if (resolvedUiDistRaw) {
+    const uiRootDir = path.resolve(resolvedUiDistRaw);
+    const indexHtmlPath = path.join(uiRootDir, 'index.html');
+    if (fs.existsSync(indexHtmlPath)) {
+      app.get('*', (c) => {
+        const reqPath = c.req.path || '/';
+        if (reqPath === '/api' || reqPath.startsWith('/api/') || reqPath === '/ws' || reqPath.startsWith('/ws/')) {
+          return c.notFound();
+        }
+
+        let decodedPath = reqPath;
+        try {
+          decodedPath = decodeURIComponent(reqPath);
+        } catch {
+          return c.text('Bad Request', 400);
+        }
+
+        const relPath = decodedPath.replace(/^\/+/, '');
+        const candidatePath =
+          relPath === '' ? indexHtmlPath : path.resolve(uiRootDir, relPath);
+
+        // 防止目录穿越越权读取 uiRootDir 外部文件
+        if (candidatePath !== uiRootDir && !candidatePath.startsWith(`${uiRootDir}${path.sep}`)) {
+          return c.text('Forbidden', 403);
+        }
+
+        let targetFile = candidatePath;
+        const isExistingFile =
+          fs.existsSync(targetFile) && fs.statSync(targetFile).isFile();
+
+        if (!isExistingFile) {
+          if (path.posix.extname(decodedPath)) {
+            return c.notFound();
+          }
+          targetFile = indexHtmlPath;
+        }
+
+        const ext = path.extname(targetFile).toLowerCase();
+        const contentType = STATIC_MIME_TYPES[ext] ?? 'application/octet-stream';
+        const isHtml = ext === '.html';
+        const cacheControl = isHtml
+          ? 'no-cache, no-store, must-revalidate'
+          : 'public, max-age=31536000, immutable';
+
+        const data = fs.readFileSync(targetFile);
+        return c.body(data, 200, {
+          'Content-Type': contentType,
+          'Cache-Control': cacheControl,
+        });
+      });
+    }
+  }
+
+  // ==========================================================================
   // HTTP Server & /ws WebSocket 网关启动
   // ==========================================================================
 
   const server = serve({
     fetch: app.fetch,
     port,
+    ...(options?.hostname ? { hostname: options.hostname } : {}),
   });
 
   const wss = new WebSocketServer({ noServer: true });

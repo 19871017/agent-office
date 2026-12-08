@@ -15,16 +15,21 @@ import { SettingsModal } from './components/SettingsModal';
 import { TopBar } from './components/TopBar';
 import { WorkStatusFooter } from './components/WorkStatusFooter';
 import { useOfficeStore } from './store/useOfficeStore';
+import {
+  initDesktopEnvironment,
+  isElectronDesktop,
+  pickWorkspaceDirectory,
+} from './utils/desktop';
 
 /**
- * AgentOffice 极简浮窗化驾驶舱主布局：
- * - TopBar (52px)：品牌遥测条 + 按需浮窗入口（2D / 3D / 完整办公列表 / 分屏）+ 皇冠主控 + 方案确认 + ⌘K
+ * AgentOffice 桌面驾驶舱主布局：
+ * - TopBar (40px)：沉浸式桌面标题栏（安全区 + 拖拽区）+ 按需浮窗入口 + 皇冠主控 + ⌘K + 监视栏
  * - 主工作区：
- *   1. LeftRail (56px)：历史 + 在岗 CLI 呼吸槽位 + ⌘K/Skill/亮度/设置
- *   2. CenterCockpitColumn：纯净全高主聊天窗口（仅主 Agent 对话与工作任务反馈）
- *   3. DockedTelemetryInspector：按需停靠右侧实时终端与代码监视栏（默认收起，支持调宽）
+ *   1. LeftRail (52px / 244px)：⌘B 可折叠 IDE 双模式侧栏（会话切换 + 在岗 CLI 原生瓷砖 + 紧凑工具底条）
+ *   2. CenterCockpitColumn：纯净全高主聊天窗口（主 Agent 对话与工作任务反馈）
+ *   3. DockedTelemetryInspector：按需停靠右侧实时终端与代码监视栏（⌘J，支持调宽）
  * - FloatingWorkspaceWindow：可拖动、随时关闭的工作台与办公室多视图浮窗
- * - WorkStatusFooter (34px)：底部各 Agent 当前使用模型与剩余额度遥测条
+ * - WorkStatusFooter (26px)：极简 IDE 底部状态栏（MCP 心跳 + 各 Agent 模型与用量遥测）
  */
 export const App: React.FC = () => {
   const bootstrapped = useOfficeStore((s) => s.bootstrapped);
@@ -41,11 +46,54 @@ export const App: React.FC = () => {
   const setInspectorWidthPx = useOfficeStore((s) => s.setInspectorWidthPx);
   const setCommandPaletteOpen = useOfficeStore((s) => s.setCommandPaletteOpen);
   const toggleCommandPalette = useOfficeStore((s) => s.toggleCommandPalette);
+  const toggleLeftRail = useOfficeStore((s) => s.toggleLeftRail);
+  const toggleInspector = useOfficeStore((s) => s.toggleInspector);
+  const openSettings = useOfficeStore((s) => s.openSettings);
+  const createSession = useOfficeStore((s) => s.createSession);
 
   const [resizingInspector, setResizingInspector] = useState(false);
   const [isDesktopDock, setIsDesktopDock] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
+
+  useEffect(() => {
+    initDesktopEnvironment();
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = window.agentOfficeDesktop?.onMenuAction?.((action) => {
+      if (action === 'new-session') {
+        void createSession();
+      } else if (action === 'open-workspace') {
+        void (async () => {
+          const dir = await pickWorkspaceDirectory();
+          if (!dir) return;
+          const baseName = dir.split(/[\\/]/).filter(Boolean).pop() || dir;
+          await createSession({
+            workspacePath: dir,
+            title: `${baseName} · 协同会话`,
+          });
+        })();
+      } else if (action === 'open-settings') {
+        openSettings('cli');
+      } else if (action === 'toggle-sidebar') {
+        toggleLeftRail();
+      } else if (action === 'toggle-inspector') {
+        toggleInspector();
+      } else if (action === 'command-palette') {
+        toggleCommandPalette();
+      }
+    });
+    return () => {
+      unsubscribe?.();
+    };
+  }, [
+    createSession,
+    openSettings,
+    toggleCommandPalette,
+    toggleInspector,
+    toggleLeftRail,
+  ]);
 
   useEffect(() => {
     void bootstrap();
@@ -68,14 +116,41 @@ export const App: React.FC = () => {
     return () => media.removeEventListener('change', onChange);
   }, [syncSystemTheme]);
 
-  // 全局快捷键：⌘K / Ctrl+K 呼出指令面板，Esc 按层级收起浮层与浮窗
+  // 全局 IDE 快捷键：⌘K 指令面板、⌘B 左侧栏、⌘J 右侧监视栏、⌘, 设置、⌘⇧N (或桌面端 ⌘N) 新建会话、Esc 收起浮层
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        toggleCommandPalette();
-        return;
+      if (e.isComposing) return;
+      const mod = e.metaKey || e.ctrlKey;
+      const keyLower = e.key.toLowerCase();
+
+      if (mod && !e.altKey) {
+        if (keyLower === 'k') {
+          e.preventDefault();
+          toggleCommandPalette();
+          return;
+        }
+        if (keyLower === 'b' && !e.shiftKey) {
+          e.preventDefault();
+          toggleLeftRail();
+          return;
+        }
+        if (keyLower === 'j' && !e.shiftKey) {
+          e.preventDefault();
+          toggleInspector();
+          return;
+        }
+        if (e.key === ',') {
+          e.preventDefault();
+          openSettings('cli');
+          return;
+        }
+        if (keyLower === 'n' && (e.shiftKey || isElectronDesktop())) {
+          e.preventDefault();
+          void createSession();
+          return;
+        }
       }
+
       if (e.key !== 'Escape') return;
       const {
         commandPaletteOpen,
@@ -102,7 +177,16 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [closeStageFloat, setCommandPaletteOpen, setInspectorOpen, toggleCommandPalette]);
+  }, [
+    closeStageFloat,
+    createSession,
+    openSettings,
+    setCommandPaletteOpen,
+    setInspectorOpen,
+    toggleCommandPalette,
+    toggleInspector,
+    toggleLeftRail,
+  ]);
 
   // 左右拖拽调整右侧停靠监视栏宽度
   const handleStartResizeInspector = (e: React.PointerEvent<HTMLDivElement>) => {

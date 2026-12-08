@@ -4,7 +4,7 @@ import { Cpu, FileDiff, Loader2, RotateCcw, Terminal } from 'lucide-react';
 import type { ThreadNode } from '@agent-office/shared';
 import { useOfficeStore } from '../store/useOfficeStore';
 import { formatDuration, getThreadStatusMeta } from '../utils/format';
-import { CliBrandIcon, getCliTheme } from '../utils/cliTheme';
+import { CliBrandIcon, getCliTheme, getCliTileStyle } from '../utils/cliTheme';
 import {
   formatShortModelName,
   formatTokenCount,
@@ -169,16 +169,14 @@ export const AgentTaskNode: React.FC<NodeProps<AgentTaskFlowNode>> = ({ data }) 
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
               <span
-                className="w-5 h-5 rounded flex items-center justify-center shrink-0 border"
-                style={{
-                  backgroundColor: cliTheme.softBg,
-                  borderColor: cliTheme.borderTint,
-                }}
+                className="w-5 h-5 rounded-[5px] flex items-center justify-center shrink-0"
+                style={getCliTileStyle(cliTheme)}
               >
                 <CliBrandIcon
                   agentIdOrName={thread.agentId || thread.agentName}
                   kind={agentKind}
                   size={12}
+                  onTile
                 />
               </span>
               <span className="text-[11.5px] font-medium text-ao-secondary truncate">

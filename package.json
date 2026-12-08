@@ -1,13 +1,16 @@
 {
   "name": "agent-office",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "concurrently -n kernel,ui -c green,cyan \"pnpm --filter @agent-office/kernel dev\" \"pnpm --filter @agent-office/ui dev\"",
     "dev:kernel": "pnpm --filter @agent-office/kernel dev",
     "dev:ui": "pnpm --filter @agent-office/ui dev",
+    "dev:desktop": "pnpm --filter @agent-office/desktop dev",
     "build": "pnpm -r build",
+    "build:desktop": "pnpm --filter @agent-office/desktop package:dir",
+    "package:mac": "pnpm --filter @agent-office/desktop package:mac",
     "typecheck": "pnpm -r typecheck"
   },
   "devDependencies": {

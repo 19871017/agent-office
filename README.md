@@ -1,6 +1,6 @@
-# AgentOffice (`v0.4.0`)
+# AgentOffice (`v0.4.1`)
 
-多 CLI 智能体本地研发指挥室（Multi-Agent Local Engineering Cockpit）——将本机安装的 **Claude Code**、**Codex CLI**、**OpenCode**、**Antigravity CLI (`agy`)**、**Grok CLI (`grok`)**、**Aider** 等 AI 编程工具收编到统一作战平台中，在主控的完整架构拆解下并行协作、隔离验收并实时追踪模型用量与交付落地状态。
+多 CLI 智能体本地研发指挥室（Multi-Agent Local Engineering Cockpit）——将本机安装的 **Claude Code**、**Codex CLI**、**OpenCode**、**Antigravity CLI (`agy`)**、**Grok CLI (`grok`)**、**Aider** 等 AI 编程工具收编到统一作战平台中，在主控的完整架构拆解下并行协作、隔离验收并实时追踪模型用量与交付落地状态；**现已支持作为原生 macOS Electron 桌面客户端一键安装运行**。
 
 > 最新版本变更与升级详情请查看 [CHANGELOG.md](./CHANGELOG.md)。
 
@@ -20,8 +20,8 @@
    - **无限额实时 Token 计量**：放弃虚假百分比余量展示，在底栏、办公全量花名册、2D 节点及监视栏实时呈现所用模型名称、累计 Token 消耗与输入/输出拆分。
 4. **本地中转程序切换与模型透视繁琐**
    - 支持只读兼容扫描本机 **Magpie**、**CC Switch** 及通用 `127.0.0.1` / `localhost` 本地代理：直观查看各 CLI 挂接的网关与在线模型池，支持显式为 CLI 指定覆盖模型或恢复跟随原生配置（严格脱敏，绝不回传明文 API Key）。
-5. **可按需弹出的多维协同空间**
-   - **可伸展左侧导航**：支持在 `56px` 极窄导轨与 `228px` 完整工具栏之间一键平滑切换。
+5. **桌面 IDE 级沉浸工作台与各公司原版品牌视觉**
+   - **原生桌面 IDE 布局**：`40px` 沉浸式标题栏（融合 macOS 交通灯与 `⌘O` 原生目录选择）、`⌘B` 可折叠双模式侧栏（内嵌最近会话直切 + 各公司官方原版 App Icon 瓷砖）、`26px` 极简底部状态栏及轻量主对话舱，搭配 `⌘B / ⌘J / ⌘, / ⌘⇧N / ⌘K` 全套桌面快捷键与极简化分组设置中心。
    - **按需浮窗工作台**：点击弹出可拖拽、可缩放浮窗，随时切换 **2D 动态编排拓扑**（仅高亮当前活跃子 Agent）、**3D 沙盘办公室**（配备高精 PBR 家具、工位独立昼夜吊灯、动态 Mac/Win 曲面电脑屏、全景昼夜窗景、DIY 装扮抽屉与自由行为模拟小人）、**完整办公花名册** 与 **分屏协同视图**。
 6. **长对话失忆与上下文膨胀**
    - **四层长记忆与上下文压缩引擎**：基于 SQLite FTS5 全文倒排索引支持同工作区跨会话混合召回；按当前模型真实 `context_window` 动态扩容近期原文记忆预算；采用 5 段结构化 Checkpoint 压缩历史并清洗模板/CLI 噪音；同时提供 MCP 主动查档工具（`search_conversation_history` / `read_history_message`）、`/compact` 斜杠命令与历史抽屉一键「压缩检查点」。
@@ -35,9 +35,9 @@
 ```text
 packages/
 ├── shared/   # 共享协议 DTO、复杂度评估、分层路由规则与脱敏本地中转类型
-├── kernel/   # Hono + WebSocket 调度内核、SQLite 持久化、PTY/Worktree 管理、CLI 与本地中转扫描器
-├── ui/       # React + Tailwind + ReactFlow + Three.js 指挥舱前端界面
-└── desktop/  # 桌面端打包占位与扩展入口
+├── kernel/   # Hono + WebSocket 调度内核、SQLite 持久化、PTY/Worktree 管理、AST 索引与静态 UI 托管
+├── ui/       # React + Tailwind + ReactFlow + Three.js 桌面级指挥舱前端界面
+└── desktop/  # Electron 桌面客户端壳子、登录 Shell PATH 恢复与 .app/.dmg 打包脚本
 ```
 
 ---
@@ -61,9 +61,25 @@ pnpm dev
 # 3. 静态类型检查与生产构建
 pnpm typecheck
 pnpm build
+
+# 4. 调试与打包 macOS Electron 桌面客户端
+pnpm dev:desktop      # 桌面端开发调试（配合 pnpm dev 使用）
+pnpm build:desktop    # 生成免安装 packages/desktop/release/mac-arm64/AgentOffice.app
+pnpm package:mac      # 一键打包 macOS .app 与 .dmg 安装镜像
 ```
 
-启动后访问 `http://localhost:5173` 即可进入 AgentOffice 主指挥舱。
+启动开发版后访问 `http://localhost:5173`，或直接运行打包后的 `AgentOffice.app` 进入主指挥舱。
+
+---
+
+## 版本规划（SemVer）
+
+日常 UI/交互优化与 Bug 修复按 `PATCH` 位递增（`0.4.1 → 0.4.2 → 0.4.3`），仅在引入成体系的重大架构或核心引擎特性时晋升 `MINOR` 位（`0.5.0`）：
+
+- **`v0.4.2`**：桌面端窗口记忆、系统托盘驻留与自动更新检查
+- **`v0.4.3`**：Intel Mac / Windows / Linux 多平台安装包与首次环境引导向导
+- **`v0.5.0`**：多项目并行工作台与 Skill / MCP 插件生态
+- **`v1.0.0`**：全平台签名公证正式版
 
 ---
 

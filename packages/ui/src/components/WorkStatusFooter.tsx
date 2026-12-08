@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { Cpu, Crown, Loader2, RefreshCw } from 'lucide-react';
+import { Crown, Loader2, RefreshCw } from 'lucide-react';
 import type { AgentInfo, AgentModelQuota, ThreadNode } from '@agent-office/shared';
 import { useOfficeStore } from '../store/useOfficeStore';
 import { CliBrandIcon, getCliTheme } from '../utils/cliTheme';
@@ -43,11 +43,10 @@ const ACTIVE_THREAD_STATUSES = new Set([
 ]);
 
 /**
- * 工作窗口底部精密遥测状态栏（34px）：
- * - 实时显示各个 Agent 当前使用的底层模型与剩余额度
- * - 正在执行任务的 Agent 置于前列，带运行态呼吸徽章
- * - 悬停胶囊弹出 fixed 定位遥测浮卡（不被横向滚动容器裁切）
- * - 点击聚焦关联工作线程或向指令发送舱插入 @Agent 点名
+ * 工作窗口底部极简 IDE 状态栏（26px）：
+ * - 左区承接 MCP / 内核实时连接呼吸灯（断线可点击重连）与运行态计数
+ * - 中区扁平呈现各个 Agent 当前模型与实时已用 Token，悬停弹出 fixed 详情浮卡
+ * - 点击状态项聚焦关联工作线程或向输入框插入 @Agent 点名
  */
 export const WorkStatusFooter: React.FC = () => {
   const agents = useOfficeStore((s) => s.agents);
@@ -56,6 +55,8 @@ export const WorkStatusFooter: React.FC = () => {
   const threads = useOfficeStore((s) => s.threads);
   const ptyBuffers = useOfficeStore((s) => s.ptyBuffers);
   const refreshingQuotas = useOfficeStore((s) => s.refreshingQuotas);
+  const wsStatus = useOfficeStore((s) => s.wsStatus);
+  const bootstrap = useOfficeStore((s) => s.bootstrap);
   const selectThread = useOfficeStore((s) => s.selectThread);
   const refreshAgentQuotas = useOfficeStore((s) => s.refreshAgentQuotas);
 
@@ -149,28 +150,58 @@ export const WorkStatusFooter: React.FC = () => {
     : null;
   const hoveredReset = hovered ? formatResetCountdown(hovered.item.quota.resetAt) : null;
 
+  const syncMeta =
+    wsStatus === 'connected'
+      ? { color: '#10B981', text: 'MCP 已连接', pulse: true }
+      : wsStatus === 'connecting'
+        ? { color: '#F59E0B', text: '重连中', pulse: true }
+        : { color: '#EF4444', text: '离线 · 点击重连', pulse: false };
+
   return (
     <footer
       data-testid="work-status-footer"
-      className="h-[34px] shrink-0 bg-ao-rail border-t border-ao-hairline px-3 flex items-center justify-between gap-3 select-none z-20"
+      className="h-[26px] shrink-0 bg-ao-rail border-t border-ao-hairline px-2.5 flex items-center justify-between gap-2 text-[11px] select-none z-20"
     >
-      {/* 左侧遥测标识 */}
+      {/* 左侧：MCP 连接态呼吸灯 + 活跃进程计数 */}
       <div className="flex items-center gap-2 shrink-0">
-        <span
-          className={`w-1.5 h-1.5 rounded-full ${
-            busyCount > 0 ? 'bg-emerald-500 animate-pulse' : 'bg-ao-muted'
-          }`}
-        />
-        <span className="flex items-center gap-1 text-[11px] font-medium text-ao-secondary">
-          <Cpu className="w-3 h-3 text-ao-accent" />
-          <span>模型用量</span>
+        {wsStatus === 'disconnected' ? (
+          <button
+            type="button"
+            onClick={() => void bootstrap()}
+            title="连接已断开，点击重新连接调度内核"
+            className="h-[20px] px-1.5 rounded hover:bg-ao-hover flex items-center gap-1.5 text-[10.5px] font-medium cursor-pointer transition-colors"
+            style={{ color: syncMeta.color }}
+          >
+            <span
+              className="w-1.5 h-1.5 rounded-full shrink-0"
+              style={{ backgroundColor: syncMeta.color }}
+            />
+            <span>{syncMeta.text}</span>
+          </button>
+        ) : (
+          <div
+            className="flex items-center gap-1.5 text-[10.5px] text-ao-secondary font-medium"
+            title={`调度内核状态: ${syncMeta.text}`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${syncMeta.pulse ? 'animate-pulse' : ''}`}
+              style={{ backgroundColor: syncMeta.color }}
+            />
+            <span className="hidden sm:inline">{syncMeta.text}</span>
+          </div>
+        )}
+
+        <span className="h-3 w-[1px] bg-ao-hairline hidden sm:inline-block" aria-hidden="true" />
+
+        <span className="hidden sm:inline text-[10.5px] font-mono-tabular text-ao-muted">
+          运行 {busyCount}/{readyCount}
         </span>
       </div>
 
-      {/* 中央 Agent 模型与实时已用 Token 胶囊条 */}
-      <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+      {/* 中央 Agent 模型与实时已用 Token 扁平遥测条 */}
+      <div className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar">
         {items.length === 0 ? (
-          <span className="text-[11px] text-ao-muted font-mono-tabular">
+          <span className="text-[10.5px] text-ao-muted font-mono-tabular">
             暂无已注册的 Agent 成员
           </span>
         ) : (
@@ -192,10 +223,9 @@ export const WorkStatusFooter: React.FC = () => {
                 onMouseLeave={scheduleTooltipClose}
                 onFocus={(e) => openTooltipForEl(item, e.currentTarget)}
                 onBlur={scheduleTooltipClose}
-                className="h-[24px] px-1.5 rounded-[5px] bg-ao-surface hover:bg-ao-hover border transition-colors flex items-center gap-1.5 shrink-0 cursor-pointer"
+                className="h-[20px] px-1.5 rounded hover:bg-ao-hover transition-colors flex items-center gap-1 shrink-0 cursor-pointer"
                 style={{
-                  borderColor: isBusy ? theme.borderTint : 'var(--ao-border-hairline)',
-                  boxShadow: isBusy ? `0 0 0 1px ${theme.softBg}` : undefined,
+                  backgroundColor: isBusy ? theme.softBg : undefined,
                 }}
               >
                 {/* 品牌图标 + 活跃状态指示 */}
@@ -203,7 +233,7 @@ export const WorkStatusFooter: React.FC = () => {
                   <CliBrandIcon
                     agentIdOrName={agent.id || agent.name}
                     kind={agent.kind}
-                    size={12}
+                    size={11}
                   />
                   {isBusy && (
                     <Loader2
@@ -214,7 +244,7 @@ export const WorkStatusFooter: React.FC = () => {
                 </span>
 
                 {/* Agent 名称 + 皇冠 */}
-                <span className="text-[11px] font-medium text-ao-primary flex items-center gap-0.5 shrink-0">
+                <span className="text-[10.5px] font-medium text-ao-primary flex items-center gap-0.5 shrink-0">
                   <span>{agent.displayName}</span>
                   {agent.isSupervisor && (
                     <Crown className="w-2.5 h-2.5 text-amber-500 shrink-0" />
@@ -223,10 +253,9 @@ export const WorkStatusFooter: React.FC = () => {
 
                 {isBusy && (
                   <span
-                    className="px-1 py-[1px] rounded text-[9.5px] font-medium leading-none shrink-0"
+                    className="px-1 py-[1px] rounded text-[9px] font-medium leading-none shrink-0"
                     style={{
                       color: theme.brandColor,
-                      backgroundColor: theme.softBg,
                     }}
                   >
                     使用中
@@ -261,13 +290,13 @@ export const WorkStatusFooter: React.FC = () => {
                   />
                 )}
 
-                {/* 实时已用 Token 文本（无限额模式，不再展示余量） */}
+                {/* 实时已用 Token 文本 */}
                 <span
                   data-testid={`footer-agent-usage-${agent.id}`}
                   className="text-[10.5px] font-mono-tabular font-medium shrink-0"
                   style={{ color: tone.color }}
                 >
-                  已用 {usedLabel}
+                  {usedLabel}
                 </span>
               </button>
             );
@@ -275,12 +304,8 @@ export const WorkStatusFooter: React.FC = () => {
         )}
       </div>
 
-      {/* 右侧计数与手动刷新按钮 */}
-      <div className="flex items-center gap-2 shrink-0">
-        <span className="hidden lg:inline text-[10.5px] font-mono-tabular text-ao-muted">
-          运行 {busyCount}/{readyCount}
-        </span>
-
+      {/* 右侧手动刷新按钮 */}
+      <div className="flex items-center gap-1 shrink-0">
         <button
           type="button"
           data-testid="refresh-quotas-btn"
@@ -288,7 +313,7 @@ export const WorkStatusFooter: React.FC = () => {
           title="刷新各 Agent 当前模型与实时 Token 用量"
           disabled={refreshingQuotas}
           onClick={() => void refreshAgentQuotas()}
-          className="h-[22px] px-2 rounded bg-ao-surface hover:bg-ao-hover border border-ao-hairline text-[10.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 transition-colors disabled:opacity-50 cursor-pointer"
+          className="h-[20px] px-1.5 rounded hover:bg-ao-hover text-[10.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 transition-colors disabled:opacity-50 cursor-pointer"
         >
           <RefreshCw className={`w-3 h-3 ${refreshingQuotas ? 'animate-spin text-ao-accent' : ''}`} />
           <span className="hidden md:inline">刷新用量</span>

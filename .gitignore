@@ -12,3 +12,5 @@ test-results
 .vite
 *.tsbuildinfo
 promo-video/out
+packages/desktop/bundle
+packages/desktop/release

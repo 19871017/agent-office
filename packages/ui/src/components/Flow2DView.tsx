@@ -21,7 +21,7 @@ import { Crown, Maximize2, RotateCcw } from 'lucide-react';
 import type { AgentInfo, ThreadNode } from '@agent-office/shared';
 import { type ResolvedTheme, useOfficeStore } from '../store/useOfficeStore';
 import { getPlanStatusMeta } from '../utils/format';
-import { CliBrandIcon, getCliTheme } from '../utils/cliTheme';
+import { CliBrandIcon, getCliTheme, getCliTileStyle } from '../utils/cliTheme';
 import { groupThreadsIntoRuns } from '../utils/threadBatches';
 import { AgentTaskNode, type AgentTaskFlowNode } from './AgentTaskNode';
 
@@ -53,16 +53,14 @@ const SupervisorNodeComponent: React.FC<NodeProps<SupervisorFlowNode>> = ({ data
       <div className="px-3 py-2 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <span
-            className="w-5 h-5 rounded flex items-center justify-center shrink-0 border"
-            style={{
-              backgroundColor: cliTheme.softBg,
-              borderColor: cliTheme.borderTint,
-            }}
+            className="w-5 h-5 rounded-[5px] flex items-center justify-center shrink-0"
+            style={getCliTileStyle(cliTheme)}
           >
             <CliBrandIcon
               agentIdOrName={data.agentId || data.displayName}
               kind={data.agentKind}
               size={12}
+              onTile
             />
           </span>
           <Crown className="w-3.5 h-3.5 text-amber-500 shrink-0" />

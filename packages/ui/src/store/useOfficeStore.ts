@@ -68,7 +68,10 @@ function readInitialSceneQuality(): MagpieQuality {
 
 function readInitialLeftRailExpanded(): boolean {
   try {
-    return window.localStorage.getItem('ao.leftRail.expanded') === 'true';
+    const saved = window.localStorage.getItem('ao.leftRail.expanded');
+    if (saved === 'true') return true;
+    if (saved === 'false') return false;
+    return typeof window !== 'undefined' ? window.innerWidth >= 1180 : true;
   } catch {
     return false;
   }
@@ -1128,6 +1131,8 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
         manualThreadLock: false,
         selectedRunId: 'latest',
         historyDrawerOpen: false,
+        errorBanner: null,
+        workspacePath: detail.session.workspacePath,
         ...patch,
       });
       get().sendWsEvent({ type: 'SUBSCRIBE_SESSION', sessionId: detail.session.id });
@@ -1144,6 +1149,7 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
         manualThreadLock: false,
         selectedRunId: 'latest',
         historyDrawerOpen: false,
+        errorBanner: null,
         workspacePath: detail.session.workspacePath,
         ...patch,
       });

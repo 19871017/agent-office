@@ -51,15 +51,22 @@ async function main(): Promise<void> {
   }
 
   const port = Number(process.env.PORT || DEFAULT_KERNEL_PORT);
+  const hostname = process.env.HOST || process.env.AGENT_OFFICE_HOST || '127.0.0.1';
+  const uiDistDir = process.env.AGENT_OFFICE_UI_DIST || undefined;
   const kernel = await startKernelServer({
     port,
+    hostname,
     workspacePath:
       process.env.AGENT_OFFICE_WORKSPACE || process.env.INIT_CWD || process.cwd(),
     mcpEntryPath: path.resolve(__filename),
+    uiDistDir,
   });
 
-  console.log(`[AgentOffice Kernel] HTTP & WS 网关已启动: http://127.0.0.1:${kernel.port}`);
-  console.log(`[AgentOffice Kernel] WebSocket 端点: ws://127.0.0.1:${kernel.port}/ws`);
+  console.log(`[AgentOffice Kernel] HTTP & WS 网关已启动: http://${hostname}:${kernel.port}`);
+  console.log(`[AgentOffice Kernel] WebSocket 端点: ws://${hostname}:${kernel.port}/ws`);
+  if (uiDistDir) {
+    console.log(`[AgentOffice Kernel] 静态前端 UI 已托管: ${uiDistDir}`);
+  }
 
   const shutdown = async () => {
     await kernel.close();

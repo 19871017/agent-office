@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import type { AgentInfo, ThreadNode } from '@agent-office/shared';
 import { useOfficeStore } from '../store/useOfficeStore';
-import { CliBrandIcon, getCliTheme } from '../utils/cliTheme';
+import { CliBrandIcon, getCliTheme, getCliTileStyle } from '../utils/cliTheme';
 import {
   formatDuration,
   formatTimeHms,
@@ -258,16 +258,14 @@ export const OfficeDirectoryView: React.FC = () => {
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <span
-                          className="w-7 h-7 rounded-md border flex items-center justify-center shrink-0"
-                          style={{
-                            backgroundColor: theme.softBg,
-                            borderColor: theme.borderTint,
-                          }}
+                          className="w-7 h-7 rounded-[7px] flex items-center justify-center shrink-0"
+                          style={getCliTileStyle(theme)}
                         >
                           <CliBrandIcon
                             agentIdOrName={agent.id || agent.name}
                             kind={agent.kind}
-                            size={14}
+                            size={16}
+                            onTile
                           />
                         </span>
                         <div className="min-w-0">
@@ -497,16 +495,14 @@ export const OfficeDirectoryView: React.FC = () => {
                 >
                   <div className="flex items-start gap-2.5 min-w-0 flex-1">
                     <span
-                      className="w-6 h-6 mt-0.5 rounded flex items-center justify-center shrink-0 border"
-                      style={{
-                        backgroundColor: theme.softBg,
-                        borderColor: theme.borderTint,
-                      }}
+                      className="w-6 h-6 mt-0.5 rounded-[6px] flex items-center justify-center shrink-0"
+                      style={getCliTileStyle(theme)}
                     >
                       <CliBrandIcon
                         agentIdOrName={thr.agentId || thr.agentName}
                         kind={agentObj?.kind}
-                        size={13}
+                        size={14}
+                        onTile
                       />
                     </span>
 

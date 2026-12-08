@@ -97,6 +97,29 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
+function isSessionDetail(value: unknown): value is SessionDetail {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    'session' in (value as Record<string, unknown>) &&
+    'messages' in (value as Record<string, unknown>) &&
+    Array.isArray((value as SessionDetail).messages)
+  );
+}
+
+function unwrapSessionDetail(payload: unknown): SessionDetail | null {
+  if (isSessionDetail(payload)) return payload;
+  if (
+    payload &&
+    typeof payload === 'object' &&
+    'session' in (payload as Record<string, unknown>)
+  ) {
+    const inner = (payload as { session?: unknown }).session;
+    if (isSessionDetail(inner)) return inner;
+  }
+  return null;
+}
+
 /**
  * AgentOffice 后端 REST API 客户端
  * 严格对齐后端端点契约
@@ -133,16 +156,30 @@ export const apiClient = {
   },
 
   /** 创建新工作会话 */
-  createSession(payload: CreateSessionRequest): Promise<SessionDetail | { session: SessionSummary }> {
-    return requestJson('/api/sessions', {
+  async createSession(
+    payload: CreateSessionRequest,
+  ): Promise<SessionDetail | { session: SessionSummary }> {
+    const res = await requestJson<
+      SessionDetail | { session: SessionDetail | SessionSummary }
+    >('/api/sessions', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+    const detail = unwrapSessionDetail(res);
+    if (detail) return detail;
+    return res as { session: SessionSummary };
   },
 
   /** 获取单个会话完整详情（含消息、线程与工作区记忆） */
-  getSession(sessionId: string): Promise<SessionDetail> {
-    return requestJson<SessionDetail>(`/api/sessions/${encodeURIComponent(sessionId)}`);
+  async getSession(sessionId: string): Promise<SessionDetail> {
+    const res = await requestJson<SessionDetail | { session: SessionDetail }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}`,
+    );
+    const detail = unwrapSessionDetail(res);
+    if (!detail) {
+      throw new Error('会话详情响应格式异常');
+    }
+    return detail;
   },
 
   /** 更新会话配置（切换皇冠主控、方案确认开关、标题等） */

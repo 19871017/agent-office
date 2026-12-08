@@ -1,6 +1,53 @@
 # 更新日志（CHANGELOG）
 
-本项目版本遵循语义化版本规范（[SemVer](https://semver.org/lang/zh-CN/)）。
+本项目遵循严谨的语义化版本规范（[SemVer](https://semver.org/lang/zh-CN/)），**避免逢迭代就 `+0.1.0` 的整数跳号**：
+
+- **`PATCH`（`0.X.Y`，+0.0.1）**：日常高频迭代默认递增位，覆盖 UI/交互打磨、品牌视觉精修、单端适配增强、打包脚本与 Bug 修复（如 `0.4.1` → `0.4.2` → `0.4.3`）。
+- **`MINOR`（`0.X.0`，+0.1.0）**：仅当引入成体系的新核心引擎或重大跨模块架构能力时晋升（如 `0.5.0` 多项目并行工作台与插件/工作流生态）。
+- **`MAJOR`（`X.0.0`）**：跨平台稳定正式版里程碑（`1.0.0`）。
+
+### 后续版本规划路线图（Roadmap）
+
+| 目标版本 | 级别 | 核心规划内容 |
+| :--- | :--- | :--- |
+| **`v0.4.2`** | `PATCH` | 桌面端体验完善：窗口尺寸与位置持久化、系统托盘快速唤起、本地内置更新与运行状态自检 |
+| **`v0.4.3`** | `PATCH` | 跨架构/跨平台安装包完善：Intel Mac / Windows NSIS / Linux AppImage 适配与首次启动环境引导向导 |
+| **`v0.5.0`** | `MINOR` | 多项目并行工作台（多标签工作区同时驻留调度）与可视化 Skill / MCP 插件工作流生态 |
+| **`v1.0.0`** | `MAJOR` | 代码签名公证、全平台自动增量更新通道及生产级多 Agent 研发工作站正式版 |
+
+---
+
+## [0.4.1] - 2026-12-08
+
+### 各公司官方原版 Logo 与原生 App Icon 瓷砖
+- **原版品牌配色与矢量徽标还原（`cliTheme.tsx`）**：
+  - **Claude Code (Anthropic)**：暖陶土色实底 `#D97757` + 纯白官方 12 芒星（行内保持 `#D97757`）。
+  - **Antigravity (Google)**：纯白 `#FFFFFF` 底 + **Google 四色渐变**悬浮弧拱（通过 `React.useId()` 隔离 SVG 渐变 ID）。
+  - **Codex CLI (OpenAI)**：纯白 `#FFFFFF` 底 + 纯黑 `#0D0D0D` 官方六瓣花结（行内自适应深浅主题黑白）。
+  - **Grok CLI (xAI)**：修正此前错误的橙色，还原为纯黑 `#09090B` 底 + 纯白 `#FFFFFF` 黑洞斜切环与细微高光轮廓。
+  - **OpenCode**：修正此前错误的青色，还原为官方暖炭黑 `#211E1E` 底 + `#FDFCFC` / `#6E6B6B` 双层嵌套框。
+  - **Aider**：基于 `aider.chat` 官方 `android-chrome-384x384.png` 与 `GlassTTYVT220` 字体测绘，还原深墨绿 CRT 底 `#042111` + 荧光磷光绿像素小写 `a`（`#1CFF88`，行内 `#14B014`）。
+  - **Gemini / DeepSeek / OpenAI API 识别**：补充官方原生标识与配色。
+- **全站方形头像统一升级**：将左侧栏、顶栏主控下拉、群聊成员条、办公目录、2D 拓扑主控与任务节点的半透明彩框替换为统一的 `getCliTileStyle` 原生 App Icon 瓷砖，主控使用外圈金色隔离环。
+
+### 极致桌面 IDE 感界面重塑
+- **40px 沉浸式桌面标题栏（`TopBar.tsx` / `index.css` / `desktop.ts`）**：高度由 `52px` 精简为 `40px`，内置 `.ao-drag-region` 拖拽区与 macOS 交通灯 `78px` 安全留白；新增工作区路径微胶囊与 `26px` 精密视图分段器；移除臃肿 `MCP SYNC` 彩框与左侧重复折叠按钮（全站仅顶栏左上角保留唯一 `rail-expand-toggle`）。
+- **`⌘B` 可折叠 IDE 双模式侧栏（`LeftRail.tsx` / `useOfficeStore.ts`）**：`≥1180px` 宽屏默认展开 `244px` 混合工作台（顶部 `+ 新建会话` 与记忆徽标、中部最近 8 条会话直切列表 + 无框扁平在岗智能体、底部 `36px` 单行工具条）；收起态为 `52px` 极窄导轨。
+- **主对话区与底部状态栏降噪（`GroupChat.tsx` / `WorkStatusFooter.tsx`）**：空状态升级为「主控原生瓷砖 + 2 列快捷建议卡片网格」；输入框采用 `.ao-composer-shell` 焦点光晕与无框幽灵微按钮底栏；底栏收敛为 `26px` 极简 IDE 状态条并承接 MCP 呼吸灯。
+- **全局快捷键与阴影修复（`App.tsx` / `index.css`）**：补全 `.shadow-ao-modal` 分层阴影并微调深/浅三层表面明度；新增 `⌘B`（侧栏）、`⌘J`（终端监视栏）、`⌘,`（系统设置）、`⌘⇧N` / 桌面端 `⌘N`（新建会话）、`⌘K`（指令面板）。
+
+### 系统设置中心极简化交互（`SettingsModal.tsx` / `RoutingPolicyTab.tsx`）
+- **分组导航与清晰页头**：左侧导航梳理为「常用配置（CLI 工具 / 模型与 API / 调度与省流）」、「扩展能力（技能规范 / 本地中转）」、「运行洞察（派单与能耗）」，默认打开直达「CLI 工具」2 列原生品牌卡片网格。
+- **渐进披露消灭表单墙**：服务商与自定义虚拟成员列表默认以干净卡片呈现，新建/编辑表单按需展开、保存自动收起；技能列表新增关键词即时筛选。
+- **macOS 风格策略开关**：将密集复选框升级为带白话说明的 Dial Toggle 开关与「5 / 10 / 30 分钟 / 不限时」分段超时选择器；主控指定模型、切流阈值与人设提示词默认收纳进「高级定制」可折叠栏。
+
+### Electron 桌面客户端打包（macOS arm64）
+- **内置调度内核静态托管（`kernel/src/server.ts` / `index.ts`）**：新增 `AGENT_OFFICE_UI_DIST` 前端静态资源托管与目录穿越校验，单内核进程即可同时承载 UI、HTTP 与 WebSocket。
+- **桌面外壳与环境自愈（`packages/desktop/`）**：实现单实例锁、`hiddenInset` 无边框标题栏、原生菜单与 `⌘O` 文件夹选择器、`resolveLoginShellEnv()` 登录 Shell `PATH` 恢复、Node `>= 22` 解析、1024×1024 应用图标生成（`generate-icon.mjs`）及 `pnpm deploy --prod` 独立无软链打包脚本（`prepare-bundle.mjs`），一键产出 `AgentOffice.app` 与 `.dmg` 安装镜像。
+
+### 缺陷修复
+- **修复新建会话提示「会话不存在」（`packages/ui/src/api/client.ts`）**：统一为 `createSession` 与 `getSession` 解包后端外层 `{ session: SessionDetail }` 包装并清空残留 `errorBanner`。
+- **修复独立 `.app` 启动缺少 `typescript` 报错（`packages/kernel/package.json`）**：将 `typescript` 正式加入内核生产 `dependencies`，并在 `prepare-bundle.mjs` 将打包态 `@agent-office/shared` 入口指向 `./dist/index.js`，彻底消除仓库外运行时的 `ERR_MODULE_NOT_FOUND` 与 `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`。
 
 ---
 

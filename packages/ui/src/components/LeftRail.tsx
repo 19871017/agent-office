@@ -1,21 +1,23 @@
 import React, { useMemo } from 'react';
 import {
+  Brain,
   Command,
   Crown,
   History,
   Loader2,
+  MessageSquare,
   Monitor,
   Moon,
   Network,
-  PanelLeftClose,
-  PanelLeftOpen,
+  Plus,
   Puzzle,
   Settings,
   Sun,
+  Trash2,
 } from 'lucide-react';
 import { type ThemeMode, useOfficeStore } from '../store/useOfficeStore';
-import { getAgentStatusMeta } from '../utils/format';
-import { CliBrandIcon, getCliTheme } from '../utils/cliTheme';
+import { formatRelativeTime, getAgentStatusMeta } from '../utils/format';
+import { CliBrandIcon, getCliTheme, getCliTileStyle } from '../utils/cliTheme';
 import { formatShortModelName, formatUsedTokensLabel } from '../utils/modelQuota';
 
 const NEXT_THEME: Record<ThemeMode, ThemeMode> = {
@@ -31,14 +33,15 @@ const THEME_SHORT_LABEL: Record<ThemeMode, string> = {
 };
 
 /**
- * 左侧可伸展空间工作导轨（LeftSpaceRail）：
- * - 收起态 (56px)：极窄图标导轨 + Hover 右侧悬浮名片
- * - 展开态 (228px)：完整工具导航栏（历史会话、在岗智能体模型与实时 Token 用量、⌘K、本地中转、Skill 库、主题与设置）
+ * 左侧可折叠 IDE 双模式侧栏（LeftSpaceRail）：
+ * - 收起态 (52px)：极窄原生图标导轨 + Hover 右侧悬浮名片
+ * - 展开态 (244px)：桌面级混合工作台侧栏（快速新建会话、最近会话直切、在岗 CLI 原生瓷砖列表、底部单行工具条）
  */
 export const LeftRail: React.FC = () => {
   const activeSession = useOfficeStore((s) => s.activeSession);
   const sessions = useOfficeStore((s) => s.sessions);
   const agents = useOfficeStore((s) => s.agents);
+  const memories = useOfficeStore((s) => s.memories);
   const historyDrawerOpen = useOfficeStore((s) => s.historyDrawerOpen);
   const commandPaletteOpen = useOfficeStore((s) => s.commandPaletteOpen);
   const themeMode = useOfficeStore((s) => s.themeMode);
@@ -50,7 +53,9 @@ export const LeftRail: React.FC = () => {
   const openSettings = useOfficeStore((s) => s.openSettings);
   const setThemeMode = useOfficeStore((s) => s.setThemeMode);
   const requestInsertMention = useOfficeStore((s) => s.requestInsertMention);
-  const toggleLeftRail = useOfficeStore((s) => s.toggleLeftRail);
+  const createSession = useOfficeStore((s) => s.createSession);
+  const switchSession = useOfficeStore((s) => s.switchSession);
+  const deleteSession = useOfficeStore((s) => s.deleteSession);
 
   const supervisorId = activeSession?.supervisorAgentId;
 
@@ -66,6 +71,10 @@ export const LeftRail: React.FC = () => {
       return a.displayName.localeCompare(b.displayName);
     });
   }, [agents, supervisorId]);
+
+  const recentSessions = useMemo(() => {
+    return [...sessions].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 8);
+  }, [sessions]);
 
   const installedCount = useMemo(
     () => orderedAgents.filter((a) => a.installed).length,
@@ -85,402 +94,491 @@ export const LeftRail: React.FC = () => {
       data-testid="left-space-rail"
       data-expanded={leftRailExpanded ? 'true' : 'false'}
       aria-label="左侧空间工作导轨"
-      className={`shrink-0 bg-ao-rail border-r border-ao-hairline py-2.5 flex flex-col justify-between gap-2.5 select-none relative z-30 transition-[width] duration-200 ease-out ${
+      className={`shrink-0 bg-ao-rail border-r border-ao-hairline py-2 flex flex-col justify-between gap-2 select-none relative z-30 transition-[width] duration-200 ease-out ${
         leftRailExpanded
-          ? 'w-[228px] items-stretch px-2.5 overflow-hidden'
-          : 'w-[56px] items-center px-0 overflow-visible'
+          ? 'w-[244px] items-stretch px-2.5 overflow-hidden'
+          : 'w-[52px] items-center px-0 overflow-visible'
       }`}
     >
-      {/* 顶部区域：伸展开关 + 历史会话 + 在岗智能体 */}
-      <div
-        className={`flex flex-col gap-2 min-h-0 flex-1 ${
-          leftRailExpanded ? 'w-full items-stretch' : 'w-full items-center'
-        }`}
-      >
-        {/* 伸展 / 收起开关栏 */}
-        {leftRailExpanded ? (
-          <div className="flex items-center justify-between px-1 pb-1 border-b border-ao-hairline shrink-0">
-            <span className="text-[11px] font-medium text-ao-secondary tracking-wide whitespace-nowrap">
-              工具导航
-            </span>
+      {leftRailExpanded ? (
+        <>
+          {/* 展开态顶部快捷动作行：新建会话 + 记忆与历史 */}
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              data-testid="rail-expand-toggle"
-              aria-expanded={true}
-              aria-label="收起左侧工具栏"
-              title="收起左侧工具栏"
-              onClick={toggleLeftRail}
-              className="w-7 h-7 rounded-md border border-ao-hairline bg-ao-surface text-ao-muted hover:text-ao-primary hover:border-ao-strong flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              onClick={() => void createSession()}
+              title="新建工作会话 (⌘⇧N)"
+              className="h-8 flex-1 min-w-0 px-2.5 rounded-lg bg-ao-surface hover:bg-ao-elevated border border-ao-hairline hover:border-ao-strong text-[12px] font-medium text-ao-primary flex items-center justify-center gap-1.5 shadow-sm transition-colors cursor-pointer"
             >
-              <PanelLeftClose className="w-3.5 h-3.5" />
+              <Plus className="w-3.5 h-3.5 text-ao-accent shrink-0" />
+              <span className="truncate">新建会话</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="rail-history-button"
+              aria-label="展开或收起历史会话与项目记忆"
+              aria-expanded={historyDrawerOpen}
+              onClick={() => setHistoryDrawerOpen(!historyDrawerOpen)}
+              title="历史会话与项目记忆"
+              className={`h-8 px-2 rounded-lg border flex items-center gap-1 transition-colors cursor-pointer shrink-0 ${
+                historyDrawerOpen
+                  ? 'bg-ao-active border-ao-accent text-ao-primary'
+                  : 'bg-ao-surface border-ao-hairline text-ao-secondary hover:text-ao-primary hover:border-ao-strong'
+              }`}
+            >
+              <Brain className="w-3.5 h-3.5 text-purple-500 shrink-0" />
+              <span className="text-[10.5px] font-mono-tabular">{memories.length}</span>
             </button>
           </div>
-        ) : (
-          <button
-            type="button"
-            data-testid="rail-expand-toggle"
-            aria-expanded={false}
-            aria-label="展开左侧工具栏"
-            title="展开左侧工具栏"
-            onClick={toggleLeftRail}
-            className="w-9 h-7 rounded-md border border-ao-hairline bg-ao-surface text-ao-muted hover:text-ao-primary hover:border-ao-strong flex items-center justify-center transition-colors cursor-pointer shrink-0"
-          >
-            <PanelLeftOpen className="w-3.5 h-3.5" />
-          </button>
-        )}
 
-        {/* 历史会话与项目记忆入口 */}
-        <button
-          type="button"
-          data-testid="rail-history-button"
-          aria-label="展开或收起历史会话与项目记忆"
-          aria-expanded={historyDrawerOpen}
-          onClick={() => setHistoryDrawerOpen(!historyDrawerOpen)}
-          title="历史会话与项目记忆"
-          className={`rounded-lg border flex items-center transition-all cursor-pointer shrink-0 ${
-            leftRailExpanded
-              ? 'w-full h-8 px-2.5 justify-between gap-2'
-              : 'w-9 h-9 justify-center'
-          } ${
-            historyDrawerOpen
-              ? 'bg-ao-active border-ao-accent text-ao-primary'
-              : 'bg-ao-surface border-ao-hairline text-ao-muted hover:text-ao-primary hover:border-ao-strong'
-          }`}
-        >
-          <span className="flex items-center gap-2 min-w-0">
-            <History className="w-4 h-4 shrink-0" />
-            {leftRailExpanded && (
-              <span className="text-[12px] font-medium text-ao-primary whitespace-nowrap truncate">
-                历史会话与记忆
-              </span>
-            )}
-          </span>
-          {leftRailExpanded && (
-            <span className="px-1.5 py-0.5 rounded bg-ao-elevated border border-ao-hairline text-[10px] font-mono-tabular text-ao-secondary shrink-0">
-              {sessions.length}
-            </span>
-          )}
-        </button>
-
-        <div
-          className={`h-[1px] bg-ao-hairline shrink-0 ${
-            leftRailExpanded ? 'w-full my-0.5' : 'w-6 my-0.5'
-          }`}
-        />
-
-        <div
-          className={`shrink-0 ${
-            leftRailExpanded
-              ? 'px-1 flex items-center justify-between text-[10.5px] font-medium text-ao-muted whitespace-nowrap'
-              : 'text-[9.5px] font-medium text-ao-muted tracking-wide'
-          }`}
-        >
-          <span>
-            {leftRailExpanded ? `在岗智能体 (${installedCount}/${orderedAgents.length})` : '在岗'}
-          </span>
-          {leftRailExpanded && (
-            <span className="text-[9.5px] text-ao-muted/80 font-mono-tabular">点击 @点名</span>
-          )}
-        </div>
-
-        {/* 在岗智能体列表：收起态允许 tooltip 溢出，展开态支持纵向滚动 */}
-        <div
-          data-testid="rail-cli-slots"
-          className={`flex flex-col w-full min-h-0 flex-1 ${
-            leftRailExpanded
-              ? 'gap-1.5 overflow-y-auto pr-0.5'
-              : 'gap-2.5 items-center overflow-visible'
-          }`}
-        >
-          {orderedAgents.map((agent) => {
-            const cliTheme = getCliTheme(agent.id || agent.name, agent.kind);
-            const statusMeta = getAgentStatusMeta(agent.status);
-            const isSupervisor = agent.id === supervisorId;
-            const isSpinning =
-              agent.status === 'RUNNING' ||
-              agent.status === 'PLANNING' ||
-              agent.status === 'AWAITING_PLAN_APPROVAL';
-            const isReworking = agent.status === 'REWORKING';
-            const dotColor = isReworking
-              ? '#F97316'
-              : agent.installed && agent.status !== 'OFFLINE'
-                ? '#10B981'
-                : '#64748B';
-
-            const activeModelId = agent.quota?.modelId || agent.modelId || 'default';
-            const shortModel = formatShortModelName(activeModelId);
-            const usedTokLabel = formatUsedTokensLabel(agent.quota?.usedTokens);
-
-            if (leftRailExpanded) {
-              return (
+          {/* 展开态中区：最近会话直切 + 在岗智能体扁平列表 */}
+          <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-hidden">
+            {/* 区块 1：最近会话 */}
+            <section className="flex flex-col min-h-0 shrink-0">
+              <div className="px-1.5 pb-1 flex items-center justify-between text-[10.5px] font-medium text-ao-muted">
+                <span>最近会话</span>
                 <button
-                  key={agent.id}
                   type="button"
-                  data-testid={`rail-cli-slot-${agent.id}`}
-                  aria-label={`点击插入 @${agent.name}`}
-                  onClick={() => requestInsertMention(agent.name)}
-                  className={`w-full p-2 rounded-lg border text-left flex items-center gap-2 transition-all duration-150 cursor-pointer bg-ao-surface hover:bg-ao-hover shrink-0 ${
-                    !agent.installed ? 'opacity-50' : ''
-                  }`}
-                  style={{
-                    borderColor: isSupervisor ? cliTheme.brandColor : undefined,
-                    boxShadow: isSupervisor
-                      ? `0 0 10px -5px ${cliTheme.brandColor}70`
-                      : undefined,
-                  }}
+                  onClick={() => setHistoryDrawerOpen(true)}
+                  className="text-[10px] text-ao-muted hover:text-ao-primary font-mono-tabular transition-colors cursor-pointer"
                 >
-                  <div
-                    className="relative w-7 h-7 rounded-[7px] flex items-center justify-center shrink-0"
-                    style={{
-                      backgroundColor: cliTheme.softBg,
-                      border: `1px solid ${
-                        isSupervisor ? cliTheme.brandColor : cliTheme.borderTint
-                      }`,
-                    }}
-                  >
-                    <CliBrandIcon
-                      agentIdOrName={agent.id || agent.name}
-                      kind={agent.kind}
-                      size={14}
-                    />
-                    <span
-                      className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-ao-surface flex items-center justify-center"
-                      aria-hidden="true"
+                  全部 ({sessions.length})
+                </button>
+              </div>
+              <div className="max-h-[208px] overflow-y-auto space-y-0.5 pr-0.5">
+                {recentSessions.map((s) => {
+                  const isActive = s.id === activeSession?.id;
+                  const isBusy = s.planStatus === 'EXECUTING' || s.planStatus === 'PLANNING';
+                  return (
+                    <div
+                      key={s.id}
+                      className={`group relative flex items-center rounded-lg transition-colors ${
+                        isActive
+                          ? 'bg-ao-active text-ao-primary'
+                          : 'text-ao-secondary hover:bg-ao-hover hover:text-ao-primary'
+                      }`}
                     >
-                      {isSpinning ? (
-                        <Loader2
-                          className="w-2 h-2 animate-spin"
-                          style={{ color: statusMeta.color }}
-                        />
-                      ) : (
+                      {isActive && (
                         <span
-                          className="w-1.5 h-1.5 rounded-full"
-                          style={{ backgroundColor: dotColor }}
+                          aria-hidden="true"
+                          className="absolute left-0 top-1.5 bottom-1.5 w-[2.5px] rounded-full bg-sky-500"
                         />
                       )}
-                    </span>
-                  </div>
-
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="flex items-center gap-1 min-w-0">
-                        <span className="text-[11.5px] font-medium text-ao-primary whitespace-nowrap truncate">
-                          {agent.displayName}
+                      <button
+                        type="button"
+                        onClick={() => void switchSession(s.id)}
+                        title={s.title || '未命名会话'}
+                        className="flex-1 min-w-0 pl-2.5 pr-1.5 py-1.5 text-left flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <MessageSquare
+                          className={`w-3 h-3 shrink-0 ${
+                            isBusy
+                              ? 'text-emerald-500 animate-pulse'
+                              : isActive
+                                ? 'text-ao-accent'
+                                : 'text-ao-muted'
+                          }`}
+                        />
+                        <span
+                          className={`text-[11.5px] truncate flex-1 ${
+                            isActive ? 'font-semibold text-ao-primary' : 'font-normal'
+                          }`}
+                        >
+                          {s.title || '未命名会话'}
                         </span>
-                        {isSupervisor && (
-                          <Crown className="w-3 h-3 text-amber-500 shrink-0" />
+                        <span className="text-[9.5px] font-mono-tabular text-ao-muted shrink-0 group-hover:hidden">
+                          {formatRelativeTime(s.updatedAt)}
+                        </span>
+                      </button>
+
+                      {sessions.length > 1 && (
+                        <button
+                          type="button"
+                          aria-label={`删除会话 ${s.title}`}
+                          title="删除会话"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void deleteSession(s.id);
+                          }}
+                          className="hidden group-hover:flex w-6 h-6 mr-1 rounded items-center justify-center text-ao-muted hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* 区块 2：在岗智能体 */}
+            <section className="flex flex-col flex-1 min-h-0">
+              <div className="px-1.5 pb-1 flex items-center justify-between text-[10.5px] font-medium text-ao-muted shrink-0">
+                <span>
+                  在岗智能体 ({installedCount}/{orderedAgents.length})
+                </span>
+                <span className="text-[9.5px] text-ao-muted/80 font-mono-tabular">点击 @点名</span>
+              </div>
+
+              <div
+                data-testid="rail-cli-slots"
+                className="flex-1 min-h-0 overflow-y-auto space-y-0.5 pr-0.5"
+              >
+                {orderedAgents.map((agent) => {
+                  const cliTheme = getCliTheme(agent.id || agent.name, agent.kind);
+                  const statusMeta = getAgentStatusMeta(agent.status);
+                  const isSupervisor = agent.id === supervisorId;
+                  const isSpinning =
+                    agent.status === 'RUNNING' ||
+                    agent.status === 'PLANNING' ||
+                    agent.status === 'AWAITING_PLAN_APPROVAL';
+                  const isReworking = agent.status === 'REWORKING';
+                  const dotColor = isReworking
+                    ? '#F97316'
+                    : agent.installed && agent.status !== 'OFFLINE'
+                      ? '#10B981'
+                      : '#64748B';
+
+                  const activeModelId = agent.quota?.modelId || agent.modelId || 'default';
+                  const shortModel = formatShortModelName(activeModelId);
+                  const usedTokLabel = formatUsedTokensLabel(agent.quota?.usedTokens);
+
+                  return (
+                    <button
+                      key={agent.id}
+                      type="button"
+                      data-testid={`rail-cli-slot-${agent.id}`}
+                      aria-label={`点击插入 @${agent.name}`}
+                      onClick={() => requestInsertMention(agent.name)}
+                      className={`w-full px-2 py-1.5 rounded-lg text-left flex items-center gap-2 transition-colors cursor-pointer hover:bg-ao-hover ${
+                        !agent.installed ? 'opacity-45' : ''
+                      }`}
+                    >
+                      <div
+                        className="relative w-6 h-6 rounded-[6px] flex items-center justify-center shrink-0"
+                        style={getCliTileStyle(cliTheme)}
+                      >
+                        <CliBrandIcon
+                          agentIdOrName={agent.id || agent.name}
+                          kind={agent.kind}
+                          size={14}
+                          onTile
+                        />
+                        <span
+                          className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-ao-rail flex items-center justify-center"
+                          aria-hidden="true"
+                        >
+                          {isSpinning ? (
+                            <Loader2
+                              className="w-2 h-2 animate-spin"
+                              style={{ color: statusMeta.color }}
+                            />
+                          ) : (
+                            <span
+                              className="w-1.5 h-1.5 rounded-full"
+                              style={{ backgroundColor: dotColor }}
+                            />
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="min-w-0 flex-1 leading-tight">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="flex items-center gap-1 min-w-0">
+                            <span className="text-[11.5px] font-medium text-ao-primary truncate">
+                              {agent.displayName}
+                            </span>
+                            {isSupervisor && (
+                              <Crown className="w-3 h-3 text-amber-500 shrink-0" />
+                            )}
+                          </span>
+                          <span
+                            className="text-[9.5px] font-medium whitespace-nowrap shrink-0"
+                            style={{ color: agent.installed ? statusMeta.color : '#64748B' }}
+                          >
+                            {agent.installed ? statusMeta.label : '未安装'}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 flex items-center justify-between gap-1 text-[10px] font-mono-tabular text-ao-muted">
+                          <span className="truncate">{shortModel}</span>
+                          <span className="whitespace-nowrap shrink-0">{usedTokLabel}</span>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          </div>
+
+          {/* 展开态底部单行紧凑工具栏 */}
+          <div className="h-9 pt-1.5 border-t border-ao-hairline flex items-center justify-between gap-1 shrink-0">
+            <button
+              type="button"
+              data-testid="rail-cmd-palette-button"
+              aria-label="打开全局快捷指令面板 (⌘K)"
+              onClick={toggleCommandPalette}
+              title="快捷指令面板 (⌘K)"
+              className={`w-8 h-7 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
+                commandPaletteOpen
+                  ? 'bg-ao-active text-ao-accent'
+                  : 'text-ao-muted hover:text-ao-primary hover:bg-ao-hover'
+              }`}
+            >
+              <Command className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              data-testid="rail-relays-button"
+              aria-label="打开本地中转网关配置"
+              onClick={() => openSettings('relays')}
+              title="本地中转网关 (Magpie / CC Switch)"
+              className="w-8 h-7 rounded-md text-ao-muted hover:text-ao-primary hover:bg-ao-hover flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <Network className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              data-testid="rail-skills-button"
+              aria-label="打开 Skill 技能库管理"
+              onClick={() => openSettings('skills')}
+              title="Skill 技能库管理"
+              className="w-8 h-7 rounded-md text-ao-muted hover:text-ao-primary hover:bg-ao-hover flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <Puzzle className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              data-testid="rail-theme-button"
+              aria-label="切换外观主题亮度"
+              onClick={() => setThemeMode(NEXT_THEME[themeMode])}
+              title={`${themeLabel} (${THEME_SHORT_LABEL[themeMode]})`}
+              className="w-8 h-7 rounded-md text-ao-muted hover:text-ao-primary hover:bg-ao-hover flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <ThemeIcon className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              data-testid="rail-settings-button"
+              aria-label="打开系统设置"
+              onClick={() => openSettings('cli')}
+              title="系统设置 (⌘,)"
+              className="w-8 h-7 rounded-md text-ao-muted hover:text-ao-primary hover:bg-ao-hover flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <Settings className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          {/* 收起态 (52px) 极窄原生图标导轨 */}
+          <div className="flex flex-col gap-1.5 min-h-0 flex-1 w-full items-center">
+            <button
+              type="button"
+              onClick={() => void createSession()}
+              title="新建会话 (⌘⇧N)"
+              aria-label="新建会话"
+              className="w-8 h-8 rounded-lg bg-ao-surface hover:bg-ao-elevated border border-ao-hairline hover:border-ao-strong text-ao-primary flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            >
+              <Plus className="w-4 h-4 text-ao-accent" />
+            </button>
+
+            <button
+              type="button"
+              data-testid="rail-history-button"
+              aria-label="展开或收起历史会话与项目记忆"
+              aria-expanded={historyDrawerOpen}
+              onClick={() => setHistoryDrawerOpen(!historyDrawerOpen)}
+              title={`历史会话 (${sessions.length}) 与项目记忆 (${memories.length})`}
+              className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+                historyDrawerOpen
+                  ? 'bg-ao-active text-ao-accent'
+                  : 'text-ao-muted hover:text-ao-primary hover:bg-ao-hover'
+              }`}
+            >
+              <History className="w-4 h-4" />
+            </button>
+
+            <div className="h-[1px] bg-ao-hairline shrink-0 w-6 my-0.5" />
+
+            <span className="text-[9.5px] font-medium text-ao-muted tracking-wide shrink-0">
+              在岗
+            </span>
+
+            {/* 在岗智能体原生瓷砖列表 */}
+            <div
+              data-testid="rail-cli-slots"
+              className="flex flex-col w-full min-h-0 flex-1 gap-2.5 items-center overflow-visible"
+            >
+              {orderedAgents.map((agent) => {
+                const cliTheme = getCliTheme(agent.id || agent.name, agent.kind);
+                const statusMeta = getAgentStatusMeta(agent.status);
+                const isSupervisor = agent.id === supervisorId;
+                const isSpinning =
+                  agent.status === 'RUNNING' ||
+                  agent.status === 'PLANNING' ||
+                  agent.status === 'AWAITING_PLAN_APPROVAL';
+                const isReworking = agent.status === 'REWORKING';
+                const dotColor = isReworking
+                  ? '#F97316'
+                  : agent.installed && agent.status !== 'OFFLINE'
+                    ? '#10B981'
+                    : '#64748B';
+
+                const activeModelId = agent.quota?.modelId || agent.modelId || 'default';
+                const shortModel = formatShortModelName(activeModelId);
+                const usedTokLabel = formatUsedTokensLabel(agent.quota?.usedTokens);
+
+                return (
+                  <div key={agent.id} className="relative group/slot">
+                    <button
+                      type="button"
+                      data-testid={`rail-cli-slot-${agent.id}`}
+                      aria-label={`点击插入 @${agent.name}`}
+                      onClick={() => requestInsertMention(agent.name)}
+                      className={`relative w-9 h-9 rounded-[10px] flex items-center justify-center transition-all duration-150 cursor-pointer hover:-translate-y-[1px] ${
+                        !agent.installed ? 'opacity-45' : ''
+                      }`}
+                      style={getCliTileStyle(cliTheme, {
+                        isSupervisor,
+                        supervisorGapBg: 'var(--ao-bg-rail)',
+                      })}
+                    >
+                      <CliBrandIcon
+                        agentIdOrName={agent.id || agent.name}
+                        kind={agent.kind}
+                        size={20}
+                        onTile
+                      />
+
+                      {/* 右上角实时状态呼吸灯 */}
+                      <span
+                        className="absolute -top-1 -right-1 w-3 h-3 rounded-full bg-ao-rail flex items-center justify-center"
+                        aria-hidden="true"
+                      >
+                        {isSpinning ? (
+                          <Loader2
+                            className="w-2.5 h-2.5 animate-spin"
+                            style={{ color: statusMeta.color }}
+                          />
+                        ) : (
+                          <span
+                            className="w-2 h-2 rounded-full"
+                            style={{ backgroundColor: dotColor }}
+                          />
                         )}
                       </span>
-                      <span
-                        className="text-[9.5px] font-medium whitespace-nowrap shrink-0"
-                        style={{ color: agent.installed ? statusMeta.color : '#64748B' }}
-                      >
-                        {agent.installed ? statusMeta.label : '未安装'}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-1 text-[10px] font-mono-tabular text-ao-muted">
-                      <span className="truncate">{shortModel}</span>
-                      <span className="whitespace-nowrap shrink-0 text-ao-secondary">
-                        已用 {usedTokLabel}
-                      </span>
-                    </div>
-                  </div>
-                </button>
-              );
-            }
+                    </button>
 
-            return (
-              <div key={agent.id} className="relative group/slot">
-                <button
-                  type="button"
-                  data-testid={`rail-cli-slot-${agent.id}`}
-                  aria-label={`点击插入 @${agent.name}`}
-                  onClick={() => requestInsertMention(agent.name)}
-                  className={`relative w-9 h-9 rounded-[9px] flex items-center justify-center transition-all duration-150 cursor-pointer hover:-translate-y-[1px] ${
-                    !agent.installed ? 'opacity-45' : ''
-                  }`}
-                  style={{
-                    backgroundColor: cliTheme.softBg,
-                    border: `${isSupervisor ? '1.5px' : '1px'} solid ${
-                      isSupervisor ? cliTheme.brandColor : cliTheme.borderTint
-                    }`,
-                    boxShadow: isSupervisor ? `0 0 12px -4px ${cliTheme.brandColor}80` : undefined,
-                  }}
-                >
-                  <CliBrandIcon
-                    agentIdOrName={agent.id || agent.name}
-                    kind={agent.kind}
-                    size={16}
-                  />
-
-                  {/* 右上角实时状态呼吸灯 */}
-                  <span
-                    className="absolute -top-1 -right-1 w-3 h-3 rounded-full bg-ao-rail flex items-center justify-center"
-                    aria-hidden="true"
-                  >
-                    {isSpinning ? (
-                      <Loader2
-                        className="w-2.5 h-2.5 animate-spin"
-                        style={{ color: statusMeta.color }}
-                      />
-                    ) : (
-                      <span
-                        className="w-2 h-2 rounded-full"
-                        style={{ backgroundColor: dotColor }}
-                      />
-                    )}
-                  </span>
-                </button>
-
-                {/* Hover 右侧悬浮名片 */}
-                <div
-                  role="tooltip"
-                  className="pointer-events-none opacity-0 translate-x-1 group-hover/slot:opacity-100 group-hover/slot:translate-x-0 transition-all duration-150 absolute left-[48px] top-1/2 -translate-y-1/2 z-50 w-max max-w-[230px] px-2.5 py-2 rounded-lg bg-ao-surface border border-ao-strong shadow-ao-card"
-                >
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[12px] font-semibold text-ao-primary whitespace-nowrap">
-                      {agent.displayName}
-                    </span>
-                    {isSupervisor && <Crown className="w-3 h-3 text-amber-500 shrink-0" />}
-                    <span
-                      className="text-[9.5px] px-1 py-0.2 rounded font-mono-tabular uppercase border"
-                      style={{
-                        color: cliTheme.brandColor,
-                        backgroundColor: cliTheme.softBg,
-                        borderColor: cliTheme.borderTint,
-                      }}
+                    {/* Hover 右侧悬浮名片 */}
+                    <div
+                      role="tooltip"
+                      className="pointer-events-none opacity-0 translate-x-1 group-hover/slot:opacity-100 group-hover/slot:translate-x-0 transition-all duration-150 absolute left-[46px] top-1/2 -translate-y-1/2 z-50 w-max max-w-[230px] px-2.5 py-2 rounded-lg bg-ao-surface border border-ao-strong shadow-ao-modal"
                     >
-                      {cliTheme.badgeLabel}
-                    </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[12px] font-semibold text-ao-primary whitespace-nowrap">
+                          {agent.displayName}
+                        </span>
+                        {isSupervisor && <Crown className="w-3 h-3 text-amber-500 shrink-0" />}
+                        <span
+                          className="text-[9.5px] px-1 py-0.2 rounded font-mono-tabular uppercase border"
+                          style={{
+                            color: cliTheme.brandColor,
+                            backgroundColor: cliTheme.softBg,
+                            borderColor: cliTheme.borderTint,
+                          }}
+                        >
+                          {cliTheme.badgeLabel}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex items-center gap-2 text-[10.5px] text-ao-muted whitespace-nowrap">
+                        <span style={{ color: statusMeta.color }} className="font-medium">
+                          ● {agent.installed ? statusMeta.label : '未安装'}
+                        </span>
+                        <span>·</span>
+                        <span className="font-mono-tabular">{shortModel}</span>
+                        <span>·</span>
+                        <span className="font-mono-tabular">已用 {usedTokLabel}</span>
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-ao-muted font-mono-tabular">
+                        点击插入 @{agent.name}
+                      </div>
+                    </div>
                   </div>
-                  <div className="mt-1 flex items-center gap-2 text-[10.5px] text-ao-muted whitespace-nowrap">
-                    <span style={{ color: statusMeta.color }} className="font-medium">
-                      ● {agent.installed ? statusMeta.label : '未安装'}
-                    </span>
-                    <span>·</span>
-                    <span className="font-mono-tabular">点击插入 @{agent.name}</span>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
+                );
+              })}
+            </div>
+          </div>
 
-      {/* 下区：⌘K 快捷面板 + 本地中转 + Skill 库 + 外观切换 + 系统设置 */}
-      <div
-        className={`flex flex-col gap-1.5 w-full shrink-0 pt-2 border-t border-ao-hairline ${
-          leftRailExpanded ? 'items-stretch' : 'items-center'
-        }`}
-      >
-        <button
-          type="button"
-          data-testid="rail-cmd-palette-button"
-          aria-label="打开全局快捷指令面板 (⌘K)"
-          onClick={toggleCommandPalette}
-          title="全局快捷指令面板 (⌘K)"
-          className={`rounded-lg border flex transition-colors cursor-pointer ${
-            leftRailExpanded
-              ? 'w-full h-8 px-2.5 items-center justify-between gap-2'
-              : 'w-9 h-9 flex-col items-center justify-center'
-          } ${
-            commandPaletteOpen
-              ? 'bg-ao-active border-ao-accent text-ao-accent'
-              : 'bg-ao-surface border-ao-hairline text-ao-muted hover:text-ao-primary hover:border-ao-strong'
-          }`}
-        >
-          {leftRailExpanded ? (
-            <>
-              <span className="flex items-center gap-2 min-w-0">
-                <Command className="w-3.5 h-3.5 shrink-0" />
-                <span className="text-[12px] text-ao-primary whitespace-nowrap truncate">
-                  快捷指令面板
-                </span>
-              </span>
-              <span className="px-1.5 py-0.5 rounded bg-ao-elevated border border-ao-hairline text-[9.5px] font-mono-tabular text-ao-secondary shrink-0">
-                ⌘K
-              </span>
-            </>
-          ) : (
-            <>
+          {/* 收起态底部轻量幽灵工具栏 */}
+          <div className="flex flex-col gap-1 w-full shrink-0 pt-1.5 border-t border-ao-hairline items-center">
+            <button
+              type="button"
+              data-testid="rail-cmd-palette-button"
+              aria-label="打开全局快捷指令面板 (⌘K)"
+              onClick={toggleCommandPalette}
+              title="快捷指令面板 (⌘K)"
+              className={`w-8 h-8 rounded-lg flex flex-col items-center justify-center transition-colors cursor-pointer ${
+                commandPaletteOpen
+                  ? 'bg-ao-active text-ao-accent'
+                  : 'text-ao-muted hover:text-ao-primary hover:bg-ao-hover'
+              }`}
+            >
               <Command className="w-3.5 h-3.5" />
-              <span className="text-[8.5px] font-mono-tabular leading-none mt-0.5">⌘K</span>
-            </>
-          )}
-        </button>
+              <span className="text-[8px] font-mono-tabular leading-none mt-0.5">⌘K</span>
+            </button>
 
-        <button
-          type="button"
-          data-testid="rail-relays-button"
-          aria-label="打开本地中转网关配置"
-          onClick={() => openSettings('relays')}
-          title="本地中转网关 (Magpie / CC Switch)"
-          className={`rounded-lg bg-ao-surface border border-ao-hairline text-ao-muted hover:text-ao-primary hover:border-ao-strong flex items-center transition-colors cursor-pointer ${
-            leftRailExpanded ? 'w-full h-8 px-2.5 gap-2 justify-start' : 'w-9 h-9 justify-center'
-          }`}
-        >
-          <Network className="w-4 h-4 shrink-0" />
-          {leftRailExpanded && (
-            <span className="text-[12px] text-ao-primary whitespace-nowrap truncate">
-              本地中转网关
-            </span>
-          )}
-        </button>
+            <button
+              type="button"
+              data-testid="rail-relays-button"
+              aria-label="打开本地中转网关配置"
+              onClick={() => openSettings('relays')}
+              title="本地中转网关 (Magpie / CC Switch)"
+              className="w-8 h-8 rounded-lg text-ao-muted hover:text-ao-primary hover:bg-ao-hover flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <Network className="w-4 h-4" />
+            </button>
 
-        <button
-          type="button"
-          data-testid="rail-skills-button"
-          aria-label="打开 Skill 技能库管理"
-          onClick={() => openSettings('skills')}
-          title="Skill 技能库管理"
-          className={`rounded-lg bg-ao-surface border border-ao-hairline text-ao-muted hover:text-ao-primary hover:border-ao-strong flex items-center transition-colors cursor-pointer ${
-            leftRailExpanded ? 'w-full h-8 px-2.5 gap-2 justify-start' : 'w-9 h-9 justify-center'
-          }`}
-        >
-          <Puzzle className="w-4 h-4 shrink-0" />
-          {leftRailExpanded && (
-            <span className="text-[12px] text-ao-primary whitespace-nowrap truncate">
-              Skill 技能库
-            </span>
-          )}
-        </button>
+            <button
+              type="button"
+              data-testid="rail-skills-button"
+              aria-label="打开 Skill 技能库管理"
+              onClick={() => openSettings('skills')}
+              title="Skill 技能库管理"
+              className="w-8 h-8 rounded-lg text-ao-muted hover:text-ao-primary hover:bg-ao-hover flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <Puzzle className="w-4 h-4" />
+            </button>
 
-        <button
-          type="button"
-          data-testid="rail-theme-button"
-          aria-label="切换外观主题亮度"
-          onClick={() => setThemeMode(NEXT_THEME[themeMode])}
-          title={themeLabel}
-          className={`rounded-lg bg-ao-surface border border-ao-hairline text-ao-muted hover:text-ao-primary hover:border-ao-strong flex items-center transition-colors cursor-pointer ${
-            leftRailExpanded ? 'w-full h-8 px-2.5 gap-2 justify-start' : 'w-9 h-9 justify-center'
-          }`}
-        >
-          <ThemeIcon className="w-4 h-4 shrink-0" />
-          {leftRailExpanded && (
-            <span className="text-[12px] text-ao-primary whitespace-nowrap truncate">
-              {THEME_SHORT_LABEL[themeMode]}
-            </span>
-          )}
-        </button>
+            <button
+              type="button"
+              data-testid="rail-theme-button"
+              aria-label="切换外观主题亮度"
+              onClick={() => setThemeMode(NEXT_THEME[themeMode])}
+              title={themeLabel}
+              className="w-8 h-8 rounded-lg text-ao-muted hover:text-ao-primary hover:bg-ao-hover flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <ThemeIcon className="w-4 h-4" />
+            </button>
 
-        <button
-          type="button"
-          data-testid="rail-settings-button"
-          aria-label="打开系统设置"
-          onClick={() => openSettings('providers')}
-          title="系统设置（模型 / 路由 / Skill / CLI 商店）"
-          className={`rounded-lg bg-ao-surface border border-ao-hairline text-ao-muted hover:text-ao-primary hover:border-ao-strong flex items-center transition-colors cursor-pointer ${
-            leftRailExpanded ? 'w-full h-8 px-2.5 gap-2 justify-start' : 'w-9 h-9 justify-center'
-          }`}
-        >
-          <Settings className="w-4 h-4 shrink-0" />
-          {leftRailExpanded && (
-            <span className="text-[12px] text-ao-primary whitespace-nowrap truncate">
-              系统设置
-            </span>
-          )}
-        </button>
-      </div>
+            <button
+              type="button"
+              data-testid="rail-settings-button"
+              aria-label="打开系统设置"
+              onClick={() => openSettings('cli')}
+              title="系统设置 (⌘,)"
+              className="w-8 h-8 rounded-lg text-ao-muted hover:text-ao-primary hover:bg-ao-hover flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+          </div>
+        </>
+      )}
     </aside>
   );
 };

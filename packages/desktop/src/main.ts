@@ -1,0 +1,259 @@
+import path from 'node:path';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeTheme,
+  shell,
+  type MenuItemConstructorOptions,
+} from 'electron';
+import { KernelProcessManager } from './kernel-manager';
+import type { DesktopMenuAction } from './preload';
+
+const kernelManager = new KernelProcessManager();
+let mainWindow: BrowserWindow | null = null;
+let targetUrl = '';
+let isQuitting = false;
+
+function dispatchMenuAction(action: DesktopMenuAction): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('desktop:menu-action', action);
+}
+
+function buildApplicationMenu(): void {
+  const isMac = process.platform === 'darwin';
+
+  const template: MenuItemConstructorOptions[] = [
+    ...(isMac
+      ? [
+          {
+            label: app.name,
+            submenu: [
+              { role: 'about', label: '关于 AgentOffice' },
+              { type: 'separator' },
+              {
+                label: '系统设置…',
+                accelerator: 'CmdOrCtrl+,',
+                click: () => dispatchMenuAction('open-settings'),
+              },
+              { type: 'separator' },
+              { role: 'services', label: '服务' },
+              { type: 'separator' },
+              { role: 'hide', label: '隐藏 AgentOffice' },
+              { role: 'hideOthers', label: '隐藏其他' },
+              { role: 'unhide', label: '全部显示' },
+              { type: 'separator' },
+              { role: 'quit', label: '退出 AgentOffice' },
+            ] as MenuItemConstructorOptions[],
+          },
+        ]
+      : []),
+    {
+      label: '文件',
+      submenu: [
+        {
+          label: '新建会话',
+          accelerator: 'CmdOrCtrl+N',
+          click: () => dispatchMenuAction('new-session'),
+        },
+        {
+          label: '打开本地项目目录…',
+          accelerator: 'CmdOrCtrl+O',
+          click: () => dispatchMenuAction('open-workspace'),
+        },
+        { type: 'separator' },
+        ...(isMac ? [{ role: 'close', label: '关闭窗口' }] : [{ role: 'quit', label: '退出' }]),
+      ] as MenuItemConstructorOptions[],
+    },
+    {
+      label: '编辑',
+      submenu: [
+        { role: 'undo', label: '撤销' },
+        { role: 'redo', label: '重做' },
+        { type: 'separator' },
+        { role: 'cut', label: '剪切' },
+        { role: 'copy', label: '复制' },
+        { role: 'paste', label: '粘贴' },
+        { role: 'selectAll', label: '全选' },
+      ],
+    },
+    {
+      label: '视图',
+      submenu: [
+        {
+          label: '切换左侧栏',
+          accelerator: 'CmdOrCtrl+B',
+          click: () => dispatchMenuAction('toggle-sidebar'),
+        },
+        {
+          label: '切换终端与监视栏',
+          accelerator: 'CmdOrCtrl+J',
+          click: () => dispatchMenuAction('toggle-inspector'),
+        },
+        {
+          label: '全局快捷指令面板',
+          accelerator: 'CmdOrCtrl+K',
+          click: () => dispatchMenuAction('command-palette'),
+        },
+        { type: 'separator' },
+        { role: 'reload', label: '重新加载界面' },
+        { role: 'forceReload', label: '强制重新加载' },
+        { role: 'toggleDevTools', label: '开发者工具' },
+        { type: 'separator' },
+        { role: 'resetZoom', label: '实际大小' },
+        { role: 'zoomIn', label: '放大' },
+        { role: 'zoomOut', label: '缩小' },
+        { type: 'separator' },
+        { role: 'togglefullscreen', label: '切换全屏' },
+      ],
+    },
+    {
+      label: '窗口',
+      submenu: [
+        { role: 'minimize', label: '最小化' },
+        { role: 'zoom', label: '缩放' },
+        ...(isMac
+          ? [{ type: 'separator' }, { role: 'front', label: '前置全部窗口' }]
+          : []),
+      ] as MenuItemConstructorOptions[],
+    },
+  ];
+
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+function createMainWindow(urlToLoad: string): BrowserWindow {
+  const isMac = process.platform === 'darwin';
+  const preloadPath = path.join(__dirname, 'preload.cjs');
+
+  const win = new BrowserWindow({
+    width: 1380,
+    height: 880,
+    minWidth: 960,
+    minHeight: 620,
+    show: false,
+    title: 'AgentOffice',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#0c0e13' : '#f2f4f7',
+    ...(isMac
+      ? {
+          titleBarStyle: 'hiddenInset' as const,
+          trafficLightPosition: { x: 14, y: 13 },
+        }
+      : {}),
+    webPreferences: {
+      preload: preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+    },
+  });
+
+  win.once('ready-to-show', () => {
+    if (!win.isDestroyed()) {
+      win.show();
+    }
+  });
+
+  // 外部链接交由系统默认浏览器打开，避免劫持当前桌面主窗体
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+    }
+  });
+
+  void win.loadURL(urlToLoad);
+  return win;
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('desktop:select-workspace', async () => {
+    const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const result = owner
+      ? await dialog.showOpenDialog(owner, {
+          title: '选择本地代码仓库或工作目录',
+          buttonLabel: '打开工作区',
+          properties: ['openDirectory', 'createDirectory'],
+        })
+      : await dialog.showOpenDialog({
+          title: '选择本地代码仓库或工作目录',
+          buttonLabel: '打开工作区',
+          properties: ['openDirectory', 'createDirectory'],
+        });
+    if (result.canceled || result.filePaths.length === 0) {
+      return null;
+    }
+    return result.filePaths[0];
+  });
+
+  ipcMain.handle('desktop:open-external', async (_event, rawUrl: string) => {
+    if (typeof rawUrl === 'string' && /^https?:\/\//i.test(rawUrl)) {
+      await shell.openExternal(rawUrl);
+    }
+  });
+}
+
+// 单实例锁：重复打开直接激活已有主窗口
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    } else if (targetUrl) {
+      mainWindow = createMainWindow(targetUrl);
+    }
+  });
+
+  app.whenReady().then(async () => {
+    registerIpcHandlers();
+    buildApplicationMenu();
+
+    try {
+      const devUrl = process.env.AGENT_OFFICE_DEV_URL?.trim();
+      const kernel = await kernelManager.start({
+        preferredPort: 3001,
+        reuseHealthyDevKernel: Boolean(devUrl),
+      });
+
+      targetUrl = devUrl || kernel.baseUrl;
+      mainWindow = createMainWindow(targetUrl);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      dialog.showErrorBox('AgentOffice 启动失败', `无法启动本地调度内核：\n\n${msg}`);
+      app.quit();
+    }
+  });
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0 && targetUrl && !isQuitting) {
+      mainWindow = createMainWindow(targetUrl);
+    }
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
+  });
+
+  app.on('before-quit', (e) => {
+    if (isQuitting) return;
+    isQuitting = true;
+    e.preventDefault();
+    void kernelManager.stop().finally(() => {
+      app.exit(0);
+    });
+  });
+}

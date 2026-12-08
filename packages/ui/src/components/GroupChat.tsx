@@ -51,11 +51,12 @@ import {
   formatBytes,
   formatDuration,
   formatTimeHms,
+  formatWorkspaceSegments,
   getAgentStatusMeta,
   getThreadStatusMeta,
   SPRING_CONFIG,
 } from '../utils/format';
-import { CliBrandIcon, getCliTheme } from '../utils/cliTheme';
+import { CliBrandIcon, getCliTheme, getCliTileStyle } from '../utils/cliTheme';
 import { groupThreadsIntoRuns } from '../utils/threadBatches';
 
 /**
@@ -1226,6 +1227,8 @@ export const GroupChat: React.FC = () => {
   const messages = useOfficeStore((s) => s.messages);
   const threads = useOfficeStore((s) => s.threads);
   const skills = useOfficeStore((s) => s.skills);
+  const memories = useOfficeStore((s) => s.memories);
+  const workspacePath = useOfficeStore((s) => s.workspacePath);
   const selectedThreadId = useOfficeStore((s) => s.selectedThreadId);
   const pendingMentionInsert = useOfficeStore((s) => s.pendingMentionInsert);
   const thinkingMode = useOfficeStore((s) => s.thinkingMode);
@@ -1333,12 +1336,12 @@ export const GroupChat: React.FC = () => {
     return () => window.removeEventListener('ao:insert-composer-text', onInsert);
   }, []);
 
-  // 输入框随内容自动增高（104px 起步，最高 240px）
+  // 输入框随内容自动增高（82px 起步，最高 220px）
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    const nextHeight = Math.min(240, Math.max(104, el.scrollHeight));
+    const nextHeight = Math.min(220, Math.max(82, el.scrollHeight));
     el.style.height = `${nextHeight}px`;
   }, [inputText]);
 
@@ -1723,11 +1726,46 @@ export const GroupChat: React.FC = () => {
     });
   };
 
-  const quickPrompts = [
-    '梳理当前项目架构并规划优化任务',
-    '结合 /skill:qa-verification 执行质量审查',
-    readyAgents[0] ? `@${readyAgents[0].name} 检查仓库状态并生成简报` : '',
-  ].filter(Boolean);
+  const supTheme = getCliTheme(
+    supervisorAgent?.id || supervisorAgent?.name,
+    supervisorAgent?.kind,
+  );
+  const fullWorkspacePath = activeSession?.workspacePath || workspacePath || '';
+  const workspaceSegments = useMemo(
+    () => formatWorkspaceSegments(fullWorkspacePath),
+    [fullWorkspacePath],
+  );
+  const workspaceDisplayName =
+    workspaceSegments[workspaceSegments.length - 1] || 'AgentOffice';
+
+  const quickPromptCards = [
+    {
+      title: '梳理架构与任务规划',
+      prompt: '梳理当前项目架构并规划优化任务',
+      Icon: LayoutGrid,
+      tone: 'text-sky-500',
+    },
+    {
+      title: '执行质量审查 SOP',
+      prompt: '结合 /skill:qa-verification 执行质量审查',
+      Icon: ShieldCheck,
+      tone: 'text-emerald-500',
+    },
+    {
+      title: readyAgents[0] ? `让 ${readyAgents[0].displayName} 巡检仓库` : '检查代码健康度',
+      prompt: readyAgents[0]
+        ? `@${readyAgents[0].name} 检查仓库状态并生成简报`
+        : '检查仓库当前 Git 状态、测试与待处理风险',
+      Icon: Terminal,
+      tone: 'text-amber-500',
+    },
+    {
+      title: '排查并重构关键路径',
+      prompt: '扫描最近改动与潜在缺陷，提出安全重构方案',
+      Icon: Sparkles,
+      tone: 'text-purple-500',
+    },
+  ];
 
   return (
     <div
@@ -1795,18 +1833,16 @@ export const GroupChat: React.FC = () => {
                       : 'border-ao-hairline opacity-55'
                   }`}
                 >
-                  {/* 品牌色 SVG 图标底板 */}
+                  {/* 品牌原生 App Icon 瓷砖底板 */}
                   <span
-                    className="w-5 h-5 rounded-md border flex items-center justify-center shrink-0"
-                    style={{
-                      backgroundColor: cliTheme.softBg,
-                      borderColor: cliTheme.borderTint,
-                    }}
+                    className="w-5 h-5 rounded-[5px] flex items-center justify-center shrink-0"
+                    style={getCliTileStyle(cliTheme)}
                   >
                     <CliBrandIcon
                       agentIdOrName={agent.id || agent.name}
                       kind={agent.kind}
                       size={12}
+                      onTile
                     />
                   </span>
 
@@ -1861,72 +1897,88 @@ export const GroupChat: React.FC = () => {
       <div ref={timelineScrollRef} className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6">
         <div className="w-full max-w-[840px] mx-auto h-full flex flex-col">
           {mainChatMessages.length === 0 && !showSyntheticLatestFeedback ? (
-            <div className="flex-1 flex flex-col items-center justify-end pb-6 text-center">
-              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-ao-surface border border-ao-hairline text-[11.5px] text-ao-secondary mb-3 shadow-sm">
-                <Crown className="w-3.5 h-3.5 text-amber-500" />
-                <span>
-                  主控{' '}
-                  <strong className="text-ao-primary font-medium">
-                    {supervisorAgent?.displayName ?? '未配置'}
-                  </strong>{' '}
-                  就绪
-                </span>
-                <span className="text-ao-muted">·</span>
-                <span className="font-mono-tabular text-ao-muted">
-                  {readyAgents.length} 个工位在线
-                </span>
+            <div className="flex-1 flex flex-col items-center justify-end pb-8 text-center">
+              <div
+                className="w-11 h-11 rounded-[13px] flex items-center justify-center mb-3.5"
+                style={getCliTileStyle(supTheme)}
+              >
+                <CliBrandIcon
+                  agentIdOrName={supervisorAgent?.id || supervisorAgent?.name}
+                  kind={supervisorAgent?.kind}
+                  size={24}
+                  onTile
+                />
               </div>
 
-              <h2 className="text-[16px] font-medium tracking-tight text-ao-primary">
-                与主 Agent 直接对话、下达任务或按需弹出工作台浮窗
+              <h2 className="text-[17px] font-semibold tracking-tight text-ao-primary">
+                {workspaceDisplayName} · 协同工作台
               </h2>
-              <p className="text-[12.5px] text-ao-muted mt-1.5 max-w-[520px]">
-                主窗口专注呈现你与主 Agent 的对话及工作任务结果反馈；需要查看 2D 路由、3D 办公室或完整成员列表时点击顶栏随时弹出浮窗。
-              </p>
+              <div className="mt-1.5 inline-flex flex-wrap items-center justify-center gap-1.5 text-[11.5px] text-ao-muted">
+                <span className="inline-flex items-center gap-1 text-ao-secondary">
+                  <Crown className="w-3 h-3 text-amber-500" />
+                  <span>主控 {supervisorAgent?.displayName ?? '未配置'}</span>
+                </span>
+                <span>·</span>
+                <span className="font-mono-tabular">{readyAgents.length} 个工位在线</span>
+                <span>·</span>
+                <span className="font-mono-tabular">{memories.length} 条长期记忆</span>
+              </div>
 
-              {/* 按需浮窗快捷胶囊 + 快捷指令 */}
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              {/* 2 列桌面级快捷研发建议卡片 */}
+              <div className="mt-5 grid grid-cols-1 sm:grid-cols-2 gap-2 max-w-[640px] w-full text-left">
+                {quickPromptCards.map((card) => (
+                  <button
+                    key={card.title}
+                    type="button"
+                    onClick={() => {
+                      setInputText(card.prompt);
+                      textareaRef.current?.focus();
+                    }}
+                    className="group p-3 rounded-xl bg-ao-surface hover:bg-ao-elevated border border-ao-hairline hover:border-ao-strong transition-all flex items-start gap-2.5 cursor-pointer"
+                  >
+                    <card.Icon className={`w-4 h-4 mt-0.5 shrink-0 ${card.tone}`} />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[12px] font-medium text-ao-primary flex items-center justify-between gap-1">
+                        <span className="truncate">{card.title}</span>
+                        <ArrowUpRight className="w-3 h-3 text-ao-muted opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
+                      </div>
+                      <div className="text-[11px] text-ao-muted truncate mt-0.5">
+                        {card.prompt}
+                      </div>
+                    </div>
+                  </button>
+                ))}
+              </div>
+
+              {/* 低调克制的浮窗入口链接 */}
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5 text-[11px] text-ao-muted">
+                <span>视图浮窗:</span>
                 <button
                   type="button"
                   onClick={() => openStageFloat('2d')}
-                  className="h-7 px-3 rounded-full bg-ao-surface hover:bg-ao-elevated border border-ao-hairline hover:border-ao-accent text-[11.5px] text-ao-primary flex items-center gap-1.5 transition-colors cursor-pointer"
+                  className="px-2 py-0.5 rounded-md hover:bg-ao-hover hover:text-ao-primary inline-flex items-center gap-1 transition-colors cursor-pointer"
                 >
                   <LayoutGrid className="w-3 h-3 text-ao-accent" />
-                  <span>打开 2D 路由浮窗</span>
+                  <span>2D 拓扑</span>
                 </button>
+                <span>·</span>
                 <button
                   type="button"
                   onClick={() => openStageFloat('3d')}
-                  className="h-7 px-3 rounded-full bg-ao-surface hover:bg-ao-elevated border border-ao-hairline hover:border-ao-accent text-[11.5px] text-ao-primary flex items-center gap-1.5 transition-colors cursor-pointer"
+                  className="px-2 py-0.5 rounded-md hover:bg-ao-hover hover:text-ao-primary inline-flex items-center gap-1 transition-colors cursor-pointer"
                 >
                   <Box className="w-3 h-3 text-ao-accent" />
-                  <span>打开 3D 办公室</span>
+                  <span>3D 办公室</span>
                 </button>
+                <span>·</span>
                 <button
                   type="button"
                   onClick={() => openStageFloat('list')}
-                  className="h-7 px-3 rounded-full bg-ao-surface hover:bg-ao-elevated border border-ao-hairline hover:border-ao-accent text-[11.5px] text-ao-primary flex items-center gap-1.5 transition-colors cursor-pointer"
+                  className="px-2 py-0.5 rounded-md hover:bg-ao-hover hover:text-ao-primary inline-flex items-center gap-1 transition-colors cursor-pointer"
                 >
                   <Users className="w-3 h-3 text-emerald-500" />
-                  <span>查看完整办公列表</span>
+                  <span>完整办公列表</span>
                 </button>
-              </div>
-
-              {/* 快捷指令微标签 */}
-              <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5">
-                {quickPrompts.map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    onClick={() => {
-                      setInputText(prompt);
-                      textareaRef.current?.focus();
-                    }}
-                    className="h-7 px-3 rounded-full bg-ao-surface hover:bg-ao-elevated border border-ao-hairline hover:border-ao-strong text-[11.5px] text-ao-secondary hover:text-ao-primary transition-colors cursor-pointer"
-                  >
-                    {prompt}
-                  </button>
-                ))}
               </div>
             </div>
           ) : (
@@ -2236,7 +2288,7 @@ export const GroupChat: React.FC = () => {
           {/* 沉浸式悬浮指令输入舱 */}
           <div
             data-testid="immersive-composer"
-            className="rounded-xl bg-ao-surface border border-ao-hairline focus-within:border-ao-strong shadow-ao-card transition-colors"
+            className="rounded-2xl bg-ao-surface border border-ao-hairline ao-composer-shell transition-all"
           >
             {/* 待发送附件胶囊条 */}
             <AnimatePresence>
@@ -2293,7 +2345,7 @@ export const GroupChat: React.FC = () => {
               )}
             </AnimatePresence>
 
-            {/* 宽敞多行指令输入框（min-h-[104px]，随内容自动撑高至 240px） */}
+            {/* 宽敞多行指令输入框（min-h-[82px]，随内容自动撑高至 220px） */}
             <textarea
               ref={textareaRef}
               data-testid="composer-textarea"
@@ -2307,12 +2359,12 @@ export const GroupChat: React.FC = () => {
               onKeyDown={handleTextareaKeyDown}
               onPaste={handlePaste}
               placeholder="输入研发指令，@点名直通 Agent，/ 选择 Skill，或直接拖入 SPEC 文档与 UI 截图..."
-              className="w-full min-h-[104px] max-h-[240px] bg-transparent p-3.5 text-[14px] leading-[1.6] text-ao-primary placeholder:text-ao-muted outline-none resize-none overflow-y-auto"
+              className="w-full min-h-[82px] max-h-[220px] bg-transparent px-4 pt-3.5 pb-2 text-[13.5px] leading-[1.6] text-ao-primary placeholder:text-ao-muted outline-none resize-none overflow-y-auto"
             />
 
-            {/* 精细工具底栏：左侧带快捷键胶囊微按钮 + 右侧高对比度 发送 ⌘⏎ */}
-            <div className="px-3.5 pb-3 pt-2 border-t border-ao-hairline flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5">
+            {/* 轻量工具底栏：左侧无框幽灵微按钮 + 右侧紧凑高对比 发送 ⌘⏎ */}
+            <div className="px-3.5 pb-2.5 pt-2 border-t border-ao-hairline flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1">
                 {/* 隐藏文件选择器 */}
                 <input
                   ref={fileInputRef}
@@ -2325,37 +2377,31 @@ export const GroupChat: React.FC = () => {
                   }}
                 />
 
-                {/* 胶囊微按钮 1：@ 点名 */}
+                {/* 微按钮 1：@ 点名 */}
                 <button
                   type="button"
                   data-testid="composer-pill-mention"
                   onClick={() => insertTriggerChar('@')}
                   title="插入 @ 点名直通智能体"
-                  className="h-7 px-2.5 rounded-full bg-ao-elevated hover:bg-ao-active border border-ao-hairline hover:border-ao-strong text-[11.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1.5 transition-colors cursor-pointer"
+                  className="h-7 px-2 rounded-md hover:bg-ao-hover text-[11.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 transition-colors cursor-pointer"
                 >
                   <AtSign className="w-3.5 h-3.5 text-ao-muted" />
                   <span>点名</span>
-                  <kbd className="px-1 py-0.2 rounded bg-ao-surface border border-ao-hairline text-[10px] font-mono-tabular text-ao-muted">
-                    @
-                  </kbd>
                 </button>
 
-                {/* 胶囊微按钮 2：技能 SOP */}
+                {/* 微按钮 2：技能 SOP */}
                 <button
                   type="button"
                   data-testid="composer-pill-skill"
                   onClick={() => insertTriggerChar('/')}
                   title="选择或挂载 Skill 技能 SOP"
-                  className="h-7 px-2.5 rounded-full bg-ao-elevated hover:bg-ao-active border border-ao-hairline hover:border-ao-strong text-[11.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1.5 transition-colors cursor-pointer"
+                  className="h-7 px-2 rounded-md hover:bg-ao-hover text-[11.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 transition-colors cursor-pointer"
                 >
                   <Puzzle className="w-3.5 h-3.5 text-amber-500" />
-                  <span>技能 SOP</span>
-                  <kbd className="px-1 py-0.2 rounded bg-ao-surface border border-ao-hairline text-[10px] font-mono-tabular text-ao-muted">
-                    /
-                  </kbd>
+                  <span>技能</span>
                 </button>
 
-                {/* 胶囊微按钮 2.5：前置规范快捷开关 */}
+                {/* 微按钮 2.5：前置规范快捷开关 */}
                 {enabledPrerequisiteSkills.length > 0 ? (
                   <button
                     type="button"
@@ -2368,10 +2414,10 @@ export const GroupChat: React.FC = () => {
                             .join('、')}），点击可在本轮临时暂停自动注入`
                         : '前置技能已在本轮暂停注入，点击恢复自动注入'
                     }
-                    className={`h-7 px-2.5 rounded-full border text-[11.5px] flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+                    className={`h-7 px-2 rounded-md text-[11.5px] flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
                       prerequisitesActive
-                        ? 'bg-amber-500/12 hover:bg-amber-500/20 border-amber-500/35 text-amber-700 dark:text-amber-300'
-                        : 'bg-ao-elevated hover:bg-ao-active border-ao-hairline text-ao-muted'
+                        ? 'bg-amber-500/12 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                        : 'hover:bg-ao-hover text-ao-muted hover:text-ao-primary'
                     }`}
                   >
                     <ShieldCheck
@@ -2381,8 +2427,8 @@ export const GroupChat: React.FC = () => {
                     />
                     <span className="font-mono-tabular">
                       {prerequisitesActive
-                        ? `前置 · ${enabledPrerequisiteSkills.length}`
-                        : '前置 · 已暂停'}
+                        ? `前置·${enabledPrerequisiteSkills.length}`
+                        : '前置·暂停'}
                     </span>
                   </button>
                 ) : (
@@ -2391,30 +2437,27 @@ export const GroupChat: React.FC = () => {
                     data-testid="composer-pill-prerequisites-empty"
                     onClick={() => openSettings('skills')}
                     title="暂无启用中的前置技能，点击前往技能库配置"
-                    className="h-7 px-2.5 rounded-full bg-ao-elevated hover:bg-ao-active border border-ao-hairline text-[11.5px] text-ao-muted hover:text-ao-primary flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+                    className="h-7 px-2 rounded-md hover:bg-ao-hover text-[11.5px] text-ao-muted hover:text-ao-primary flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
                   >
                     <ShieldCheck className="w-3.5 h-3.5 text-ao-muted shrink-0" />
-                    <span>前置 · 未启用</span>
+                    <span>前置</span>
                   </button>
                 )}
 
-                {/* 胶囊微按钮 3：📎 文档/截图 */}
+                {/* 微按钮 3：📎 文档/截图 */}
                 <button
                   type="button"
                   data-testid="composer-pill-attachment"
                   aria-label="上传附件文档或截图"
                   onClick={() => fileInputRef.current?.click()}
                   title="上传开发文档或 UI 截图（支持 ⌘V 直接粘贴截图）"
-                  className="h-7 px-2.5 rounded-full bg-ao-elevated hover:bg-ao-active border border-ao-hairline hover:border-ao-strong text-[11.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1.5 transition-colors cursor-pointer"
+                  className="h-7 px-2 rounded-md hover:bg-ao-hover text-[11.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 transition-colors cursor-pointer"
                 >
                   <Paperclip className="w-3.5 h-3.5 text-ao-muted" />
-                  <span>文档/截图</span>
-                  <kbd className="px-1 py-0.2 rounded bg-ao-surface border border-ao-hairline text-[10px] font-mono-tabular text-ao-muted">
-                    ⌘V
-                  </kbd>
+                  <span>附件</span>
                 </button>
 
-                {/* 胶囊微按钮 4：思考强度自适应 / 手动档位选择器 */}
+                {/* 微按钮 4：思考强度自适应 / 手动档位选择器 */}
                 <div ref={thinkingDropdownRef} className="relative flex items-center gap-1.5">
                   <button
                     type="button"
@@ -2426,7 +2469,7 @@ export const GroupChat: React.FC = () => {
                         ? '自适应思考调度：根据发送内容与附件复杂度自动调节模型推理强度'
                         : `已手动锁定思考档位：${getThinkingLevelMeta(thinkingMode).label}`
                     }
-                    className="h-7 px-2.5 rounded-full bg-ao-elevated hover:bg-ao-active border border-ao-hairline hover:border-ao-strong text-[11.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+                    className="h-7 px-2 rounded-md hover:bg-ao-hover text-[11.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
                   >
                     {thinkingMode === 'auto' ? (
                       <Sparkles className="w-3.5 h-3.5 text-sky-500 shrink-0" />
@@ -2566,11 +2609,11 @@ export const GroupChat: React.FC = () => {
                   (!inputText.trim() && pendingAttachments.length === 0)
                 }
                 onClick={() => void handleSend()}
-                className="h-8 px-3.5 rounded-lg bg-ao-btn hover:bg-ao-btn-hover text-ao-btn-text font-medium text-[12.5px] flex items-center gap-1.5 shadow-sm transition-colors disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+                className="h-7 px-3 rounded-lg bg-ao-btn hover:bg-ao-btn-hover text-ao-btn-text font-medium text-[12px] flex items-center gap-1.5 shadow-sm transition-colors disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
               >
-                <Send className="w-3.5 h-3.5" />
-                <span>执行指令</span>
-                <span className="text-[10.5px] opacity-75 font-mono-tabular">⌘⏎</span>
+                <Send className="w-3 h-3" />
+                <span>发送</span>
+                <span className="text-[10px] opacity-75 font-mono-tabular">⌘⏎</span>
               </button>
             </div>
           </div>
