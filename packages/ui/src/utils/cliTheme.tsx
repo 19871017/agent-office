@@ -7,6 +7,11 @@ export type CliBrandKey =
   | 'aider'
   | 'antigravity'
   | 'grok'
+  | 'cursor'
+  | 'codebuddy'
+  | 'qwen'
+  | 'kimi'
+  | 'copilot'
   | 'gemini'
   | 'deepseek'
   | 'api';
@@ -97,6 +102,66 @@ const CLI_THEME_MAP: Record<CliBrandKey, CliThemeMeta> = {
     badgeLabel: 'CLI',
     displayTag: 'Grok CLI',
   },
+  cursor: {
+    key: 'cursor',
+    brandColor: '#71717A',
+    softBg: 'rgba(113, 113, 122, 0.14)',
+    borderTint: 'rgba(113, 113, 122, 0.34)',
+    tileBg: '#09090B',
+    tileFg: '#FFFFFF',
+    tileBorder: 'rgba(255, 255, 255, 0.18)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.10)',
+    badgeLabel: 'CLI',
+    displayTag: 'Cursor CLI',
+  },
+  codebuddy: {
+    key: 'codebuddy',
+    brandColor: '#0052D9',
+    softBg: 'rgba(0, 82, 217, 0.14)',
+    borderTint: 'rgba(0, 82, 217, 0.34)',
+    tileBg: '#0052D9',
+    tileFg: '#FFFFFF',
+    tileBorder: 'rgba(255, 255, 255, 0.16)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.18)',
+    badgeLabel: 'CLI',
+    displayTag: 'CodeBuddy',
+  },
+  qwen: {
+    key: 'qwen',
+    brandColor: '#615CED',
+    softBg: 'rgba(97, 92, 237, 0.14)',
+    borderTint: 'rgba(97, 92, 237, 0.34)',
+    tileBg: '#615CED',
+    tileFg: '#FFFFFF',
+    tileBorder: 'rgba(255, 255, 255, 0.16)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.18)',
+    badgeLabel: 'CLI',
+    displayTag: 'Qwen Code',
+  },
+  kimi: {
+    key: 'kimi',
+    brandColor: '#71717A',
+    softBg: 'rgba(113, 113, 122, 0.14)',
+    borderTint: 'rgba(113, 113, 122, 0.34)',
+    tileBg: '#0B0B0F',
+    tileFg: '#FFFFFF',
+    tileBorder: 'rgba(255, 255, 255, 0.18)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.10)',
+    badgeLabel: 'CLI',
+    displayTag: 'Kimi Code CLI',
+  },
+  copilot: {
+    key: 'copilot',
+    brandColor: '#6E7681',
+    softBg: 'rgba(110, 118, 129, 0.14)',
+    borderTint: 'rgba(110, 118, 129, 0.34)',
+    tileBg: '#161B22',
+    tileFg: '#FFFFFF',
+    tileBorder: 'rgba(255, 255, 255, 0.18)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.10)',
+    badgeLabel: 'CLI',
+    displayTag: 'GitHub Copilot',
+  },
   gemini: {
     key: 'gemini',
     brandColor: '#4285F4',
@@ -148,6 +213,38 @@ export function getCliTheme(agentIdOrName?: string | null, kind?: 'cli' | 'api')
     return CLI_THEME_MAP.antigravity;
   }
   if (token.includes('grok') || token.includes('gork')) return CLI_THEME_MAP.grok;
+  if (token.includes('cursor')) {
+    return kind === 'api'
+      ? { ...CLI_THEME_MAP.cursor, badgeLabel: 'API' }
+      : CLI_THEME_MAP.cursor;
+  }
+  if (
+    token.includes('codebuddy') ||
+    token.includes('workbuddy') ||
+    token === 'cbc'
+  ) {
+    return CLI_THEME_MAP.codebuddy;
+  }
+  if (
+    token.includes('qwen') ||
+    token.includes('tongyi') ||
+    token.includes('dashscope') ||
+    token.includes('千问')
+  ) {
+    return kind === 'api'
+      ? { ...CLI_THEME_MAP.qwen, badgeLabel: 'API', displayTag: 'Qwen' }
+      : CLI_THEME_MAP.qwen;
+  }
+  if (token.includes('kimi') || token.includes('moonshot')) {
+    return kind === 'api'
+      ? { ...CLI_THEME_MAP.kimi, badgeLabel: 'API', displayTag: 'Kimi' }
+      : CLI_THEME_MAP.kimi;
+  }
+  if (token.includes('copilot')) {
+    return kind === 'api'
+      ? { ...CLI_THEME_MAP.copilot, badgeLabel: 'API' }
+      : CLI_THEME_MAP.copilot;
+  }
   if (token.includes('openai') || token.includes('gpt')) {
     return kind === 'api'
       ? { ...CLI_THEME_MAP.codex, badgeLabel: 'API', displayTag: 'OpenAI' }
@@ -369,6 +466,129 @@ export const CliBrandIcon: React.FC<CliBrandIconProps> = ({
         <path
           fill={fillColor}
           d="M63.83 56.843c27.469-27.48 67.635-34.865 101.712-21.87l2.314.917c7.645 2.844 14.309 6.89 19.507 10.651l-28.857 13.342c-26.869-11.286-57.649-3.609-76.435 15.2-25.405 25.414-30.539 69.484-.764 97.96L0 245.764c4.296-5.923 9.457-11.573 14.75-17.178l5.815-6.13 2.608-2.774c15.53-16.655 28.81-33.77 20.496-56.709l-.766-1.98c-14.592-35.497-6.094-77.096 20.928-104.15m156.956-21.587L256 0l-10.128 14.069c-21.094 29.716-30.456 48.424-21.11 88.659l-.065-.065c7.23 30.728-.503 64.803-25.472 89.802-31.478 31.538-81.852 38.558-123.336 10.17l28.923-13.407c26.476 10.41 55.442 5.839 76.26-15.003 20.818-20.844 25.493-51.2 15.03-76.462-1.989-4.79-7.952-5.992-12.125-2.909L98.87 157.755 220.786 35.147z"
+        />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'cursor') {
+    // Cursor：纯黑底 + 官方立体切面棱镜光标几何标
+    const fillColor = color ?? (onTile ? theme.tileFg : 'var(--ao-text-primary)');
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          fill={fillColor}
+          fillOpacity="0.28"
+          d="M12 2L21 7V17L12 22L3 17V7L12 2Z"
+        />
+        <path
+          fill={fillColor}
+          d="M12 2L21 7L12 12L3 7L12 2ZM12 12L21 7V17L12 22V12Z"
+        />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'codebuddy') {
+    // CodeBuddy / WorkBuddy：腾讯蓝底 + 菱形代码伙伴徽标
+    const strokeColor = color ?? (onTile ? theme.tileFg : theme.brandColor);
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          d="M8.5 7L3.5 12L8.5 17M15.5 7L20.5 12L15.5 17"
+          stroke={strokeColor}
+          strokeWidth="2.3"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <circle cx="12" cy="12" r="2.2" fill={strokeColor} />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'qwen') {
+    // Qwen Code：通义紫蓝底 + 官方六角星花轮廓
+    const fillColor = color ?? (onTile ? theme.tileFg : theme.brandColor);
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          fill={fillColor}
+          fillRule="evenodd"
+          clipRule="evenodd"
+          d="M12 2.2L15.1 7.6L21.3 7.6L18.2 12.9L21.3 18.2L15.1 18.2L12 21.8L8.9 18.2L2.7 18.2L5.8 12.9L2.7 7.6L8.9 7.6L12 2.2ZM12 7.8L15.6 14L8.4 14L12 7.8Z"
+        />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'kimi') {
+    // Kimi Code CLI：纯黑底 + 几何 K 字与右上轨道星点
+    const strokeColor = color ?? (onTile ? theme.tileFg : 'var(--ao-text-primary)');
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          d="M6.2 4.8V19.2M15.4 6.2L8.2 12L16.2 19.2"
+          stroke={strokeColor}
+          strokeWidth="2.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <circle cx="18.2" cy="5.6" r="1.9" fill={strokeColor} />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'copilot') {
+    // GitHub Copilot：墨黑底 + 标志性护目镜双目轮廓
+    const strokeColor = color ?? (onTile ? theme.tileFg : 'var(--ao-text-primary)');
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          d="M4.5 11.5C4.5 7.4 7.8 4.8 12 4.8C16.2 4.8 19.5 7.4 19.5 11.5V16.2C19.5 17.6 18.2 18.6 16.8 18.6H7.2C5.8 18.6 4.5 17.6 4.5 16.2V11.5Z"
+          stroke={strokeColor}
+          strokeWidth="2"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M2.5 12.2H4.5M19.5 12.2H21.5M9.3 11.2V14.2M14.7 11.2V14.2"
+          stroke={strokeColor}
+          strokeWidth="2.2"
+          strokeLinecap="round"
         />
       </svg>
     );

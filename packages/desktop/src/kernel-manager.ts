@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { app } from 'electron';
 import { resolveLoginShellEnv, resolveNodeExecutable } from './env-path';
+import { appendDesktopLog } from './logger';
 
 export interface KernelStartResult {
   port: number;
@@ -88,7 +89,7 @@ export class KernelProcessManager {
   private activePort = 3001;
   private recentLogs: string[] = [];
 
-  private appendLog(chunk: string): void {
+  private appendLog(source: 'STDOUT' | 'STDERR', chunk: string): void {
     const lines = chunk
       .split(/\r?\n/)
       .map((l) => l.trimEnd())
@@ -98,6 +99,12 @@ export class KernelProcessManager {
     if (this.recentLogs.length > 60) {
       this.recentLogs.splice(0, this.recentLogs.length - 60);
     }
+    appendDesktopLog(
+      'desktop-kernel.log',
+      source === 'STDERR' ? 'WARN' : 'INFO',
+      source,
+      lines.join('\n')
+    );
   }
 
   getRecentLogs(): string {
@@ -161,6 +168,12 @@ export class KernelProcessManager {
     };
 
     this.recentLogs = [];
+    appendDesktopLog('desktop-kernel.log', 'INFO', 'SPAWN', `启动调度内核 port=${port}`, {
+      command: nodeRuntime.command,
+      kernelEntry,
+      uiDistDir: uiDistDir ?? null,
+      workspaceDir,
+    });
     this.child = spawn(nodeRuntime.command, [kernelEntry], {
       cwd: path.dirname(path.dirname(kernelEntry)),
       env: childEnv,
@@ -171,12 +184,18 @@ export class KernelProcessManager {
 
     let earlyExitError: string | null = null;
     this.child.stdout?.on('data', (buf: Buffer) => {
-      this.appendLog(buf.toString('utf8'));
+      this.appendLog('STDOUT', buf.toString('utf8'));
     });
     this.child.stderr?.on('data', (buf: Buffer) => {
-      this.appendLog(buf.toString('utf8'));
+      this.appendLog('STDERR', buf.toString('utf8'));
     });
     this.child.once('exit', (code, signal) => {
+      appendDesktopLog(
+        'desktop-kernel.log',
+        this.managed ? 'ERROR' : 'INFO',
+        'EXIT',
+        `Kernel 进程退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'}, managed=${this.managed})`
+      );
       if (this.managed) {
         earlyExitError = `Kernel 进程意外退出 (code=${code ?? 'null'}, signal=${signal ?? 'null'})`;
       }
@@ -188,9 +207,11 @@ export class KernelProcessManager {
     while (Date.now() < deadline) {
       if (earlyExitError) {
         const tail = this.getRecentLogs();
+        appendDesktopLog('desktop-kernel.log', 'ERROR', 'BOOT', earlyExitError, tail);
         throw new Error(`${earlyExitError}${tail ? `\n${tail}` : ''}`);
       }
       if (await isPortHealthy(port, 600)) {
+        appendDesktopLog('desktop-kernel.log', 'INFO', 'READY', `内核就绪 http://127.0.0.1:${port}`);
         return {
           port,
           baseUrl: `http://127.0.0.1:${port}`,
@@ -202,7 +223,14 @@ export class KernelProcessManager {
 
     await this.stop();
     const tail = this.getRecentLogs();
-    throw new Error(`启动 AgentOffice 调度内核超时（端口 ${port}）${tail ? `\n${tail}` : ''}`);
+    appendDesktopLog(
+      'desktop-kernel.log',
+      'ERROR',
+      'TIMEOUT',
+      `启动 AgentFlagship 调度内核超时（端口 ${port}）`,
+      tail
+    );
+    throw new Error(`启动 AgentFlagship 调度内核超时（端口 ${port}）${tail ? `\n${tail}` : ''}`);
   }
 
   async stop(): Promise<void> {

@@ -369,7 +369,7 @@ export class KernelRepository {
     }
     return this.createSession(
       {
-        title: '默认指挥室会话',
+        title: '默认工作区',
         workspacePath: defaultWorkspacePath,
         supervisorAgentId: defaultSupervisorId,
         requirePlanApproval: true,
@@ -1424,6 +1424,17 @@ export class KernelRepository {
         return 'Antigravity CLI';
       case 'grok':
         return 'Grok CLI';
+      case 'cursor':
+        return 'Cursor CLI';
+      case 'codebuddy':
+      case 'workbuddy':
+        return 'CodeBuddy / WorkBuddy';
+      case 'qwen':
+        return 'Qwen Code';
+      case 'kimi':
+        return 'Kimi Code CLI';
+      case 'copilot':
+        return 'GitHub Copilot CLI';
       default:
         return supervisorId || 'Claude Code';
     }

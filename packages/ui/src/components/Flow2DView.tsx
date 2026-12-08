@@ -10,7 +10,7 @@ import {
   Position,
   ReactFlow,
   ReactFlowProvider,
-  getSmoothStepPath,
+  getBezierPath,
   useReactFlow,
   type Edge,
   type EdgeProps,
@@ -22,68 +22,83 @@ import type { AgentInfo, ThreadNode } from '@agent-office/shared';
 import { type ResolvedTheme, useOfficeStore } from '../store/useOfficeStore';
 import { getPlanStatusMeta } from '../utils/format';
 import { CliBrandIcon, getCliTheme, getCliTileStyle } from '../utils/cliTheme';
+import {
+  formatShortModelName,
+  formatUsedTokensLabel,
+  getUsageVisualTone,
+  resolveAgentQuota,
+} from '../utils/modelQuota';
 import { groupThreadsIntoRuns } from '../utils/threadBatches';
 import { AgentTaskNode, type AgentTaskFlowNode } from './AgentTaskNode';
 
-const SUPERVISOR_NODE_WIDTH = 260;
-const SUPERVISOR_NODE_HEIGHT = 86;
-const TASK_NODE_WIDTH = 268;
-const TASK_NODE_HEIGHT = 172;
+const SUPERVISOR_NODE_WIDTH = 196;
+const SUPERVISOR_NODE_HEIGHT = 76;
+const TASK_NODE_WIDTH = 206;
+const TASK_NODE_HEIGHT = 96;
 
 interface SupervisorNodeData {
   agentId: string;
   agentKind?: 'cli' | 'api';
   displayName: string;
+  modelName: string;
+  usedTokensText: string;
+  usageColor: string;
   planStatusLabel: string;
   planStatusColor: string;
-  taskCount: number;
-  awaitingApproval: boolean;
   [key: string]: unknown;
 }
 
 type SupervisorFlowNode = Node<SupervisorNodeData, 'supervisorNode'>;
 
-/** 皇冠主控枢纽自定义节点 */
+/** 极简主控枢纽节点（仅显示官方 Logo + 皇冠角标 + 消费模型 + Token 用量） */
 const SupervisorNodeComponent: React.FC<NodeProps<SupervisorFlowNode>> = ({ data }) => {
   const cliTheme = getCliTheme(data.agentId || data.displayName, data.agentKind);
 
   return (
-    <div className="w-[260px] bg-ao-surface border border-ao-strong rounded-lg overflow-hidden select-none shadow-sm">
-      <div className="h-[3px] w-full" style={{ backgroundColor: cliTheme.brandColor }} />
-      <div className="px-3 py-2 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <span
-            className="w-5 h-5 rounded-[5px] flex items-center justify-center shrink-0"
-            style={getCliTileStyle(cliTheme)}
-          >
-            <CliBrandIcon
-              agentIdOrName={data.agentId || data.displayName}
-              kind={data.agentKind}
-              size={12}
-              onTile
-            />
-          </span>
-          <Crown className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-          <span className="text-[12.5px] font-semibold text-ao-primary truncate">
-            {data.displayName}
-          </span>
-        </div>
-        <span className="text-[10px] px-1.5 py-0.5 rounded bg-ao-elevated border border-ao-hairline text-ao-muted font-mono-tabular shrink-0">
-          MCP 主控
+    <div
+      title={`${data.displayName} · ${data.planStatusLabel}\n模型: ${data.modelName} · 已用 ${data.usedTokensText}`}
+      className="w-[196px] min-h-[76px] bg-ao-surface/95 backdrop-blur-sm border border-ao-strong rounded-[12px] px-3 py-2.5 flex items-center gap-2.5 select-none shadow-sm"
+    >
+      <div
+        className="relative w-10 h-10 rounded-[11px] flex items-center justify-center shrink-0"
+        style={getCliTileStyle(cliTheme, {
+          isSupervisor: true,
+          supervisorGapBg: 'var(--ao-bg-surface)',
+        })}
+      >
+        <CliBrandIcon
+          agentIdOrName={data.agentId || data.displayName}
+          kind={data.agentKind}
+          size={22}
+          onTile
+        />
+        <span
+          className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-ao-surface border border-amber-500/45 flex items-center justify-center shadow-xs"
+          aria-hidden="true"
+        >
+          <Crown className="w-2.5 h-2.5 text-amber-500" />
         </span>
       </div>
-      <div className="px-3 pb-2.5 flex items-center justify-between text-[11px]">
-        <div className="flex items-center gap-1.5">
-          <span
-            className="w-1.5 h-1.5 rounded-full"
-            style={{ backgroundColor: data.planStatusColor }}
-          />
-          <span style={{ color: data.planStatusColor }} className="font-medium">
-            {data.planStatusLabel}
+
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <div className="flex items-center justify-between gap-1.5">
+          <span className="text-[13px] font-semibold font-mono-tabular text-ao-primary truncate">
+            {data.modelName}
           </span>
+          <span
+            className="w-2 h-2 rounded-full shrink-0"
+            style={{ backgroundColor: data.planStatusColor }}
+            title={data.planStatusLabel}
+          />
         </div>
-        <span className="text-ao-muted font-mono-tabular">{data.taskCount} 线程</span>
+        <div
+          className="text-[12px] font-mono-tabular font-medium truncate"
+          style={{ color: data.usageColor }}
+        >
+          {data.usedTokensText}
+        </div>
       </div>
+
       <Handle type="source" position={Position.Bottom} />
     </div>
   );
@@ -101,7 +116,7 @@ interface DispatchEdgeData {
 
 type DispatchFlowEdge = Edge<DispatchEdgeData, 'dispatchEdge'>;
 
-/** 自定义直角折线连接线：派发流光粒子 + 返工琥珀红动态虚线回指弧线与悬停气泡/可点击微标签 */
+/** 极简平滑贝塞尔交互链路：正向派发流光、反向回传验收/返工流光 + 中心微标签 */
 const DispatchEdgeComponent: React.FC<EdgeProps<DispatchFlowEdge>> = ({
   id,
   sourceX,
@@ -114,14 +129,14 @@ const DispatchEdgeComponent: React.FC<EdgeProps<DispatchFlowEdge>> = ({
 }) => {
   const selectThread = useOfficeStore((s) => s.selectThread);
 
-  const [edgePath] = getSmoothStepPath({
+  const [edgePath, labelX, labelY] = getBezierPath({
     sourceX,
     sourceY,
     sourcePosition,
     targetX,
     targetY,
     targetPosition,
-    borderRadius: 8,
+    curvature: 0.32,
   });
 
   const threadId = data?.threadId ?? '';
@@ -131,42 +146,38 @@ const DispatchEdgeComponent: React.FC<EdgeProps<DispatchFlowEdge>> = ({
   const brandColor = data?.brandColor ?? '#10B981';
   const isLight = data?.theme === 'light';
 
-  const isStreaming =
-    status === 'DISPATCHING' || status === 'RUNNING' || status === 'REVIEWING';
-  // 仅当前正处于返工状态的线程显示动态返工弧线与标签，避免历史已结束节点满屏闪烁虚线
+  const isForwardStreaming = status === 'DISPATCHING' || status === 'RUNNING';
+  const isReverseReturn = status === 'REVIEWING' || status === 'REWORKING';
   const isReworking = status === 'REWORKING';
-  const showReworkBadge =
+  const showReworkDetail =
     isReworking || (attempt > 1 && status === 'FAILED' && Boolean(reworkReason));
   const isDone = status === 'DONE';
   const isFailed = status === 'FAILED';
 
-  const strokeColor =
-    status === 'REWORKING'
-      ? '#F97316'
-      : isFailed
-        ? '#EF4444'
-        : isDone
-          ? isLight
-            ? 'rgba(5, 150, 105, 0.58)'
-            : 'rgba(16, 185, 129, 0.48)'
-          : isStreaming
-            ? `${brandColor}99`
+  const strokeColor = isReworking
+    ? '#F97316'
+    : isFailed
+      ? '#EF4444'
+      : isDone
+        ? isLight
+          ? 'rgba(5, 150, 105, 0.56)'
+          : 'rgba(16, 185, 129, 0.48)'
+        : isForwardStreaming
+          ? `${brandColor}B3`
+          : status === 'REVIEWING'
+            ? '#38BDF8CC'
             : isLight
               ? 'rgba(15, 23, 42, 0.16)'
               : 'rgba(255, 255, 255, 0.14)';
 
-  const reworkArc = useMemo(() => {
-    if (!showReworkBadge) return null;
-    const dx = targetX - sourceX;
-    const sideSign = dx >= 0 ? 1 : -1;
-    const curveOffset = Math.max(92, Math.abs(dx) * 0.24 + 68);
-    const ctrlX = (sourceX + targetX) / 2 + sideSign * curveOffset;
-    const ctrlY = (sourceY + targetY) / 2;
-    const path = `M ${targetX} ${targetY} Q ${ctrlX} ${ctrlY} ${sourceX} ${sourceY}`;
-    const midX = 0.25 * targetX + 0.5 * ctrlX + 0.25 * sourceX;
-    const midY = 0.25 * targetY + 0.5 * ctrlY + 0.25 * sourceY;
-    return { path, midX, midY };
-  }, [showReworkBadge, sourceX, sourceY, targetX, targetY]);
+  const flowLabel =
+    status === 'DISPATCHING'
+      ? '派发中'
+      : status === 'RUNNING'
+        ? '并行执行'
+        : status === 'REVIEWING'
+          ? '回传验收'
+          : null;
 
   return (
     <>
@@ -175,88 +186,105 @@ const DispatchEdgeComponent: React.FC<EdgeProps<DispatchFlowEdge>> = ({
         path={edgePath}
         style={{
           stroke: strokeColor,
-          strokeWidth: isStreaming || status === 'REWORKING' ? 1.8 : 1.15,
-          strokeDasharray: status === 'REWORKING' ? '6 4' : undefined,
+          strokeWidth: isForwardStreaming || isReverseReturn ? 2 : 1.3,
+          strokeDasharray: isReworking ? '6 4' : undefined,
         }}
       />
 
-      {/* 派发 / 执行中连线上的双层流动光点粒子 */}
-      {isStreaming && (
+      {/* 主控 -> 子 Agent 正向派发/执行流光粒子 */}
+      {isForwardStreaming && (
         <>
           <circle r="4.5" fill={brandColor} opacity="0.28">
-            <animateMotion dur="1.65s" repeatCount="indefinite" path={edgePath} />
+            <animateMotion dur="1.55s" repeatCount="indefinite" path={edgePath} />
           </circle>
-          <circle r="2.3" fill={brandColor}>
-            <animateMotion dur="1.65s" repeatCount="indefinite" path={edgePath} />
+          <circle r="2.4" fill={brandColor}>
+            <animateMotion dur="1.55s" repeatCount="indefinite" path={edgePath} />
           </circle>
         </>
       )}
 
-      {/* 返工琥珀红动态虚线回指弧线 + 悬停原因气泡 & 可点击微标签 */}
-      {reworkArc && (
+      {/* 子 Agent -> 主控 反向回传/返工流光粒子 */}
+      {isReverseReturn && (
         <>
-          <path
-            d={reworkArc.path}
-            fill="none"
-            stroke="#EA580C"
-            strokeWidth={1.65}
-            strokeDasharray="6 4"
-            className={isReworking ? 'ao-rework-dash' : ''}
-            opacity={isReworking ? 0.92 : 0.65}
-          />
-          {isReworking && (
-            <>
-              <circle r="4.2" fill="#F97316" opacity="0.28">
-                <animateMotion dur="1.9s" repeatCount="indefinite" path={reworkArc.path} />
-              </circle>
-              <circle r="2.2" fill="#EF4444">
-                <animateMotion dur="1.9s" repeatCount="indefinite" path={reworkArc.path} />
-              </circle>
-            </>
-          )}
-          <EdgeLabelRenderer>
-            <div
-              style={{
-                position: 'absolute',
-                transform: `translate(-50%, -50%) translate(${reworkArc.midX}px, ${reworkArc.midY}px)`,
-                pointerEvents: 'all',
-              }}
-              className="nodrag nopan group/rework z-20"
-            >
-              <button
-                type="button"
-                data-testid={`rework-reason-badge-${threadId}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (threadId) {
-                    selectThread(threadId, true, true, 'spec');
-                  }
-                }}
-                className="px-2 py-0.5 rounded-full bg-ao-surface hover:bg-ao-elevated border border-red-500/55 text-red-600 dark:text-amber-400 text-[10.5px] font-medium shadow-sm flex items-center gap-1 transition-colors cursor-pointer"
-              >
-                <RotateCcw className="w-2.5 h-2.5 shrink-0" />
-                <span>返工原因</span>
-                {attempt > 1 && <span className="font-mono-tabular opacity-80">#{attempt}</span>}
-              </button>
+          <circle r="4.5" fill={isReworking ? '#F97316' : '#38BDF8'} opacity="0.28">
+            <animateMotion
+              dur="1.7s"
+              repeatCount="indefinite"
+              path={edgePath}
+              keyPoints="1;0"
+              keyTimes="0;1"
+              calcMode="linear"
+            />
+          </circle>
+          <circle r="2.4" fill={isReworking ? '#EF4444' : '#38BDF8'}>
+            <animateMotion
+              dur="1.7s"
+              repeatCount="indefinite"
+              path={edgePath}
+              keyPoints="1;0"
+              keyTimes="0;1"
+              calcMode="linear"
+            />
+          </circle>
+        </>
+      )}
 
-              {/* 强交互 Hover/Focus 返工原因预览气泡 */}
-              <div
-                data-testid={`rework-popover-${threadId}`}
-                className="pointer-events-none opacity-0 translate-y-1 group-hover/rework:opacity-100 group-hover/rework:translate-y-0 group-focus-within/rework:opacity-100 transition-all duration-150 absolute left-1/2 -translate-x-1/2 bottom-full mb-2 w-[236px] p-2.5 rounded-lg bg-ao-elevated border border-red-500/50 shadow-ao-card text-left"
-              >
-                <div className="text-[9.5px] font-mono-tabular font-bold text-red-500 dark:text-amber-400 uppercase tracking-wider mb-1">
-                  REWORK REASON · #{Math.max(1, attempt)}
-                </div>
-                <div className="text-[11px] text-ao-secondary leading-snug line-clamp-3">
-                  {reworkReason || '主控自动验收未通过，点击直接查看完整返工说明与 Spec 纠偏'}
-                </div>
-                <div className="mt-1.5 text-[10px] text-ao-accent font-medium">
-                  点击直达调用指令纠偏 →
-                </div>
+      {/* 运行态 / 回传态极简链路微标签 */}
+      {flowLabel && !showReworkDetail && (
+        <EdgeLabelRenderer>
+          <div
+            style={{
+              position: 'absolute',
+              transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+              pointerEvents: 'none',
+            }}
+            className="z-10 px-2 py-0.5 rounded-full bg-ao-glass backdrop-blur-sm border border-ao-hairline text-[11px] font-medium text-ao-secondary shadow-xs"
+          >
+            {flowLabel}
+          </div>
+        </EdgeLabelRenderer>
+      )}
+
+      {/* 返工时提供可点击微标签与悬停原因预览 */}
+      {showReworkDetail && (
+        <EdgeLabelRenderer>
+          <div
+            style={{
+              position: 'absolute',
+              transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+              pointerEvents: 'all',
+            }}
+            className="nodrag nopan group/rework z-20"
+          >
+            <button
+              type="button"
+              data-testid={`rework-reason-badge-${threadId}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (threadId) {
+                  selectThread(threadId, true, true, 'spec');
+                }
+              }}
+              className="px-2 py-0.5 rounded-full bg-ao-surface hover:bg-ao-elevated border border-red-500/55 text-red-600 dark:text-amber-400 text-[11px] font-medium shadow-sm flex items-center gap-1 transition-colors cursor-pointer"
+            >
+              <RotateCcw className="w-2.5 h-2.5 shrink-0" />
+              <span>返工</span>
+              {attempt > 1 && <span className="font-mono-tabular opacity-80">#{attempt}</span>}
+            </button>
+
+            <div
+              data-testid={`rework-popover-${threadId}`}
+              className="pointer-events-none opacity-0 translate-y-1 group-hover/rework:opacity-100 group-hover/rework:translate-y-0 group-focus-within/rework:opacity-100 transition-all duration-150 absolute left-1/2 -translate-x-1/2 bottom-full mb-2 w-[236px] p-2.5 rounded-lg bg-ao-elevated border border-red-500/50 shadow-ao-card text-left"
+            >
+              <div className="text-[10.5px] font-mono-tabular font-bold text-red-500 dark:text-amber-400 uppercase tracking-wider mb-1">
+                REWORK · #{Math.max(1, attempt)}
+              </div>
+              <div className="text-[12px] text-ao-secondary leading-snug line-clamp-3">
+                {reworkReason || '主控验收未通过，点击查看说明'}
               </div>
             </div>
-          </EdgeLabelRenderer>
-        </>
+          </div>
+        </EdgeLabelRenderer>
       )}
     </>
   );
@@ -281,8 +309,8 @@ function computeDagreLayout(
   g.setDefaultEdgeLabel(() => ({}));
   g.setGraph({
     rankdir: 'TB',
-    nodesep: 44,
-    ranksep: 88,
+    nodesep: 48,
+    ranksep: 96,
     marginx: 28,
     marginy: 28,
   });
@@ -329,12 +357,15 @@ function computeDagreLayout(
 }
 
 /**
- * 上方舞台视图 A：2D 精密拓扑流（支持 dagre 自动层次布局 + 容器缩放自动居中）
+ * 上方舞台视图 A：极简 2D 多 Agent 链路拓扑（官方 Logo + 真实传送链路 + 模型/Token/完成度）
  */
 const Flow2DInner: React.FC = () => {
   const activeSession = useOfficeStore((s) => s.activeSession);
   const agents = useOfficeStore((s) => s.agents);
+  const providers = useOfficeStore((s) => s.providers);
+  const customAgents = useOfficeStore((s) => s.customAgents);
   const threads = useOfficeStore((s) => s.threads);
+  const ptyBuffers = useOfficeStore((s) => s.ptyBuffers);
   const selectedThreadId = useOfficeStore((s) => s.selectedThreadId);
   const selectedRunId = useOfficeStore((s) => s.selectedRunId);
   const resolvedTheme = useOfficeStore((s) => s.resolvedTheme);
@@ -369,8 +400,27 @@ const Flow2DInner: React.FC = () => {
     );
   }, [activeSession, agents]);
 
+  const supervisorQuota = useMemo(
+    () =>
+      supervisor
+        ? resolveAgentQuota({
+            agent: supervisor,
+            providers,
+            customAgents,
+            threads,
+            ptyBuffers,
+          })
+        : null,
+    [customAgents, providers, ptyBuffers, supervisor, threads],
+  );
+
   const { nodes, edges } = useMemo(() => {
     const planMeta = getPlanStatusMeta(activeSession?.planStatus ?? 'IDLE');
+    const supUsedTokens = supervisorQuota?.usedTokens ?? 0;
+    const supIsBusy =
+      activeSession?.planStatus === 'PLANNING' ||
+      activeSession?.planStatus === 'EXECUTING';
+    const supTone = getUsageVisualTone(supUsedTokens, supIsBusy);
 
     const supNode: SupervisorFlowNode = {
       id: 'supervisor-hub',
@@ -382,10 +432,11 @@ const Flow2DInner: React.FC = () => {
         agentId: supervisor?.id ?? '',
         agentKind: supervisor?.kind,
         displayName: supervisor?.displayName ?? '皇冠主控',
+        modelName: formatShortModelName(supervisorQuota?.modelId ?? supervisor?.modelId ?? 'default'),
+        usedTokensText: formatUsedTokensLabel(supUsedTokens),
+        usageColor: supTone.color,
         planStatusLabel: planMeta.label,
         planStatusColor: planMeta.color,
-        taskCount: visibleThreads.length,
-        awaitingApproval: activeSession?.planStatus === 'AWAITING_PLAN_APPROVAL',
       },
     };
 
@@ -433,6 +484,9 @@ const Flow2DInner: React.FC = () => {
     supervisor?.id,
     supervisor?.kind,
     supervisor?.displayName,
+    supervisor?.modelId,
+    supervisorQuota?.modelId,
+    supervisorQuota?.usedTokens,
     visibleThreads,
     selectedThreadId,
     resolvedTheme,
@@ -447,22 +501,12 @@ const Flow2DInner: React.FC = () => {
     [activeSession?.id, selectedRunId, supervisor?.id, visibleThreads],
   );
 
-  const activeRouteNames = useMemo(() => {
-    const names: string[] = [];
-    for (const t of visibleThreads) {
-      if (!names.includes(t.agentName)) {
-        names.push(t.agentName);
-      }
-    }
-    return names;
-  }, [visibleThreads]);
-
   useEffect(() => {
     const raf = requestAnimationFrame(() => {
-      void fitView({ padding: 0.24, duration: 280, maxZoom: 1.1 });
+      void fitView({ padding: 0.26, duration: 280, maxZoom: 1.15 });
     });
     const settled = window.setTimeout(() => {
-      void fitView({ padding: 0.24, duration: 220, maxZoom: 1.1 });
+      void fitView({ padding: 0.26, duration: 220, maxZoom: 1.15 });
     }, 180);
     return () => {
       cancelAnimationFrame(raf);
@@ -478,7 +522,7 @@ const Flow2DInner: React.FC = () => {
     const observer = new ResizeObserver(() => {
       if (timer !== null) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
-        void fitView({ padding: 0.24, duration: 240, maxZoom: 1.1 });
+        void fitView({ padding: 0.26, duration: 240, maxZoom: 1.15 });
       }, 160);
     });
     observer.observe(el);
@@ -490,91 +534,58 @@ const Flow2DInner: React.FC = () => {
 
   return (
     <div ref={containerRef} className="w-full h-full relative bg-ao-canvas">
-      {/* 左上角：精密轮次筛选 HUD（默认仅展示当前最新轮次，告别历史堆叠） */}
-      <div
-        data-testid="flow-run-selector"
-        className="pointer-events-auto absolute left-3 top-3 z-10 px-2 py-1 rounded-md bg-ao-glass backdrop-blur-md border border-ao-hairline flex items-center gap-1.5 text-[10.5px] font-mono-tabular text-ao-secondary shadow-sm"
-      >
-        <span
-          className="w-1.5 h-1.5 rounded-full shrink-0"
-          style={{ backgroundColor: 'var(--ao-accent)' }}
-        />
-        <span className="text-ao-muted hidden md:inline">工作流</span>
-        <button
-          type="button"
-          data-testid="flow-run-latest-btn"
-          onClick={() => setSelectedRunId('latest')}
-          className={`px-1.5 py-0.5 rounded transition-colors cursor-pointer ${
-            selectedRunId === 'latest'
-              ? 'bg-ao-active text-ao-primary font-medium'
-              : 'text-ao-secondary hover:text-ao-primary hover:bg-ao-hover'
-          }`}
+      {/* 仅在存在多轮历史任务时展示轻量轮次切换控件 */}
+      {runBatches.length > 1 && (
+        <div
+          data-testid="flow-run-selector"
+          className="pointer-events-auto absolute left-3 top-3 z-10 px-2 py-1 rounded-md bg-ao-glass backdrop-blur-md border border-ao-hairline flex items-center gap-1.5 text-[11.5px] font-mono-tabular text-ao-secondary shadow-sm"
         >
-          当前轮次 ({runBatches[0]?.threads.length ?? 0})
-        </button>
+          <button
+            type="button"
+            data-testid="flow-run-latest-btn"
+            onClick={() => setSelectedRunId('latest')}
+            className={`px-1.5 py-0.5 rounded transition-colors cursor-pointer ${
+              selectedRunId === 'latest'
+                ? 'bg-ao-active text-ao-primary font-medium'
+                : 'text-ao-secondary hover:text-ao-primary hover:bg-ao-hover'
+            }`}
+          >
+            当前轮次 ({runBatches[0]?.threads.length ?? 0})
+          </button>
 
-        {runBatches.length > 1 && (
-          <>
-            <select
-              aria-label="选择历史任务轮次"
-              data-testid="flow-run-history-select"
-              value={
-                selectedRunId !== 'latest' && selectedRunId !== 'all' ? selectedRunId : ''
-              }
-              onChange={(e) => {
-                if (e.target.value) setSelectedRunId(e.target.value);
-              }}
-              className="h-5 px-1 rounded bg-ao-surface border border-ao-hairline text-[10px] text-ao-secondary outline-none cursor-pointer max-w-[130px]"
-            >
-              <option value="" disabled>
-                历史轮次 ({runBatches.length})
+          <select
+            aria-label="选择历史任务轮次"
+            data-testid="flow-run-history-select"
+            value={
+              selectedRunId !== 'latest' && selectedRunId !== 'all' ? selectedRunId : ''
+            }
+            onChange={(e) => {
+              if (e.target.value) setSelectedRunId(e.target.value);
+            }}
+            className="h-6 px-1.5 rounded bg-ao-surface border border-ao-hairline text-[11px] text-ao-secondary outline-none cursor-pointer max-w-[130px]"
+          >
+            <option value="" disabled>
+              历史轮次 ({runBatches.length})
+            </option>
+            {runBatches.map((b) => (
+              <option key={b.runId} value={b.runId}>
+                {b.label} · {b.threads.length}项
               </option>
-              {runBatches.map((b) => (
-                <option key={b.runId} value={b.runId}>
-                  {b.label} · {b.threads.length}线程
-                </option>
-              ))}
-            </select>
+            ))}
+          </select>
 
-            <button
-              type="button"
-              data-testid="flow-run-all-btn"
-              onClick={() => setSelectedRunId('all')}
-              className={`px-1.5 py-0.5 rounded transition-colors cursor-pointer ${
-                selectedRunId === 'all'
-                  ? 'bg-ao-active text-ao-primary font-medium'
-                  : 'text-ao-secondary hover:text-ao-primary hover:bg-ao-hover'
-              }`}
-            >
-              全部 ({threads.length})
-            </button>
-          </>
-        )}
-      </div>
-
-      {/* 左上角第二行：动态路由链路胶囊（使用哪个子 Agent 即显示哪个） */}
-      <div
-        data-testid="flow-active-route-summary"
-        className="pointer-events-none absolute left-3 top-[46px] z-10 px-2.5 py-1 rounded-md bg-ao-glass backdrop-blur-md border border-ao-hairline text-[10.5px] font-mono-tabular text-ao-secondary shadow-sm flex items-center gap-1.5 max-w-[min(520px,76vw)]"
-      >
-        <span className="text-ao-muted shrink-0">动态路由:</span>
-        {activeRouteNames.length > 0 ? (
-          <span className="text-ao-primary truncate">
-            {supervisor?.displayName ?? '主控'} → {activeRouteNames.join(' · ')}
-          </span>
-        ) : (
-          <span className="text-ao-muted truncate">
-            待命中（调度哪个子 Agent 即实时路由显示对应节点）
-          </span>
-        )}
-      </div>
-
-      {/* 空路由待命提示（未调用子 Agent 时不铺无关节点） */}
-      {visibleThreads.length === 0 && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-6 z-10 flex justify-center">
-          <div className="px-3.5 py-1.5 rounded-full bg-ao-glass backdrop-blur-md border border-ao-hairline text-[11.5px] text-ao-muted shadow-sm">
-            当前仅显示皇冠主控待命节点 · 在主聊天窗口派发任务后将按实际调用的子 Agent 动态生成路由分支
-          </div>
+          <button
+            type="button"
+            data-testid="flow-run-all-btn"
+            onClick={() => setSelectedRunId('all')}
+            className={`px-1.5 py-0.5 rounded transition-colors cursor-pointer ${
+              selectedRunId === 'all'
+                ? 'bg-ao-active text-ao-primary font-medium'
+                : 'text-ao-secondary hover:text-ao-primary hover:bg-ao-hover'
+            }`}
+          >
+            全部 ({threads.length})
+          </button>
         </div>
       )}
 
@@ -582,9 +593,9 @@ const Flow2DInner: React.FC = () => {
       <button
         type="button"
         data-testid="flow-fit-view-button"
-        onClick={() => void fitView({ padding: 0.24, duration: 280, maxZoom: 1.1 })}
+        onClick={() => void fitView({ padding: 0.26, duration: 280, maxZoom: 1.15 })}
         title="自动居中对齐拓扑图"
-        className="absolute right-12 top-3 z-10 h-7 px-2 rounded-md bg-ao-glass backdrop-blur-md border border-ao-hairline hover:border-ao-strong text-[10.5px] font-mono-tabular text-ao-secondary hover:text-ao-primary flex items-center gap-1 transition-colors cursor-pointer"
+        className="absolute right-12 top-3 z-10 h-7 px-2 rounded-md bg-ao-glass backdrop-blur-md border border-ao-hairline hover:border-ao-strong text-[11.5px] font-mono-tabular text-ao-secondary hover:text-ao-primary flex items-center gap-1 transition-colors cursor-pointer"
       >
         <Maximize2 className="w-3 h-3" />
         <span className="hidden sm:inline">居中</span>
@@ -596,7 +607,7 @@ const Flow2DInner: React.FC = () => {
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
         fitView
-        fitViewOptions={{ padding: 0.24, maxZoom: 1.1 }}
+        fitViewOptions={{ padding: 0.26, maxZoom: 1.15 }}
         minZoom={0.35}
         maxZoom={1.6}
         proOptions={{ hideAttribution: true }}

@@ -14,6 +14,8 @@ export interface OpenCodeFeedResult {
   terminalText: string;
   /** 可实时流式推送到群聊回答区的新增纯文本增量 */
   assistantDelta?: string;
+  /** 工具调用后进入新一轮正文回复时为 true，通知上层清空前一轮中间旁白 */
+  resetAssistant?: boolean;
   /** 本步骤结算时汇报的真实 Token 用量（若有） */
   tokens?: OpenCodeTokenDelta;
 }
@@ -38,6 +40,64 @@ export function stripModelThinkingTags(text: string): string {
   // 若流式输出在思考标签未闭合前被截断，剥离末尾残留的未闭合思考段落
   cleaned = cleaned.replace(/<(?:think|thinking|thought)>[\s\S]*$/gi, '');
   return cleaned.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+const ENGLISH_REASONING_LEAD_RE =
+  /^(?:The user\s+(?:is asking|wants|asked|referred|mentioned|has)|Looking at\s+|Let me\s+|I\s+(?:need to|should|will|'ll|am going to|can\b|just need|don't need)|We\s+need to\s+|First,\s+let me|Okay,\s+|Now\s+let me)/i;
+
+/**
+ * 保守剥离模型在中文正式回答前泄露的英文自言自语思考前导段（例如 `The user is asking... Let me give...这条消息是...`）。
+ * 仅当文本以明显英文推理起手且后续包含足够长（>= 15 汉字）的中文正式回答时才剥离，绝不误伤纯英文回答或正常混排。
+ */
+export function stripLeadingReasoningPreamble(text: string): string {
+  const cleaned = stripModelThinkingTags(text);
+  if (!cleaned) return '';
+
+  const totalCjk = (cleaned.match(/[\u4e00-\u9fa5]/g) || []).length;
+  if (totalCjk < 15) return cleaned;
+
+  const leadingTrimmed = cleaned.trimStart();
+  if (!ENGLISH_REASONING_LEAD_RE.test(leadingTrimmed)) {
+    return cleaned;
+  }
+
+  // 1. 优先按换行寻找第一行非思考、且以中文或中文 Markdown 起头的正式回答起点
+  const lines = leadingTrimmed.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const lineTrim = lines[i].trim();
+    if (!lineTrim) continue;
+    const startsWithChineseBody =
+      /^(?:[\u4e00-\u9fa5]|#{1,6}\s+[\u4e00-\u9fa5*]|\*\*[\u4e00-\u9fa5]|[-*]\s+(?:\*\*)?[\u4e00-\u9fa5]|\d+[.)]\s+(?:\*\*)?[\u4e00-\u9fa5])/.test(
+        lineTrim
+      );
+    if (startsWithChineseBody) {
+      const rest = lines.slice(i).join('\n').trim();
+      const restCjk = (rest.match(/[\u4e00-\u9fa5]/g) || []).length;
+      if (restCjk >= 15) {
+        return rest;
+      }
+    }
+  }
+
+  // 2. 兼容同段粘连场景：如 `I don't need to do any file operations here - this is just an explanation question.这条消息是...`
+  const inlineTransitionRe =
+    /(?:[.!?])\s*(?=(?:[\u4e00-\u9fa5]|#{1,6}\s*[\u4e00-\u9fa5*]|\*\*[\u4e00-\u9fa5]))/g;
+  let match: RegExpExecArray | null;
+  while ((match = inlineTransitionRe.exec(leadingTrimmed)) !== null) {
+    const candidateStart = match.index + match[0].length;
+    const prefix = leadingTrimmed.slice(0, candidateStart);
+    const doubleQuotes = (prefix.match(/"/g) || []).length;
+    if (doubleQuotes % 2 === 1) continue;
+    if (/「[^」]*$/.test(prefix) || /（[^）]*$/.test(prefix)) continue;
+
+    const rest = leadingTrimmed.slice(candidateStart).trim();
+    const restCjk = (rest.match(/[\u4e00-\u9fa5]/g) || []).length;
+    if (restCjk >= 15) {
+      return rest;
+    }
+  }
+
+  return cleaned;
 }
 
 const THINK_OPEN_TAGS = ['<think>', '<thinking>', '<thought>'];
@@ -138,6 +198,7 @@ function filterCommonNoiseLines(cleanText: string): string {
 
     if (
       trimmed.startsWith('[AgentOffice]') ||
+      trimmed.startsWith('[AgentFlagship]') ||
       trimmed.startsWith('[成本路由]') ||
       trimmed.startsWith('[思考调度]') ||
       trimmed.startsWith('[API 推理]') ||
@@ -468,6 +529,8 @@ export class ClaudeStreamJsonParser {
   private sawThinkingInTurn = false;
   private inToolUseBlock = false;
   private assistantAccum = '';
+  private currentTurnText = '';
+  private pendingTurnReset = false;
   private resultText = '';
   private aggInputTokens = 0;
   private aggOutputTokens = 0;
@@ -482,11 +545,16 @@ export class ClaudeStreamJsonParser {
 
     const terminalParts: string[] = [];
     const deltaParts: string[] = [];
+    let resetAssistant = false;
     let latestTokens: OpenCodeTokenDelta | undefined;
 
     for (const rawLine of lines) {
       const res = this.processLine(rawLine);
       if (res.terminalText) terminalParts.push(res.terminalText);
+      if (res.resetAssistant) {
+        deltaParts.length = 0;
+        resetAssistant = true;
+      }
       if (res.assistantDelta) deltaParts.push(res.assistantDelta);
       if (res.tokens) latestTokens = res.tokens;
     }
@@ -494,6 +562,7 @@ export class ClaudeStreamJsonParser {
     const assistantDelta = deltaParts.join('');
     return {
       terminalText: terminalParts.join(''),
+      ...(resetAssistant ? { resetAssistant: true } : {}),
       ...(assistantDelta ? { assistantDelta } : {}),
       ...(latestTokens ? { tokens: latestTokens } : {}),
     };
@@ -504,12 +573,20 @@ export class ClaudeStreamJsonParser {
     this.lineBuffer = '';
     const res = tail.trim() ? this.processLine(tail) : { terminalText: '' };
     const flushedDelta = this.thinkingFilter.flush();
-    const combinedDelta = `${res.assistantDelta ?? ''}${flushedDelta}`;
+    let resetAssistant = Boolean(res.resetAssistant);
     if (flushedDelta) {
+      if (this.pendingTurnReset && flushedDelta.trim()) {
+        this.currentTurnText = '';
+        this.pendingTurnReset = false;
+        resetAssistant = true;
+      }
+      this.currentTurnText += flushedDelta;
       this.assistantAccum += flushedDelta;
     }
+    const combinedDelta = `${res.assistantDelta ?? ''}${flushedDelta}`;
     return {
       terminalText: res.terminalText,
+      ...(resetAssistant ? { resetAssistant: true } : {}),
       ...(combinedDelta ? { assistantDelta: combinedDelta } : {}),
       ...(res.tokens ? { tokens: res.tokens } : {}),
     };
@@ -520,7 +597,9 @@ export class ClaudeStreamJsonParser {
   }
 
   getFinalAssistantText(): string {
-    return stripModelThinkingTags((this.assistantAccum || this.resultText || '').trim());
+    return stripLeadingReasoningPreamble(
+      (this.resultText || this.currentTurnText || this.assistantAccum || '').trim()
+    );
   }
 
   getAggregatedTokens(): OpenCodeTokenDelta | undefined {
@@ -597,6 +676,9 @@ export class ClaudeStreamJsonParser {
             if (seType === 'content_block_start') {
               if (se.content_block?.type === 'tool_use') {
                 this.inToolUseBlock = true;
+                if (this.currentTurnText.trim() || this.assistantAccum.trim()) {
+                  this.pendingTurnReset = true;
+                }
                 const toolName =
                   typeof se.content_block.name === 'string' ? se.content_block.name : 'tool';
                 return { terminalText: `\r\n\x1b[90m[工具] ${toolName}\x1b[0m\r\n` };
@@ -609,11 +691,19 @@ export class ClaudeStreamJsonParser {
                 const rawDelta = se.delta.text;
                 this.sawDeltaInTurn = true;
                 const filtered = this.thinkingFilter.feed(rawDelta);
+                let resetAssistant = false;
                 if (filtered) {
+                  if (this.pendingTurnReset && filtered.trim()) {
+                    this.currentTurnText = '';
+                    this.pendingTurnReset = false;
+                    resetAssistant = true;
+                  }
+                  this.currentTurnText += filtered;
                   this.assistantAccum += filtered;
                 }
                 return {
                   terminalText: rawDelta.replace(/\n/g, '\r\n'),
+                  ...(resetAssistant ? { resetAssistant: true } : {}),
                   ...(filtered ? { assistantDelta: filtered } : {}),
                 };
               }
@@ -647,19 +737,31 @@ export class ClaudeStreamJsonParser {
             const blocks = Array.isArray(evt.message?.content) ? evt.message.content : [];
             const termParts: string[] = [];
             const deltaParts: string[] = [];
+            let resetAssistant = false;
 
             if (!this.sawDeltaInTurn) {
               for (const b of blocks) {
                 if (b?.type === 'thinking' && !this.sawThinkingInTurn && typeof b.thinking === 'string' && b.thinking.trim()) {
                   termParts.push(`\x1b[90m${b.thinking.replace(/\n/g, '\r\n')}\x1b[0m\r\n`);
                 } else if (b?.type === 'tool_use') {
+                  if (this.currentTurnText.trim() || this.assistantAccum.trim()) {
+                    this.pendingTurnReset = true;
+                  }
                   const name = typeof b.name === 'string' ? b.name : 'tool';
                   termParts.push(`\x1b[90m[工具] ${name}\x1b[0m\r\n`);
                 } else if (b?.type === 'text' && typeof b.text === 'string' && b.text) {
-                  const prefix = this.assistantAccum.length > 0 ? '\n\n' : '';
+                  const needsReset = this.pendingTurnReset && Boolean(b.text.trim());
+                  if (needsReset) {
+                    this.currentTurnText = '';
+                    this.pendingTurnReset = false;
+                    deltaParts.length = 0;
+                    resetAssistant = true;
+                  }
+                  const prefix = this.currentTurnText.length > 0 ? '\n\n' : '';
                   const chunk = `${prefix}${b.text}`;
                   const filtered = this.thinkingFilter.feed(chunk);
                   if (filtered) {
+                    this.currentTurnText += filtered;
                     this.assistantAccum += filtered;
                     deltaParts.push(filtered);
                   }
@@ -676,6 +778,7 @@ export class ClaudeStreamJsonParser {
             const deltaJoined = deltaParts.join('');
             return {
               terminalText: termParts.join(''),
+              ...(resetAssistant ? { resetAssistant: true } : {}),
               ...(deltaJoined ? { assistantDelta: deltaJoined } : {}),
               ...(tokens ? { tokens } : {}),
             };
@@ -726,6 +829,8 @@ export class GenericStreamJsonParser {
   private sawJsonEvent = false;
   private sawDeltaInTurn = false;
   private assistantAccum = '';
+  private currentTurnText = '';
+  private pendingTurnReset = false;
   private resultText = '';
   private aggInputTokens = 0;
   private aggOutputTokens = 0;
@@ -741,11 +846,16 @@ export class GenericStreamJsonParser {
 
     const terminalParts: string[] = [];
     const deltaParts: string[] = [];
+    let resetAssistant = false;
     let latestTokens: OpenCodeTokenDelta | undefined;
 
     for (const rawLine of lines) {
       const res = this.processLine(rawLine);
       if (res.terminalText) terminalParts.push(res.terminalText);
+      if (res.resetAssistant) {
+        deltaParts.length = 0;
+        resetAssistant = true;
+      }
       if (res.assistantDelta) deltaParts.push(res.assistantDelta);
       if (res.tokens) latestTokens = res.tokens;
     }
@@ -753,6 +863,7 @@ export class GenericStreamJsonParser {
     const assistantDelta = deltaParts.join('');
     return {
       terminalText: terminalParts.join(''),
+      ...(resetAssistant ? { resetAssistant: true } : {}),
       ...(assistantDelta ? { assistantDelta } : {}),
       ...(latestTokens ? { tokens: latestTokens } : {}),
     };
@@ -763,12 +874,20 @@ export class GenericStreamJsonParser {
     this.lineBuffer = '';
     const res = tail.trim() ? this.processLine(tail) : { terminalText: '' };
     const flushedDelta = this.thinkingFilter.flush();
-    const combinedDelta = `${res.assistantDelta ?? ''}${flushedDelta}`;
+    let resetAssistant = Boolean(res.resetAssistant);
     if (flushedDelta) {
+      if (this.pendingTurnReset && flushedDelta.trim()) {
+        this.currentTurnText = '';
+        this.pendingTurnReset = false;
+        resetAssistant = true;
+      }
+      this.currentTurnText += flushedDelta;
       this.assistantAccum += flushedDelta;
     }
+    const combinedDelta = `${res.assistantDelta ?? ''}${flushedDelta}`;
     return {
       terminalText: res.terminalText,
+      ...(resetAssistant ? { resetAssistant: true } : {}),
       ...(combinedDelta ? { assistantDelta: combinedDelta } : {}),
       ...(res.tokens ? { tokens: res.tokens } : {}),
     };
@@ -779,7 +898,9 @@ export class GenericStreamJsonParser {
   }
 
   getFinalAssistantText(): string {
-    return stripModelThinkingTags((this.assistantAccum || this.resultText || '').trim());
+    return stripLeadingReasoningPreamble(
+      (this.resultText || this.currentTurnText || this.assistantAccum || '').trim()
+    );
   }
 
   getAggregatedTokens(): OpenCodeTokenDelta | undefined {
@@ -837,13 +958,25 @@ export class GenericStreamJsonParser {
     };
   }
 
-  private appendAssistantChunk(rawDelta: string): { terminalText: string; assistantDelta?: string } {
+  private appendAssistantChunk(rawDelta: string): {
+    terminalText: string;
+    assistantDelta?: string;
+    resetAssistant?: boolean;
+  } {
     const filtered = this.thinkingFilter.feed(rawDelta);
+    let resetAssistant = false;
     if (filtered) {
+      if (this.pendingTurnReset && filtered.trim()) {
+        this.currentTurnText = '';
+        this.pendingTurnReset = false;
+        resetAssistant = true;
+      }
+      this.currentTurnText += filtered;
       this.assistantAccum += filtered;
     }
     return {
       terminalText: rawDelta.replace(/\n/g, '\r\n'),
+      ...(resetAssistant ? { resetAssistant: true } : {}),
       ...(filtered ? { assistantDelta: filtered } : {}),
     };
   }
@@ -951,6 +1084,9 @@ export class GenericStreamJsonParser {
             typeof su.tool_name === 'string' &&
             su.tool_name
           ) {
+            if (this.currentTurnText.trim() || this.assistantAccum.trim()) {
+              this.pendingTurnReset = true;
+            }
             return {
               terminalText: `\r\n\x1b[90m[工具] ${su.tool_name}\x1b[0m\r\n`,
               ...(topTokens ? { tokens: topTokens } : {}),
@@ -1039,6 +1175,9 @@ export class GenericStreamJsonParser {
 
         // 3. 工具调用提示
         if (evtType === 'tool_use' || evtType === 'tool_call') {
+          if (this.currentTurnText.trim() || this.assistantAccum.trim()) {
+            this.pendingTurnReset = true;
+          }
           const toolName =
             typeof evt.name === 'string'
               ? evt.name
@@ -1075,10 +1214,12 @@ export class GenericStreamJsonParser {
             return { terminalText: '\r\n', ...(topTokens ? { tokens: topTokens } : {}) };
           }
           if (body) {
-            const prefix = this.assistantAccum.length > 0 ? '\n\n' : '';
+            const prefix =
+              this.currentTurnText.length > 0 && !this.pendingTurnReset ? '\n\n' : '';
             const appended = this.appendAssistantChunk(`${prefix}${body}`);
             return {
               terminalText: `${appended.terminalText}\r\n`,
+              ...(appended.resetAssistant ? { resetAssistant: true } : {}),
               ...(appended.assistantDelta ? { assistantDelta: appended.assistantDelta } : {}),
               ...(topTokens ? { tokens: topTokens } : {}),
             };
@@ -1126,6 +1267,7 @@ export class GenericStreamJsonParser {
     if (
       this.sawJsonEvent ||
       trimmed.startsWith('[AgentOffice]') ||
+      trimmed.startsWith('[AgentFlagship]') ||
       trimmed.startsWith('[思考调度]') ||
       trimmed.startsWith('[成本路由]') ||
       trimmed.startsWith('$ ') ||
@@ -1137,6 +1279,7 @@ export class GenericStreamJsonParser {
     const appended = this.appendAssistantChunk(`${rawLine}\n`);
     return {
       terminalText: `${rawLine}\r\n`,
+      ...(appended.resetAssistant ? { resetAssistant: true } : {}),
       ...(appended.assistantDelta ? { assistantDelta: appended.assistantDelta } : {}),
     };
   }
@@ -1299,7 +1442,8 @@ export function extractOpenCodeTextFallback(cleanText: string): string | null {
   const rawLines = cleanText.split('\n');
   const isOpenCodeTextLog =
     rawLines.some((l) => /^>\s+[\w.-]+\s+·\s+[\w./:-]+/.test(l.trim())) ||
-    rawLines.some((l) => l.trim().startsWith('[AgentOffice] 启动执行成员: OpenCode'));
+    rawLines.some((l) => l.trim().startsWith('[AgentOffice] 启动执行成员: OpenCode')) ||
+    rawLines.some((l) => l.trim().startsWith('[AgentFlagship] 启动执行成员: OpenCode'));
   if (!isOpenCodeTextLog) return null;
 
   // 1. 先剔除内核头、提示词回显、OpenCode 模型标头及内部上下文压缩块 (## Objective .. ## Work State)
@@ -1330,6 +1474,7 @@ export function extractOpenCodeTextFallback(cleanText: string): string | null {
 
     if (
       trimmed.startsWith('[AgentOffice]') ||
+      trimmed.startsWith('[AgentFlagship]') ||
       trimmed.startsWith('[成本路由]') ||
       trimmed.startsWith('[思考调度]') ||
       trimmed.startsWith('[进程退出 code=') ||
@@ -1470,7 +1615,9 @@ export function extractUnifiedAgentResponse(params: {
   const maxChars = params.maxChars ?? 4000;
 
   // 1. 优先使用纯模型通道（API 流式文本、Codex -o 官方最终回答、OpenCode --format json 最终 text）
-  const direct = stripModelThinkingTags(stripAnsiAndControl(params.assistantOutput ?? ''));
+  const direct = stripLeadingReasoningPreamble(
+    stripAnsiAndControl(params.assistantOutput ?? '')
+  );
   if (direct) {
     return clampResponseLength(direct, maxChars, false);
   }
@@ -1481,7 +1628,7 @@ export function extractUnifiedAgentResponse(params: {
   // 2. 若日志本身包含 OpenCode NDJSON 事件流，优先按协议抽取最终回答
   const openCodeJson = parseOpenCodeJsonOutput(cleanLogs);
   if (openCodeJson) {
-    return clampResponseLength(openCodeJson, maxChars, false);
+    return clampResponseLength(stripLeadingReasoningPreamble(openCodeJson), maxChars, false);
   }
 
   // 2b. 若日志包含 Claude stream-json 事件流，按协议抽取最终回答
@@ -1492,7 +1639,7 @@ export function extractUnifiedAgentResponse(params: {
   ) {
     const claudeJson = extractClaudeStreamJsonOutput(cleanLogs);
     if (claudeJson) {
-      return clampResponseLength(claudeJson, maxChars, false);
+      return clampResponseLength(stripLeadingReasoningPreamble(claudeJson), maxChars, false);
     }
   }
 
@@ -1502,7 +1649,7 @@ export function extractUnifiedAgentResponse(params: {
   if (agentLower === 'codex' || cleanLogs.includes('OpenAI Codex v')) {
     const codexFinal = extractCodexFinalSection(cleanLogs);
     if (codexFinal) {
-      return clampResponseLength(codexFinal, maxChars, false);
+      return clampResponseLength(stripLeadingReasoningPreamble(codexFinal), maxChars, false);
     }
   }
 
@@ -1510,7 +1657,7 @@ export function extractUnifiedAgentResponse(params: {
   if (agentLower === 'aider' || cleanLogs.includes('<<<<<<< SEARCH')) {
     const aiderFinal = extractAiderResponse(cleanLogs);
     if (aiderFinal) {
-      return clampResponseLength(aiderFinal, maxChars, false);
+      return clampResponseLength(stripLeadingReasoningPreamble(aiderFinal), maxChars, false);
     }
   }
 
@@ -1518,11 +1665,15 @@ export function extractUnifiedAgentResponse(params: {
   if (agentLower === 'opencode' || cleanLogs.includes('启动执行成员: OpenCode')) {
     const openCodeFallback = extractOpenCodeTextFallback(cleanLogs);
     if (openCodeFallback) {
-      return clampResponseLength(openCodeFallback, maxChars, false);
+      return clampResponseLength(
+        stripLeadingReasoningPreamble(openCodeFallback),
+        maxChars,
+        false
+      );
     }
   }
 
   // 6. 通用兜底清洗（适配 Claude Code、Gemini/Qwen CLI 及其他未知模型）
-  const generic = stripModelThinkingTags(filterCommonNoiseLines(cleanLogs));
+  const generic = stripLeadingReasoningPreamble(filterCommonNoiseLines(cleanLogs));
   return clampResponseLength(generic, maxChars, true);
 }

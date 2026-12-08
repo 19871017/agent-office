@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   app,
@@ -10,7 +11,20 @@ import {
   type MenuItemConstructorOptions,
 } from 'electron';
 import { KernelProcessManager } from './kernel-manager';
+import { appendDesktopLog, getDesktopLogDir, type DesktopLogLevel } from './logger';
 import type { DesktopMenuAction } from './preload';
+
+function logMain(level: DesktopLogLevel, scope: string, message: string, detail?: unknown): void {
+  appendDesktopLog('desktop-main.log', level, scope, message, detail);
+}
+
+process.on('uncaughtException', (err) => {
+  logMain('ERROR', 'PROCESS', '主进程未捕获异常 uncaughtException', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  logMain('ERROR', 'PROCESS', '主进程未处理 Promise 拒绝 unhandledRejection', reason);
+});
 
 const kernelManager = new KernelProcessManager();
 let mainWindow: BrowserWindow | null = null;
@@ -31,7 +45,7 @@ function buildApplicationMenu(): void {
           {
             label: app.name,
             submenu: [
-              { role: 'about', label: '关于 AgentOffice' },
+              { role: 'about', label: '关于 AgentFlagship' },
               { type: 'separator' },
               {
                 label: '系统设置…',
@@ -41,11 +55,11 @@ function buildApplicationMenu(): void {
               { type: 'separator' },
               { role: 'services', label: '服务' },
               { type: 'separator' },
-              { role: 'hide', label: '隐藏 AgentOffice' },
+              { role: 'hide', label: '隐藏 AgentFlagship' },
               { role: 'hideOthers', label: '隐藏其他' },
               { role: 'unhide', label: '全部显示' },
               { type: 'separator' },
-              { role: 'quit', label: '退出 AgentOffice' },
+              { role: 'quit', label: '退出 AgentFlagship' },
             ] as MenuItemConstructorOptions[],
           },
         ]
@@ -101,6 +115,16 @@ function buildApplicationMenu(): void {
         { role: 'reload', label: '重新加载界面' },
         { role: 'forceReload', label: '强制重新加载' },
         { role: 'toggleDevTools', label: '开发者工具' },
+        {
+          label: '打开运行日志目录',
+          click: () => {
+            const logDir = getDesktopLogDir();
+            if (!fs.existsSync(logDir)) {
+              fs.mkdirSync(logDir, { recursive: true });
+            }
+            void shell.openPath(logDir);
+          },
+        },
         { type: 'separator' },
         { role: 'resetZoom', label: '实际大小' },
         { role: 'zoomIn', label: '放大' },
@@ -134,7 +158,7 @@ function createMainWindow(urlToLoad: string): BrowserWindow {
     minWidth: 960,
     minHeight: 620,
     show: false,
-    title: 'AgentOffice',
+    title: 'AgentFlagship',
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#0c0e13' : '#f2f4f7',
     ...(isMac
       ? {
@@ -163,6 +187,48 @@ function createMainWindow(urlToLoad: string): BrowserWindow {
       void shell.openExternal(url);
     }
     return { action: 'deny' };
+  });
+
+  // 记录渲染进程警告/报错、加载失败与崩溃事件，便于后续排查前端异常
+  win.webContents.on(
+    'console-message',
+    (detailsOrEvent, legacyLevel?: number, legacyMessage?: string, legacyLine?: number, legacySourceId?: string) => {
+      const details = detailsOrEvent as unknown as {
+        level?: string;
+        message?: string;
+        lineNumber?: number;
+        sourceId?: string;
+      };
+      if (typeof details?.level === 'string') {
+        if (details.level === 'warning' || details.level === 'error') {
+          logMain(
+            details.level === 'error' ? 'ERROR' : 'WARN',
+            'RENDERER',
+            `${details.message ?? ''} (${details.sourceId ?? ''}:${details.lineNumber ?? 0})`
+          );
+        }
+        return;
+      }
+      if (typeof legacyLevel === 'number' && legacyLevel >= 2) {
+        logMain(
+          legacyLevel >= 3 ? 'ERROR' : 'WARN',
+          'RENDERER',
+          `${legacyMessage ?? ''} (${legacySourceId ?? ''}:${legacyLine ?? 0})`
+        );
+      }
+    }
+  );
+
+  win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+    logMain(
+      'ERROR',
+      'RENDERER',
+      `页面加载失败 code=${errorCode} url=${validatedURL}: ${errorDescription}`
+    );
+  });
+
+  win.webContents.on('render-process-gone', (_event, details) => {
+    logMain('ERROR', 'RENDERER', '渲染进程异常退出 render-process-gone', details);
   });
 
   win.on('closed', () => {
@@ -228,10 +294,15 @@ if (!gotLock) {
       });
 
       targetUrl = devUrl || kernel.baseUrl;
+      logMain('INFO', 'BOOT', `AgentFlagship 主窗口加载地址: ${targetUrl}`, {
+        packaged: app.isPackaged,
+        managedKernel: kernel.managed,
+      });
       mainWindow = createMainWindow(targetUrl);
     } catch (err) {
+      logMain('ERROR', 'BOOT', 'AgentFlagship 启动失败', err);
       const msg = err instanceof Error ? err.message : String(err);
-      dialog.showErrorBox('AgentOffice 启动失败', `无法启动本地调度内核：\n\n${msg}`);
+      dialog.showErrorBox('AgentFlagship 启动失败', `无法启动本地调度内核：\n\n${msg}`);
       app.quit();
     }
   });

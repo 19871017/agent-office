@@ -231,6 +231,8 @@ body,
   padding: 0;
   background-color: var(--ao-bg-canvas);
   color: var(--ao-text-primary);
+  font-size: 14px;
+  line-height: 1.55;
   font-family:
     'Inter',
     -apple-system,
@@ -339,8 +341,8 @@ select:focus-visible {
 
 /* 方案确认单 Markdown 精密排版 */
 .ao-markdown {
-  font-size: 13px;
-  line-height: 1.65;
+  font-size: 14.5px;
+  line-height: 1.72;
   color: var(--ao-text-secondary);
 }
 
@@ -356,15 +358,19 @@ select:focus-visible {
 }
 
 .ao-markdown h1 {
-  font-size: 14.5px;
+  font-size: 17.5px;
 }
 
 .ao-markdown h2 {
-  font-size: 13.5px;
+  font-size: 16px;
 }
 
 .ao-markdown h3 {
-  font-size: 13px;
+  font-size: 15px;
+}
+
+.ao-markdown h4 {
+  font-size: 14.5px;
 }
 
 .ao-markdown p {
@@ -383,7 +389,7 @@ select:focus-visible {
 
 .ao-markdown code {
   font-family: 'JetBrains Mono', 'SF Mono', monospace;
-  font-size: 11.5px;
+  font-size: 13px;
   background: var(--ao-bg-elevated);
   border: 1px solid var(--ao-border-hairline);
   border-radius: 4px;
@@ -410,7 +416,7 @@ select:focus-visible {
   width: 100%;
   border-collapse: collapse;
   margin: 0.65em 0;
-  font-size: 12px;
+  font-size: 13.5px;
 }
 
 .ao-markdown th,

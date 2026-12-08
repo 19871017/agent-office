@@ -14,6 +14,7 @@ import type {
   ThreadNode,
 } from '@agent-office/shared';
 import { getAgentHubRootDir } from '../db/database.js';
+import { appendKernelLog } from '../utils/logger.js';
 
 export interface MatchSkillToolInput {
   taskDescription: string;
@@ -209,7 +210,7 @@ export interface SupervisorToolHandlers {
 
 const ProposedTaskSchema = z.object({
   id: z.string().optional(),
-  agentId: z.string().describe('目标执行智能体 ID，如 claude / codex / opencode / aider / antigravity / grok / api_xxx'),
+  agentId: z.string().describe('目标执行智能体 ID，如 claude / codex / opencode / aider / antigravity / grok / cursor / codebuddy / gemini / qwen / kimi / copilot / api_xxx'),
   agentName: z.string().optional().describe('智能体展示名称'),
   title: z.string().describe('子任务标题'),
   executionSpec: z.string().describe('详细执行规范与验收要求'),
@@ -626,11 +627,74 @@ export class AgentOfficeMcpServer {
       fs.mkdirSync(mcpDir, { recursive: true });
     }
     const configPath = path.join(mcpDir, 'supervisor-mcp.json');
+
+    let command = process.execPath;
+    let args: string[] = [kernelEntryPath, '--mcp-stdio'];
+
+    if (kernelEntryPath.endsWith('.ts')) {
+      const compiledDistEntry = path.resolve(
+        path.dirname(kernelEntryPath),
+        '..',
+        'dist',
+        'index.js'
+      );
+      if (fs.existsSync(compiledDistEntry)) {
+        args = [compiledDistEntry, '--mcp-stdio'];
+      } else {
+        // 若尚未构建 dist/index.js，优先保留既有且指向有效 .js 入口的配置文件（例如桌面打包版写入的配置）
+        if (fs.existsSync(configPath)) {
+          try {
+            const existingRaw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
+              mcpServers?: {
+                'agent-office-supervisor'?: {
+                  command?: string;
+                  args?: string[];
+                };
+              };
+            };
+            const existingEntry =
+              existingRaw?.mcpServers?.['agent-office-supervisor']?.args?.[0];
+            if (
+              typeof existingEntry === 'string' &&
+              existingEntry.endsWith('.js') &&
+              fs.existsSync(existingEntry)
+            ) {
+              appendKernelLog(
+                'INFO',
+                'MCP',
+                `跳过以 .ts 覆写有效的 .js supervisor-mcp.json 入口: ${existingEntry}`
+              );
+              return configPath;
+            }
+          } catch {
+            // 忽略解析失败，继续走回退策略
+          }
+        }
+
+        const localTsxBin = path.resolve(
+          path.dirname(kernelEntryPath),
+          '..',
+          'node_modules',
+          '.bin',
+          process.platform === 'win32' ? 'tsx.cmd' : 'tsx'
+        );
+        if (fs.existsSync(localTsxBin)) {
+          command = localTsxBin;
+          args = [kernelEntryPath, '--mcp-stdio'];
+        }
+        appendKernelLog(
+          'WARN',
+          'MCP',
+          `内核以 .ts 源码启动且缺少 dist/index.js，MCP 配置使用 ${command} -> ${args[0]}`
+        );
+      }
+    }
+
     const config = {
       mcpServers: {
         'agent-office-supervisor': {
-          command: process.execPath,
-          args: [kernelEntryPath, '--mcp-stdio'],
+          command,
+          args,
           env: {
             AGENT_OFFICE_ROLE: 'supervisor',
           },

@@ -48,6 +48,7 @@ import { ModelQuotaTracker } from './scanner/model-quota-tracker.js';
 import { Orchestrator } from './supervisor/orchestrator.js';
 import { SkillManager } from './supervisor/skill-manager.js';
 import { UploadManager } from './uploads/upload-manager.js';
+import { appendKernelLog, readRecentKernelLogs } from './utils/logger.js';
 
 interface WsClientContext {
   socket: WebSocket;
@@ -230,7 +231,11 @@ export async function startKernelServer(options?: {
       ) {
         continue;
       }
-      client.socket.send(payload);
+      try {
+        client.socket.send(payload);
+      } catch (err) {
+        appendKernelLog('WARN', 'WS', 'WebSocket 广播发送失败', err);
+      }
     }
   };
 
@@ -256,6 +261,21 @@ export async function startKernelServer(options?: {
 
   const app = new Hono();
   app.use('*', cors());
+
+  // 全局未捕获 HTTP 异常日志落盘并返回规范 JSON 错误
+  app.onError((err, c) => {
+    const reqLine = `${c.req.method} ${c.req.path}`;
+    appendKernelLog('ERROR', 'HTTP', `请求处理异常: ${reqLine}`, err);
+    console.error(`[AgentOffice Kernel] HTTP 异常 (${reqLine}):`, err);
+    const message = err instanceof Error ? err.message : '内核内部错误';
+    return c.json(
+      {
+        error: message,
+        code: 'INTERNAL_ERROR',
+      } satisfies ApiErrorResponse,
+      500
+    );
+  });
 
   const resolveActiveSession = (requestedSessionId?: string) => {
     if (requestedSessionId) {
@@ -289,6 +309,12 @@ export async function startKernelServer(options?: {
 
   app.get('/api/health', (c) => {
     return c.json({ ok: true, timestamp: Date.now() });
+  });
+
+  app.get('/api/logs/recent', (c) => {
+    const rawLines = Number(c.req.query('lines') ?? 200);
+    const maxLines = Number.isFinite(rawLines) ? Math.min(1000, Math.max(1, Math.floor(rawLines))) : 200;
+    return c.json(readRecentKernelLogs(maxLines));
   });
 
   app.get('/api/bootstrap', (c) => {
@@ -1496,6 +1522,10 @@ export async function startKernelServer(options?: {
       } catch {
         // 忽略非法客户端帧
       }
+    });
+
+    socket.on('error', (err) => {
+      appendKernelLog('WARN', 'WS', 'WebSocket 客户端连接异常', err);
     });
 
     socket.on('close', () => {

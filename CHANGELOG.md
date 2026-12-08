@@ -10,10 +10,43 @@
 
 | 目标版本 | 级别 | 核心规划内容 |
 | :--- | :--- | :--- |
-| **`v0.4.2`** | `PATCH` | 桌面端体验完善：窗口尺寸与位置持久化、系统托盘快速唤起、本地内置更新与运行状态自检 |
-| **`v0.4.3`** | `PATCH` | 跨架构/跨平台安装包完善：Intel Mac / Windows NSIS / Linux AppImage 适配与首次启动环境引导向导 |
-| **`v0.5.0`** | `MINOR` | 多项目并行工作台（多标签工作区同时驻留调度）与可视化 Skill / MCP 插件工作流生态 |
-| **`v1.0.0`** | `MAJOR` | 代码签名公证、全平台自动增量更新通道及生产级多 Agent 研发工作站正式版 |
+| **`v1.0.0`** | `MAJOR` | ✅ 已发布：**AgentFlagship** 正式版发布 — 全新旗舰品牌与秒开启动、全局阅读字号优化、极简 2D 多 Agent 链路拓扑、暗标背景画布与 12 款大厂 CLI 协同引擎 |
+| **`v1.0.1`** | `PATCH` | 桌面端体验完善：窗口尺寸与位置持久化、系统托盘快速唤起、运行状态自检 |
+| **`v1.1.0`** | `MINOR` | 多项目并行工作台（多标签工作区同时驻留调度）与可视化 Skill / MCP 插件工作流生态 |
+
+---
+
+## [1.0.0] - 2026-12-08
+
+### AgentFlagship 正式版品牌升级与极简桌面体验
+- **全新品牌与秒开桌面端**：正式由 `AgentOffice` 更名为 **`AgentFlagship`**（`com.agentflagship.desktop`），全面替换桌面应用名、系统菜单、窗口标题、顶部导航栏品牌标识与网页 Favicon；移除冗余开屏等待视频，恢复秒开直达主工作台。
+- **全新原生 macOS 圆角矩形图标与主画布暗标**：基于定制 `agentflagship-icon.png` 生成 1024×1024 macOS Squircle 图标、256×256 Web 图标及 512×512 透明暗标 PNG；清空主界面多余快捷卡片与浮窗文字栏，将 `AgentFlagship` 低调透明暗标融入主画布背景。
+- **全局桌面阅读字号升级**：全面适度调大正文、Markdown 汇报、输入框、顶栏（`44px`）、侧栏（`260px`）、底栏（`30px`）与系统设置中心的字号，兼顾高分屏清晰度与单行布局紧凑感。
+- **极简 2D 多 Agent 链路拓扑（`Flow2DView` / `AgentTaskNode`）**：收敛节点尺寸至 `206×96px`，去除终端预览噪音，仅保留**各家官方 Logo 瓷砖、消费模型名、Token 用量、完成度进度条**以及主控 ↔ 子 Agent 的**真实传送链路粒子与状态微标签**。
+- **正式版环境净化**：移除历史演示及 `E2E` / `demo-repo` 测试会话与索引残留，默认新建会话标题调整为「默认工作区」，完整保留用户已配置的服务商路由与技能库。
+
+### 核心能力与体验定型（合入近期全部优化）
+- **12 款大厂 Agent CLI 预集成与一键 API 预设**：内置 Claude Code、Codex、OpenCode、Aider、Antigravity、Grok、Cursor、Tencent CodeBuddy、Gemini、Qwen、Kimi 与 GitHub Copilot，并支持 DeepSeek 等一键 API 预设。
+- **极简聚焦汇报与流式降噪**：状态/进度汇报仅聚焦当前或最新一轮任务，自动剥离工具调用前中间旁白与英文思考前导；主控规划与方案确认单默认突出展示当前任务拆解，思考细节按需折叠。
+- **全链路持久化诊断日志**：内核与桌面主进程运行日志统一落盘至 `~/.agenthub/logs/`（5MB 自动轮转），提供 `GET /api/logs/recent` 与「打开运行日志目录」快捷入口，并修复 `supervisor-mcp.json` 入口路径。
+
+---
+
+## [0.4.2] - 2026-12-08
+
+### 12 款大厂 Agent CLI 预集成与一键 API 预设
+- **新增 6 款官方 CLI 工具原生适配**：在原有 Claude Code、Codex、OpenCode、Aider、Antigravity、Grok 基础上，新增 **Cursor CLI**、**Tencent CodeBuddy / WorkBuddy**、**Gemini CLI**、**Qwen Code**、**Kimi Code CLI** 与 **GitHub Copilot CLI**，覆盖官方图标瓷砖、额度探测与调度路由。
+- **右侧/左侧栏降噪与 API 预设**：左侧栏仅展示本机已安装 CLI 与已配置 API 成员（`+ 更多` 直达设置中心）；模型设置新增 DeepSeek、Kimi、Qwen、GLM、OpenRouter 一键预设及自动生成虚拟成员开关。
+
+### 桌面端沉浸式开机动画
+- **全屏带声开屏启动（`packages/desktop/`）**：打包内置 `splash.html` 与定制 `startup.mp4` 启动动画，在调度内核冷启动与主窗口渲染就绪前无缝衔接播放，消除启动白屏等待。
+
+### 全链路持久化诊断日志与排查工具
+- **内核日志落盘与查询接口（`kernel/src/utils/logger.ts` / `server.ts` / `index.ts`）**：自动记录启动信息、HTTP 全局未捕获异常（`app.onError`）、WebSocket 发送/连接告警及进程级 `uncaughtException` / `unhandledRejection` 至 `~/.agenthub/logs/kernel.log`（超过 5MB 自动轮转 `kernel.prev.log`）；新增 `GET /api/logs/recent` 查询接口。
+- **桌面壳与前端报错落盘（`desktop/src/logger.ts` / `kernel-manager.ts` / `main.ts`）**：同步落盘子内核 `stdout`/`stderr` 与生命周期事件至 `~/.agenthub/logs/desktop-kernel.log`，并将主进程异常及渲染进程 `console-message`（warn/error）、`did-fail-load`、`render-process-gone` 写入 `desktop-main.log`；菜单栏「视图」新增「打开运行日志目录」快捷入口。
+
+### 缺陷修复
+- **修复 `supervisor-mcp.json` 入口路径写入问题（`mcp-server.ts`）**：当内核以 `.ts` 源码（dev 热重载）启动时优先使用同包已编译 `dist/index.js`，若无编译产物则保护既有的有效 `.js` 配置不被 `.ts` 路径覆写（回退使用本地 `tsx`），避免打包版或主控 CLI 挂载 MCP 失败。
 
 ---
 

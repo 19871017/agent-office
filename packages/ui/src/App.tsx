@@ -250,7 +250,7 @@ export const App: React.FC = () => {
         <div className="flex-1 flex items-center justify-center bg-ao-canvas">
           <div className="flex items-center gap-2.5 px-4 py-2 rounded-md bg-ao-surface border border-ao-hairline text-[12px] text-ao-muted font-mono-tabular shadow-ao-card">
             <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-500" />
-            <span>正在连接 AgentOffice 调度内核并恢复工作现场...</span>
+            <span>正在连接 AgentFlagship 调度内核并恢复工作现场...</span>
           </div>
         </div>
       ) : (

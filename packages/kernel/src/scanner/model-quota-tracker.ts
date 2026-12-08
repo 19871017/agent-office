@@ -63,6 +63,12 @@ const DEFAULT_CLI_MODELS: Record<string, { modelId: string; limitTokens: number 
   aider: { modelId: 'claude-3-7-sonnet', limitTokens: 128_000 },
   antigravity: { modelId: 'gemini-2.5-pro', limitTokens: 1_000_000 },
   grok: { modelId: 'grok-4', limitTokens: 256_000 },
+  cursor: { modelId: 'claude-sonnet-4', limitTokens: 200_000 },
+  codebuddy: { modelId: 'deepseek-v3', limitTokens: 128_000 },
+  gemini: { modelId: 'gemini-2.5-pro', limitTokens: 1_000_000 },
+  qwen: { modelId: 'qwen3-coder-plus', limitTokens: 256_000 },
+  kimi: { modelId: 'kimi-k2', limitTokens: 256_000 },
+  copilot: { modelId: 'claude-sonnet-4', limitTokens: 200_000 },
 };
 
 function inferModelContextLimit(modelId: string): number {
@@ -74,6 +80,8 @@ function inferModelContextLimit(modelId: string): number {
   if (lower.includes('gemini')) return 1_000_000;
   if (lower.includes('grok-4')) return 256_000;
   if (lower.includes('grok')) return 131_072;
+  if (lower.includes('qwen')) return 256_000;
+  if (lower.includes('kimi') || lower.includes('moonshot')) return 256_000;
   if (lower.includes('deepseek')) return 128_000;
   return 128_000;
 }
@@ -461,6 +469,69 @@ export class ModelQuotaTracker {
       grokContextWindow > 0 ? grokContextWindow : inferModelContextLimit(grokModel),
       now
     );
+
+    // 7. 扩展大厂 CLI 只读默认模型探测（Cursor / CodeBuddy / Gemini / Qwen / Kimi / Copilot）
+    const jsonCliProbes: Array<{ agentId: string; paths: string[] }> = [
+      {
+        agentId: 'cursor',
+        paths: [path.join(home, '.cursor', 'cli-config.json')],
+      },
+      {
+        agentId: 'codebuddy',
+        paths: [path.join(home, '.codebuddy', 'settings.json')],
+      },
+      {
+        agentId: 'gemini',
+        paths: [path.join(home, '.gemini', 'settings.json')],
+      },
+      {
+        agentId: 'qwen',
+        paths: [path.join(home, '.qwen', 'settings.json')],
+      },
+      {
+        agentId: 'copilot',
+        paths: [path.join(home, '.copilot', 'config.json')],
+      },
+    ];
+    for (const probe of jsonCliProbes) {
+      let model = DEFAULT_CLI_MODELS[probe.agentId].modelId;
+      for (const cfgPath of probe.paths) {
+        try {
+          if (!fs.existsSync(cfgPath)) continue;
+          const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+            model?: unknown;
+            defaultModel?: unknown;
+          };
+          const cand =
+            typeof parsed.model === 'string' && parsed.model.trim()
+              ? parsed.model.trim()
+              : typeof parsed.defaultModel === 'string' && parsed.defaultModel.trim()
+                ? parsed.defaultModel.trim()
+                : '';
+          if (cand) {
+            model = cand;
+            break;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      this.applyCliConfigProbe(probe.agentId, model, inferModelContextLimit(model), now);
+    }
+
+    // Kimi Code CLI (~/.kimi/config.toml 或 ~/.kimi/config.json)
+    let kimiModel = process.env.KIMI_MODEL || DEFAULT_CLI_MODELS.kimi.modelId;
+    try {
+      const kimiToml = path.join(home, '.kimi', 'config.toml');
+      if (fs.existsSync(kimiToml)) {
+        const raw = fs.readFileSync(kimiToml, 'utf8');
+        const m = raw.match(/^\s*(?:default_model|model)\s*=\s*["']([^"']+)["']/m);
+        if (m?.[1]?.trim()) kimiModel = m[1].trim();
+      }
+    } catch {
+      // ignore
+    }
+    this.applyCliConfigProbe('kimi', kimiModel, inferModelContextLimit(kimiModel), now);
   }
 
   private applyCliConfigProbe(

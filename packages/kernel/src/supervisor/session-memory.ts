@@ -940,8 +940,26 @@ export function isTaskStatusInquiry(text: string): boolean {
   );
 }
 
+/** 提取最新一轮任务批次（优先按 runId 聚合，否则按 15 秒创建窗口聚拢） */
+function selectLatestBatchThreads(threads: ThreadNode[]): ThreadNode[] {
+  if (!threads || threads.length === 0) return [];
+  let latest = threads[0];
+  for (let i = 1; i < threads.length; i++) {
+    const cur = threads[i];
+    if ((cur.createdAt ?? 0) >= (latest.createdAt ?? 0)) {
+      latest = cur;
+    }
+  }
+  if (latest.runId) {
+    const sameRun = threads.filter((t) => t.runId === latest.runId);
+    if (sameRun.length > 0) return sameRun;
+  }
+  const latestTs = latest.createdAt ?? 0;
+  return threads.filter((t) => Math.abs((t.createdAt ?? 0) - latestTs) <= 15_000);
+}
+
 /**
- * 基于真实 SQLite thread_nodes 与待审批方案生成客观准确的进度汇报（CLI 超时/异常时的强兜底）
+ * 基于真实 SQLite thread_nodes 与待审批方案生成客观准确的进度汇报（仅聚焦当前/最新一轮任务）
  */
 export function buildDeterministicTaskStatusReport(params: {
   threads: ThreadNode[];
@@ -950,84 +968,86 @@ export function buildDeterministicTaskStatusReport(params: {
   const threads = params.threads ?? [];
   const pendingPlans = getPendingPlanCards(params.messages ?? []);
   const activeThreads = threads.filter((t) => ACTIVE_STATUSES.has(t.status));
-  const failedThreads = threads.filter((t) => t.status === 'FAILED');
-  const doneThreads = threads.filter((t) => t.status === 'DONE');
+  const latestBatch = selectLatestBatchThreads(threads);
+  const latestFailedThreads = latestBatch.filter((t) => t.status === 'FAILED');
 
   if (threads.length === 0 && pendingPlans.length === 0) {
     return '当前会话还没有派发过任务或待确认方案；如果你需要我处理某项工作，请直接说明具体目标。';
   }
 
-  const unfinishedCount = activeThreads.length + pendingPlans.length + failedThreads.length;
+  const unfinishedCount =
+    activeThreads.length + pendingPlans.length + latestFailedThreads.length;
   const sections: string[] = [];
 
   if (unfinishedCount > 0) {
     const breakdown: string[] = [];
     if (activeThreads.length > 0) breakdown.push(`${activeThreads.length} 项执行中`);
     if (pendingPlans.length > 0) breakdown.push(`${pendingPlans.length} 项待确认方案`);
-    if (failedThreads.length > 0) breakdown.push(`${failedThreads.length} 项失败/中断`);
+    if (latestFailedThreads.length > 0) breakdown.push(`${latestFailedThreads.length} 项失败/中断`);
     sections.push(
       `**结论：当前仍有未完成任务**（共 ${unfinishedCount} 项：${breakdown.join('，')}）。`
     );
-  } else {
-    sections.push(
-      `**结论：当前会话暂无未完成任务**，最近 ${doneThreads.length} 项已派发任务均已完成。`
-    );
+
+    if (activeThreads.length > 0) {
+      sections.push(
+        '### 🔄 进行中任务\n' +
+          activeThreads
+            .map(
+              (t) =>
+                `- **${t.title}**（负责：${t.agentName} · 状态：${t.status} · 进度 ${t.progress}%）${
+                  t.latestLine ? `\n  > 最新状态：${truncateCompact(t.latestLine, 120)}` : ''
+                }`
+            )
+            .join('\n')
+      );
+    }
+
+    if (pendingPlans.length > 0) {
+      const latest = pendingPlans[pendingPlans.length - 1];
+      const tasks = latest.planPayload?.proposedTasks ?? [];
+      sections.push(
+        '### ⏳ 待确认执行方案\n' +
+          tasks
+            .map((t, idx) => `${idx + 1}. **${t.title}** → 拟委派 ${t.agentName}`)
+            .join('\n')
+      );
+    }
+
+    if (latestFailedThreads.length > 0) {
+      sections.push(
+        '### ❌ 当前失败 / 未通过任务\n' +
+          latestFailedThreads
+            .map((t) => {
+              const reason =
+                t.receipt?.summary || t.reworkReason || t.latestLine || '执行未通过';
+              return `- **${t.title}**（负责：${t.agentName}）：${truncateCompact(reason, 140)}`;
+            })
+            .join('\n')
+      );
+    }
+
+    return sections.join('\n\n');
   }
 
-  if (activeThreads.length > 0) {
-    sections.push(
-      '### 🔄 进行中任务\n' +
-        activeThreads
-          .map(
-            (t) =>
-              `- **${t.title}**（负责：${t.agentName} · 状态：${t.status} · 进度 ${t.progress}%）${
-                t.latestLine ? `\n  > 最新状态：${truncateCompact(t.latestLine, 120)}` : ''
-              }`
-          )
-          .join('\n')
-    );
-  }
+  const latestDone = latestBatch.filter((t) => t.status === 'DONE');
+  const displayBatch = latestDone.length > 0 ? latestDone : latestBatch;
+  const header =
+    displayBatch.length <= 1
+      ? '**结论：当前任务已完成。**'
+      : `**结论：当前任务（${displayBatch.length} 项子任务）已全部完成。**`;
+  sections.push(header);
 
-  if (pendingPlans.length > 0) {
-    const latest = pendingPlans[pendingPlans.length - 1];
-    const tasks = latest.planPayload?.proposedTasks ?? [];
+  if (displayBatch.length > 0) {
     sections.push(
-      '### ⏳ 待确认执行方案\n' +
-        tasks
-          .map((t, idx) => `${idx + 1}. **${t.title}** → 拟委派 ${t.agentName}`)
-          .join('\n')
-    );
-  }
-
-  if (failedThreads.length > 0) {
-    sections.push(
-      '### ❌ 失败 / 未通过任务\n' +
-        failedThreads
-          .slice(-4)
-          .reverse()
-          .map((t) => {
-            const reason =
-              t.receipt?.summary || t.reworkReason || t.latestLine || '执行未通过';
-            return `- **${t.title}**（负责：${t.agentName}）：${truncateCompact(reason, 140)}`;
-          })
-          .join('\n')
-    );
-  }
-
-  if (doneThreads.length > 0) {
-    sections.push(
-      '### ✅ 最近已完成任务\n' +
-        doneThreads
-          .slice(-4)
-          .reverse()
-          .map((t) => {
-            const dur = formatDurationSec(t.receipt?.durationMs);
-            const summary = t.receipt?.summary
-              ? ` · ${truncateCompact(t.receipt.summary, 120)}`
-              : '';
-            return `- **${t.title}**（负责：${t.agentName} · 用时 ${dur}）${summary}`;
-          })
-          .join('\n')
+      displayBatch
+        .map((t) => {
+          const dur = formatDurationSec(t.receipt?.durationMs);
+          const summary = t.receipt?.summary
+            ? ` · ${truncateCompact(t.receipt.summary, 120)}`
+            : '';
+          return `- ✅ **${t.title}**（负责：${t.agentName} · 用时 ${dur}）${summary}`;
+        })
+        .join('\n')
     );
   }
 

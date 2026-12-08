@@ -51,13 +51,61 @@ import {
   formatBytes,
   formatDuration,
   formatTimeHms,
-  formatWorkspaceSegments,
   getAgentStatusMeta,
   getThreadStatusMeta,
   SPRING_CONFIG,
 } from '../utils/format';
 import { CliBrandIcon, getCliTheme, getCliTileStyle } from '../utils/cliTheme';
 import { groupThreadsIntoRuns } from '../utils/threadBatches';
+
+const ENGLISH_REASONING_LEAD_RE =
+  /^(?:The user\s+(?:is asking|wants|asked|referred|mentioned|has)|Looking at\s+|Let me\s+|I\s+(?:need to|should|will|'ll|am going to|can\b|just need|don't need)|We\s+need to\s+|First,\s+let me|Okay,\s+|Now\s+let me)/i;
+
+/** 兜底剥离历史消息中混入的英文思考前导段（仅在明确接续中文正文时触发） */
+function stripLeadingEnglishReasoning(text: string): string {
+  if (!text) return '';
+  const totalCjk = (text.match(/[\u4e00-\u9fa5]/g) || []).length;
+  if (totalCjk < 15) return text;
+  const trimmed = text.trimStart();
+  if (!ENGLISH_REASONING_LEAD_RE.test(trimmed)) return text;
+
+  const lines = trimmed.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const lineTrim = lines[i].trim();
+    if (!lineTrim) continue;
+    if (
+      /^(?:[\u4e00-\u9fa5]|#{1,6}\s+[\u4e00-\u9fa5*]|\*\*[\u4e00-\u9fa5]|[-*]\s+(?:\*\*)?[\u4e00-\u9fa5]|\d+[.)]\s+(?:\*\*)?[\u4e00-\u9fa5])/.test(
+        lineTrim
+      )
+    ) {
+      const rest = lines.slice(i).join('\n').trim();
+      if ((rest.match(/[\u4e00-\u9fa5]/g) || []).length >= 15) return rest;
+    }
+  }
+
+  const inlineTransitionRe =
+    /(?:[.!?])\s*(?=(?:[\u4e00-\u9fa5]|#{1,6}\s*[\u4e00-\u9fa5*]|\*\*[\u4e00-\u9fa5]))/g;
+  let match: RegExpExecArray | null;
+  while ((match = inlineTransitionRe.exec(trimmed)) !== null) {
+    const idx = match.index + match[0].length;
+    const prefix = trimmed.slice(0, idx);
+    if ((prefix.match(/"/g) || []).length % 2 === 1) continue;
+    if (/「[^」]*$/.test(prefix) || /（[^）]*$/.test(prefix)) continue;
+    const rest = trimmed.slice(idx).trim();
+    if ((rest.match(/[\u4e00-\u9fa5]/g) || []).length >= 15) return rest;
+  }
+  return text;
+}
+
+/** 剥离方案书详情中的“注入的项目长期经验记忆”段落（兼容历史消息） */
+function sanitizePlanMarkdownForDisplay(rawMarkdown: string): string {
+  if (!rawMarkdown) return '';
+  return rawMarkdown
+    .replace(/\r\n/g, '\n')
+    .replace(/\n?###\s*(?:\d+\.\s*)?注入的项目长期经验记忆[\s\S]*?(?=\n###\s|$)/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 
 /**
  * 清洗主 Agent 汇报正文：保留完整模型 Markdown 与代码块，剥离 Codex 思考/exec 内部流转储与内核系统噪音行
@@ -137,6 +185,7 @@ function sanitizeSupervisorReport(rawContent: string, isStreaming = false): stri
     }
     if (
       t.startsWith('[AgentOffice]') ||
+      t.startsWith('[AgentFlagship]') ||
       t.startsWith('[成本路由]') ||
       t.startsWith('[进程退出') ||
       t.startsWith('[API 推理]') ||
@@ -154,6 +203,7 @@ function sanitizeSupervisorReport(rawContent: string, isStreaming = false): stri
   }
   let normalized = cleanLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
   if (!isStreaming && normalized) {
+    normalized = stripLeadingEnglishReasoning(normalized);
     const fenceCount = (normalized.match(/```/g) || []).length;
     if (fenceCount % 2 === 1) {
       normalized += '\n```';
@@ -718,19 +768,19 @@ const ExecutionFeedbackCard: React.FC<{
         className={`h-[2px] w-full ${isStreaming ? 'animate-pulse' : ''}`}
         style={{ backgroundColor: barColor }}
       />
-      <div className="px-3.5 py-2 border-b border-ao-hairline flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-[12px]">
-          <Crown className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+      <div className="px-3.5 py-2.5 border-b border-ao-hairline flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-[13.5px]">
+          <Crown className="w-4 h-4 text-amber-500 shrink-0" />
           <span className="font-semibold text-ao-primary">
             {message.senderName || '主控 Agent'} · 工作任务汇报
           </span>
           {isStreaming && (
-            <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full bg-sky-500/12 border border-sky-500/30 text-[10.5px] text-sky-600 dark:text-sky-300 font-medium">
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full bg-sky-500/12 border border-sky-500/30 text-[11.5px] text-sky-600 dark:text-sky-300 font-medium">
               <span className="w-1.5 h-1.5 rounded-full bg-sky-500 animate-pulse" />
               <span>流式输出中</span>
             </span>
           )}
-          <span className="text-[11px] text-ao-muted font-mono-tabular">
+          <span className="text-[12px] text-ao-muted font-mono-tabular">
             {formatTimeHms(message.timestamp)}
           </span>
         </div>
@@ -739,20 +789,20 @@ const ExecutionFeedbackCard: React.FC<{
             <button
               type="button"
               onClick={() => setExpanded((v) => !v)}
-              className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+              className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
             >
               <span>{expanded ? '收起' : '展开全文'}</span>
               <ChevronDown
-                className={`w-3 h-3 transition-transform ${expanded ? 'rotate-180' : ''}`}
+                className={`w-3.5 h-3.5 transition-transform ${expanded ? 'rotate-180' : ''}`}
               />
             </button>
           )}
           <button
             type="button"
             onClick={() => openStageFloat('2d')}
-            className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+            className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
           >
-            <LayoutGrid className="w-3 h-3 text-ao-accent" />
+            <LayoutGrid className="w-3.5 h-3.5 text-ao-accent" />
             <span>2D 路由</span>
           </button>
           {message.linkedThreadId && !isStreaming && (
@@ -760,9 +810,9 @@ const ExecutionFeedbackCard: React.FC<{
               type="button"
               data-testid="feedback-open-worktree-btn"
               onClick={() => selectThread(message.linkedThreadId!, true, true, 'receipt')}
-              className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-emerald-600 dark:text-emerald-400 hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+              className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-emerald-600 dark:text-emerald-400 hover:text-ao-primary flex items-center gap-1 cursor-pointer"
             >
-              <Check className="w-3 h-3" />
+              <Check className="w-3.5 h-3.5" />
               <span>代码工作树</span>
             </button>
           )}
@@ -771,9 +821,9 @@ const ExecutionFeedbackCard: React.FC<{
               type="button"
               data-testid="feedback-open-terminal-btn"
               onClick={() => selectThread(terminalThreadId, true, true, 'terminal')}
-              className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+              className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
             >
-              <Terminal className="w-3 h-3 text-ao-accent" />
+              <Terminal className="w-3.5 h-3.5 text-ao-accent" />
               <span>实时终端</span>
             </button>
           )}
@@ -905,42 +955,57 @@ const ExecutionFeedbackCard: React.FC<{
   );
 };
 
-/** 方案流式编排中占位卡片 */
+/** 方案流式编排中占位卡片（默认仅显示精简状态，按需展开中间思考文本） */
 const StreamingPlanCard: React.FC<{ message: ChatMessage }> = ({ message }) => {
   const selectThread = useOfficeStore((s) => s.selectThread);
+  const [showThinking, setShowThinking] = useState(false);
   const smoothPlan = useSmoothStreamText(message.content, Boolean(message.streaming));
 
   return (
     <div className="bg-ao-surface border border-ao-hairline rounded-lg overflow-hidden shadow-sm">
       <div className="h-[2px] w-full bg-amber-500 animate-pulse" />
-      <div className="px-3.5 py-2 border-b border-ao-hairline flex items-center justify-between gap-2 text-[12px]">
-        <div className="flex items-center gap-2">
-          <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-500 shrink-0" />
-          <span className="font-medium text-ao-primary">
-            {message.senderName || '皇冠主控'} · 正在流式规划技术方案...
+      <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-[13.5px]">
+        <div className="flex items-center gap-2 min-w-0">
+          <Loader2 className="w-4 h-4 animate-spin text-amber-500 shrink-0" />
+          <span className="font-medium text-ao-primary truncate">
+            {message.senderName || '皇冠主控'} · 正在思考并拆解当前任务...
           </span>
         </div>
-        <button
-          type="button"
-          onClick={() => selectThread(SUPERVISOR_STREAM_THREAD_ID, true, true, 'terminal')}
-          className="h-6 px-2 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
-        >
-          <Terminal className="w-3 h-3 text-ao-accent" />
-          <span>实时终端</span>
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowThinking((v) => !v)}
+            className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+          >
+            <span>{showThinking ? '隐藏思考过程' : '查看思考过程'}</span>
+            <ChevronDown
+              className={`w-3.5 h-3.5 transition-transform ${showThinking ? 'rotate-180' : ''}`}
+            />
+          </button>
+          <button
+            type="button"
+            onClick={() => selectThread(SUPERVISOR_STREAM_THREAD_ID, true, true, 'terminal')}
+            className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+          >
+            <Terminal className="w-3.5 h-3.5 text-ao-accent" />
+            <span>实时终端</span>
+          </button>
+        </div>
       </div>
-      <div className="px-3.5 py-2.5 ao-markdown text-[12.5px]">
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{smoothPlan}</ReactMarkdown>
-        <span
-          aria-hidden="true"
-          className="inline-block w-1.5 h-3.5 ml-1 align-middle bg-amber-500 animate-pulse rounded-xs"
-        />
-      </div>
+      {showThinking && (
+        <div className="px-3.5 py-2.5 border-t border-ao-hairline ao-markdown text-[12.5px] max-h-[260px] overflow-y-auto">
+          <ReactMarkdown remarkPlugins={[remarkGfm]}>{smoothPlan}</ReactMarkdown>
+          <span
+            aria-hidden="true"
+            className="inline-block w-1.5 h-3.5 ml-1 align-middle bg-amber-500 animate-pulse rounded-xs"
+          />
+        </div>
+      )}
     </div>
   );
 };
 
-/** 方案确认单精密卡片子组件（支持渐进式展开） */
+/** 方案确认单精密卡片子组件（默认突出展示当前任务拆解，思考与方案详情按需展开） */
 const PlanApprovalCard: React.FC<{
   message: ChatMessage;
   plan: PlanPayload;
@@ -952,7 +1017,14 @@ const PlanApprovalCard: React.FC<{
   const [reviseMode, setReviseMode] = useState(false);
   const [feedback, setFeedback] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [planExpanded, setPlanExpanded] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
+
+  const cleanedPlanMarkdown = useMemo(
+    () => sanitizePlanMarkdownForDisplay(plan.planMarkdown),
+    [plan.planMarkdown],
+  );
+  const hasDetails = cleanedPlanMarkdown.length > 0;
+  const detailsVisible = plan.proposedTasks.length === 0 ? hasDetails : showDetails && hasDetails;
 
   const isPending = plan.status === 'PENDING';
   const topLineColor =
@@ -1002,15 +1074,13 @@ const PlanApprovalCard: React.FC<{
     }
   };
 
-  const isLongMarkdown = plan.planMarkdown.length > 380;
-
   return (
     <div className="bg-ao-surface border border-ao-hairline rounded-lg overflow-hidden shadow-sm">
       <div className="h-[2px] w-full" style={{ backgroundColor: topLineColor }} />
 
       {/* 卡片顶栏 */}
-      <div className="px-3.5 py-2 border-b border-ao-hairline flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0 text-[12px]">
+      <div className="px-3.5 py-2.5 border-b border-ao-hairline flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0 text-[13.5px]">
           <Puzzle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
           <span className="text-ao-primary font-medium truncate">
             {plan.skillName ? `已挂载 [${plan.skillName}]` : '主控执行方案书'}
@@ -1056,48 +1126,39 @@ const PlanApprovalCard: React.FC<{
           )}
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          {isLongMarkdown && (
+          {hasDetails && plan.proposedTasks.length > 0 && (
             <button
               type="button"
-              onClick={() => setPlanExpanded((v) => !v)}
-              className="text-[11px] text-ao-muted hover:text-ao-primary flex items-center gap-0.5 cursor-pointer"
+              onClick={() => setShowDetails((v) => !v)}
+              className="text-[12px] text-ao-muted hover:text-ao-primary flex items-center gap-0.5 cursor-pointer"
             >
-              <span>{planExpanded ? '收起全文' : '展开全文'}</span>
+              <span>{showDetails ? '收起思考详情' : '查看思考与方案详情'}</span>
               <ChevronDown
-                className={`w-3 h-3 transition-transform ${planExpanded ? 'rotate-180' : ''}`}
+                className={`w-3.5 h-3.5 transition-transform ${showDetails ? 'rotate-180' : ''}`}
               />
             </button>
           )}
-          <span className="text-[11px] text-ao-muted font-mono-tabular">
+          <span className="text-[12px] text-ao-muted font-mono-tabular">
             {formatTimeHms(message.timestamp)}
           </span>
         </div>
       </div>
 
-      {/* Markdown 方案书正文（默认紧凑高度，点击展开全文） */}
-      <div
-        className={`px-3.5 py-2.5 ao-markdown overflow-y-auto ${
-          planExpanded ? 'max-h-[420px]' : 'max-h-[168px]'
-        }`}
-      >
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{plan.planMarkdown}</ReactMarkdown>
-      </div>
-
-      {/* 拟派发子任务列表 */}
+      {/* 拟派发子任务列表（当前任务拆解主体，默认直观展示） */}
       {plan.proposedTasks.length > 0 && (
-        <div className="px-3.5 pb-2.5">
-          <div className="text-[11px] text-ao-muted mb-1.5 flex items-center justify-between">
-            <span>拟派发子任务清单</span>
+        <div className="px-3.5 py-3">
+          <div className="text-[12px] text-ao-muted mb-1.5 flex items-center justify-between">
+            <span>当前任务拆解</span>
             <span className="font-mono-tabular">{plan.proposedTasks.length} 项</span>
           </div>
           <div className="border border-ao-hairline rounded-md divide-y divide-ao-hairline bg-ao-canvas">
             {plan.proposedTasks.map((task, index) => {
               const cliTheme = getCliTheme(task.agentId || task.agentName);
               return (
-                <div key={task.id} className="px-3 py-1.5 flex items-start justify-between gap-2">
+                <div key={task.id} className="px-3 py-2 flex items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 text-[12px]">
-                      <span className="text-ao-muted font-mono-tabular text-[11px]">
+                    <div className="flex items-center gap-2 text-[13.5px]">
+                      <span className="text-ao-muted font-mono-tabular text-[12px]">
                         #{index + 1}
                       </span>
                       <span
@@ -1130,6 +1191,13 @@ const PlanApprovalCard: React.FC<{
               );
             })}
           </div>
+        </div>
+      )}
+
+      {/* Markdown 方案详情与思考说明（默认收起，点击按需展开） */}
+      {detailsVisible && (
+        <div className="px-3.5 py-2.5 border-t border-ao-hairline ao-markdown max-h-[420px] overflow-y-auto">
+          <ReactMarkdown remarkPlugins={[remarkGfm]}>{cleanedPlanMarkdown}</ReactMarkdown>
         </div>
       )}
 
@@ -1227,8 +1295,6 @@ export const GroupChat: React.FC = () => {
   const messages = useOfficeStore((s) => s.messages);
   const threads = useOfficeStore((s) => s.threads);
   const skills = useOfficeStore((s) => s.skills);
-  const memories = useOfficeStore((s) => s.memories);
-  const workspacePath = useOfficeStore((s) => s.workspacePath);
   const selectedThreadId = useOfficeStore((s) => s.selectedThreadId);
   const pendingMentionInsert = useOfficeStore((s) => s.pendingMentionInsert);
   const thinkingMode = useOfficeStore((s) => s.thinkingMode);
@@ -1726,46 +1792,7 @@ export const GroupChat: React.FC = () => {
     });
   };
 
-  const supTheme = getCliTheme(
-    supervisorAgent?.id || supervisorAgent?.name,
-    supervisorAgent?.kind,
-  );
-  const fullWorkspacePath = activeSession?.workspacePath || workspacePath || '';
-  const workspaceSegments = useMemo(
-    () => formatWorkspaceSegments(fullWorkspacePath),
-    [fullWorkspacePath],
-  );
-  const workspaceDisplayName =
-    workspaceSegments[workspaceSegments.length - 1] || 'AgentOffice';
-
-  const quickPromptCards = [
-    {
-      title: '梳理架构与任务规划',
-      prompt: '梳理当前项目架构并规划优化任务',
-      Icon: LayoutGrid,
-      tone: 'text-sky-500',
-    },
-    {
-      title: '执行质量审查 SOP',
-      prompt: '结合 /skill:qa-verification 执行质量审查',
-      Icon: ShieldCheck,
-      tone: 'text-emerald-500',
-    },
-    {
-      title: readyAgents[0] ? `让 ${readyAgents[0].displayName} 巡检仓库` : '检查代码健康度',
-      prompt: readyAgents[0]
-        ? `@${readyAgents[0].name} 检查仓库状态并生成简报`
-        : '检查仓库当前 Git 状态、测试与待处理风险',
-      Icon: Terminal,
-      tone: 'text-amber-500',
-    },
-    {
-      title: '排查并重构关键路径',
-      prompt: '扫描最近改动与潜在缺陷，提出安全重构方案',
-      Icon: Sparkles,
-      tone: 'text-purple-500',
-    },
-  ];
+  const isEmptyState = mainChatMessages.length === 0 && !showSyntheticLatestFeedback;
 
   return (
     <div
@@ -1775,6 +1802,26 @@ export const GroupChat: React.FC = () => {
       onDrop={handleDrop}
       className="relative h-full w-full flex flex-col bg-ao-canvas overflow-hidden"
     >
+      {/* 主画布中心透明暗标 Logo 水印（空状态清晰低调呈现，对话开始后自动淡隐） */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none select-none absolute inset-0 z-0 flex flex-col items-center justify-center pb-28 transition-opacity duration-300"
+      >
+        <img
+          src="/agentflagship-watermark.png"
+          alt=""
+          className={`h-auto transition-all duration-300 ${
+            isEmptyState
+              ? 'w-[220px] sm:w-[250px] opacity-[0.09] saturate-[0.65] dark:opacity-[0.1] dark:brightness-[2.1] dark:saturate-[0.42]'
+              : 'w-[190px] sm:w-[210px] opacity-[0.035] saturate-[0.4] dark:opacity-[0.04] dark:brightness-[2.1] dark:saturate-[0.35]'
+          }`}
+        />
+        {isEmptyState && (
+          <span className="mt-3 text-[13px] font-semibold tracking-[0.28em] uppercase text-ao-primary opacity-[0.16] dark:opacity-[0.14]">
+            AgentFlagship
+          </span>
+        )}
+      </div>
       {/* 拖拽上传覆盖提示层 */}
       <AnimatePresence>
         {draggingOver && (
@@ -1894,93 +1941,10 @@ export const GroupChat: React.FC = () => {
       </div>
 
       {/* 居中阅读时间轴区（主 Agent 对话 + 工作任务反馈） */}
-      <div ref={timelineScrollRef} className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6">
+      <div ref={timelineScrollRef} className="relative z-10 flex-1 min-h-0 overflow-y-auto px-4 sm:px-6">
         <div className="w-full max-w-[840px] mx-auto h-full flex flex-col">
-          {mainChatMessages.length === 0 && !showSyntheticLatestFeedback ? (
-            <div className="flex-1 flex flex-col items-center justify-end pb-8 text-center">
-              <div
-                className="w-11 h-11 rounded-[13px] flex items-center justify-center mb-3.5"
-                style={getCliTileStyle(supTheme)}
-              >
-                <CliBrandIcon
-                  agentIdOrName={supervisorAgent?.id || supervisorAgent?.name}
-                  kind={supervisorAgent?.kind}
-                  size={24}
-                  onTile
-                />
-              </div>
-
-              <h2 className="text-[17px] font-semibold tracking-tight text-ao-primary">
-                {workspaceDisplayName} · 协同工作台
-              </h2>
-              <div className="mt-1.5 inline-flex flex-wrap items-center justify-center gap-1.5 text-[11.5px] text-ao-muted">
-                <span className="inline-flex items-center gap-1 text-ao-secondary">
-                  <Crown className="w-3 h-3 text-amber-500" />
-                  <span>主控 {supervisorAgent?.displayName ?? '未配置'}</span>
-                </span>
-                <span>·</span>
-                <span className="font-mono-tabular">{readyAgents.length} 个工位在线</span>
-                <span>·</span>
-                <span className="font-mono-tabular">{memories.length} 条长期记忆</span>
-              </div>
-
-              {/* 2 列桌面级快捷研发建议卡片 */}
-              <div className="mt-5 grid grid-cols-1 sm:grid-cols-2 gap-2 max-w-[640px] w-full text-left">
-                {quickPromptCards.map((card) => (
-                  <button
-                    key={card.title}
-                    type="button"
-                    onClick={() => {
-                      setInputText(card.prompt);
-                      textareaRef.current?.focus();
-                    }}
-                    className="group p-3 rounded-xl bg-ao-surface hover:bg-ao-elevated border border-ao-hairline hover:border-ao-strong transition-all flex items-start gap-2.5 cursor-pointer"
-                  >
-                    <card.Icon className={`w-4 h-4 mt-0.5 shrink-0 ${card.tone}`} />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[12px] font-medium text-ao-primary flex items-center justify-between gap-1">
-                        <span className="truncate">{card.title}</span>
-                        <ArrowUpRight className="w-3 h-3 text-ao-muted opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
-                      </div>
-                      <div className="text-[11px] text-ao-muted truncate mt-0.5">
-                        {card.prompt}
-                      </div>
-                    </div>
-                  </button>
-                ))}
-              </div>
-
-              {/* 低调克制的浮窗入口链接 */}
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5 text-[11px] text-ao-muted">
-                <span>视图浮窗:</span>
-                <button
-                  type="button"
-                  onClick={() => openStageFloat('2d')}
-                  className="px-2 py-0.5 rounded-md hover:bg-ao-hover hover:text-ao-primary inline-flex items-center gap-1 transition-colors cursor-pointer"
-                >
-                  <LayoutGrid className="w-3 h-3 text-ao-accent" />
-                  <span>2D 拓扑</span>
-                </button>
-                <span>·</span>
-                <button
-                  type="button"
-                  onClick={() => openStageFloat('3d')}
-                  className="px-2 py-0.5 rounded-md hover:bg-ao-hover hover:text-ao-primary inline-flex items-center gap-1 transition-colors cursor-pointer"
-                >
-                  <Box className="w-3 h-3 text-ao-accent" />
-                  <span>3D 办公室</span>
-                </button>
-                <span>·</span>
-                <button
-                  type="button"
-                  onClick={() => openStageFloat('list')}
-                  className="px-2 py-0.5 rounded-md hover:bg-ao-hover hover:text-ao-primary inline-flex items-center gap-1 transition-colors cursor-pointer"
-                >
-                  <Users className="w-3 h-3 text-emerald-500" />
-                  <span>完整办公列表</span>
-                </button>
-              </div>
-            </div>
+          {isEmptyState ? (
+            <div className="flex-1 min-h-[120px]" />
           ) : (
             <div className="py-5 space-y-5">
               {mainChatMessages.map((msg) => {
@@ -1992,19 +1956,19 @@ export const GroupChat: React.FC = () => {
                       className="pl-3.5 border-l-2 border-ao-strong space-y-1.5"
                     >
                       <div className="flex items-center gap-2">
-                        <span className="text-[11px] font-mono-tabular font-semibold text-ao-secondary uppercase tracking-wider">
+                        <span className="text-[12px] font-mono-tabular font-semibold text-ao-secondary uppercase tracking-wider">
                           USER
                         </span>
-                        <span className="text-[11px] text-ao-muted font-mono-tabular">
+                        <span className="text-[12px] text-ao-muted font-mono-tabular">
                           {formatTimeHms(msg.timestamp)}
                         </span>
                         {msg.skillUsed && (
-                          <span className="text-[10.5px] px-1.5 py-0.2 rounded bg-ao-elevated border border-ao-hairline text-amber-700 dark:text-amber-300 font-mono-tabular">
+                          <span className="text-[11.5px] px-1.5 py-0.2 rounded bg-ao-elevated border border-ao-hairline text-amber-700 dark:text-amber-300 font-mono-tabular">
                             /skill:{msg.skillUsed}
                           </span>
                         )}
                       </div>
-                      <div className="text-[13.5px] text-ao-primary leading-[1.65] whitespace-pre-wrap break-words">
+                      <div className="text-[15px] text-ao-primary leading-[1.7] whitespace-pre-wrap break-words">
                         {renderFormattedText(msg.content)}
                       </div>
 
@@ -2180,7 +2144,7 @@ export const GroupChat: React.FC = () => {
       </div>
 
       {/* 底部居中悬浮指令输入舱 */}
-      <div className="shrink-0 w-full px-4 sm:px-6 pb-4 pt-2">
+      <div className="relative z-10 shrink-0 w-full px-4 sm:px-6 pb-4 pt-2">
         <div className="w-full max-w-[840px] mx-auto relative space-y-2">
           {/* 实时执行中任务自然语言进度条：主聊天区不暴露终端原始命令，需要时一键展开右栏终端与工作树 */}
           {liveThreads.length > 0 && (
@@ -2359,7 +2323,7 @@ export const GroupChat: React.FC = () => {
               onKeyDown={handleTextareaKeyDown}
               onPaste={handlePaste}
               placeholder="输入研发指令，@点名直通 Agent，/ 选择 Skill，或直接拖入 SPEC 文档与 UI 截图..."
-              className="w-full min-h-[82px] max-h-[220px] bg-transparent px-4 pt-3.5 pb-2 text-[13.5px] leading-[1.6] text-ao-primary placeholder:text-ao-muted outline-none resize-none overflow-y-auto"
+              className="w-full min-h-[84px] max-h-[220px] bg-transparent px-4 pt-3.5 pb-2 text-[14.5px] leading-[1.65] text-ao-primary placeholder:text-ao-muted outline-none resize-none overflow-y-auto"
             />
 
             {/* 轻量工具底栏：左侧无框幽灵微按钮 + 右侧紧凑高对比 发送 ⌘⏎ */}
@@ -2383,7 +2347,7 @@ export const GroupChat: React.FC = () => {
                   data-testid="composer-pill-mention"
                   onClick={() => insertTriggerChar('@')}
                   title="插入 @ 点名直通智能体"
-                  className="h-7 px-2 rounded-md hover:bg-ao-hover text-[11.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 transition-colors cursor-pointer"
+                  className="h-7 px-2.5 rounded-md hover:bg-ao-hover text-[12.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 transition-colors cursor-pointer"
                 >
                   <AtSign className="w-3.5 h-3.5 text-ao-muted" />
                   <span>点名</span>
@@ -2395,7 +2359,7 @@ export const GroupChat: React.FC = () => {
                   data-testid="composer-pill-skill"
                   onClick={() => insertTriggerChar('/')}
                   title="选择或挂载 Skill 技能 SOP"
-                  className="h-7 px-2 rounded-md hover:bg-ao-hover text-[11.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 transition-colors cursor-pointer"
+                  className="h-7 px-2.5 rounded-md hover:bg-ao-hover text-[12.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 transition-colors cursor-pointer"
                 >
                   <Puzzle className="w-3.5 h-3.5 text-amber-500" />
                   <span>技能</span>
@@ -2414,7 +2378,7 @@ export const GroupChat: React.FC = () => {
                             .join('、')}），点击可在本轮临时暂停自动注入`
                         : '前置技能已在本轮暂停注入，点击恢复自动注入'
                     }
-                    className={`h-7 px-2 rounded-md text-[11.5px] flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
+                    className={`h-7 px-2.5 rounded-md text-[12.5px] flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
                       prerequisitesActive
                         ? 'bg-amber-500/12 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300'
                         : 'hover:bg-ao-hover text-ao-muted hover:text-ao-primary'
@@ -2437,7 +2401,7 @@ export const GroupChat: React.FC = () => {
                     data-testid="composer-pill-prerequisites-empty"
                     onClick={() => openSettings('skills')}
                     title="暂无启用中的前置技能，点击前往技能库配置"
-                    className="h-7 px-2 rounded-md hover:bg-ao-hover text-[11.5px] text-ao-muted hover:text-ao-primary flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
+                    className="h-7 px-2.5 rounded-md hover:bg-ao-hover text-[12.5px] text-ao-muted hover:text-ao-primary flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
                   >
                     <ShieldCheck className="w-3.5 h-3.5 text-ao-muted shrink-0" />
                     <span>前置</span>
@@ -2451,7 +2415,7 @@ export const GroupChat: React.FC = () => {
                   aria-label="上传附件文档或截图"
                   onClick={() => fileInputRef.current?.click()}
                   title="上传开发文档或 UI 截图（支持 ⌘V 直接粘贴截图）"
-                  className="h-7 px-2 rounded-md hover:bg-ao-hover text-[11.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 transition-colors cursor-pointer"
+                  className="h-7 px-2.5 rounded-md hover:bg-ao-hover text-[12.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 transition-colors cursor-pointer"
                 >
                   <Paperclip className="w-3.5 h-3.5 text-ao-muted" />
                   <span>附件</span>

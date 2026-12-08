@@ -139,7 +139,37 @@ const CLI_AGENT_ALIASES: Record<string, string> = {
   gork: 'grok',
   grokcli: 'grok',
   gorkcli: 'grok',
+  cursor: 'cursor',
+  cursoragent: 'cursor',
+  'cursor-agent': 'cursor',
+  cursorcli: 'cursor',
+  codebuddy: 'codebuddy',
+  workbuddy: 'codebuddy',
+  cbc: 'codebuddy',
+  '腾讯': 'codebuddy',
+  gemini: 'gemini',
+  geminicli: 'gemini',
+  qwen: 'qwen',
+  qwencode: 'qwen',
+  tongyi: 'qwen',
+  '千问': 'qwen',
+  kimi: 'kimi',
+  kimicode: 'kimi',
+  moonshot: 'kimi',
+  copilot: 'copilot',
+  ghcopilot: 'copilot',
 };
+
+const STREAM_JSON_CLI_IDS = new Set([
+  'antigravity',
+  'grok',
+  'cursor',
+  'codebuddy',
+  'gemini',
+  'qwen',
+  'kimi',
+  'copilot',
+]);
 
 /**
  * 识别不可重试的环境/配置致命错误，避免无意义返工 3 次刷屏
@@ -308,6 +338,76 @@ export function buildPurifiedCliArgs(
     return {
       args,
       envPatch: { GROK_DISABLE_AUTOUPDATER: '1' },
+    };
+  }
+  if (agentId === 'cursor') {
+    const args = [
+      '-p',
+      '--output-format',
+      'stream-json',
+      '--stream-partial-output',
+      '--force',
+      '--trust',
+      '--workspace',
+      executionDir,
+    ];
+    if (model) {
+      args.push('--model', model);
+    }
+    args.push(prompt);
+    return {
+      args,
+      envPatch: {},
+    };
+  }
+  if (agentId === 'codebuddy') {
+    const args = ['-p', prompt, '--output-format', 'stream-json', '-y'];
+    if (model) {
+      args.push('--model', model);
+    }
+    return {
+      args,
+      envPatch: {},
+    };
+  }
+  if (agentId === 'gemini') {
+    const args = ['-p', prompt, '--output-format', 'stream-json', '--yolo'];
+    if (model) {
+      args.push('-m', model);
+    }
+    return {
+      args,
+      envPatch: {},
+    };
+  }
+  if (agentId === 'qwen') {
+    const args = ['-p', prompt, '--output-format', 'stream-json', '--yolo'];
+    if (model) {
+      args.push('-m', model);
+    }
+    return {
+      args,
+      envPatch: {},
+    };
+  }
+  if (agentId === 'kimi') {
+    const args = ['-p', prompt, '--output-format', 'stream-json', '--auto'];
+    if (model) {
+      args.push('-m', model);
+    }
+    return {
+      args,
+      envPatch: {},
+    };
+  }
+  if (agentId === 'copilot') {
+    const args = ['-p', prompt, '--output-format', 'json', '--no-ask-user', '--yolo'];
+    if (model) {
+      args.push('--model', model);
+    }
+    return {
+      args,
+      envPatch: {},
     };
   }
   return {
@@ -2927,6 +3027,14 @@ export class Orchestrator implements SupervisorToolHandlers {
       });
     };
 
+    const compactReceiptSummary = (rawSummary?: string): string => {
+      if (!rawSummary) return '';
+      return rawSummary
+        .replace(/\s*·\s*核验：.*?(?=(?:\s*·\s*主工作区存在未提交改动|$))/g, '')
+        .replace(/^核验：.*?(?=(?:\s*·\s*主工作区存在未提交改动|$))/g, '')
+        .trim();
+    };
+
     const lines: string[] = [];
     const singleNonEditThread =
       batchThreads.length === 1 &&
@@ -2945,7 +3053,7 @@ export class Orchestrator implements SupervisorToolHandlers {
       if (agentAnswer) {
         lines.push('', agentAnswer);
       } else {
-        lines.push('', thr.receipt?.summary || '已完成任务执行。');
+        lines.push('', compactReceiptSummary(thr.receipt?.summary) || '已完成任务执行。');
       }
     } else {
       lines.push(
@@ -2962,6 +3070,7 @@ export class Orchestrator implements SupervisorToolHandlers {
         if (thr.status === 'DONE') {
           const dc = thr.receipt?.deliveryCheck;
           const dcWarn = dc && !dc.passed ? ` · ⚠️ 交付提醒：${dc.summary}` : '';
+          const cleanSummary = compactReceiptSummary(thr.receipt?.summary);
           if (thr.receipt && thr.receipt.filesChanged > 0) {
             const fileList = thr.receipt.files
               .slice(0, 5)
@@ -2970,22 +3079,32 @@ export class Orchestrator implements SupervisorToolHandlers {
             const more =
               thr.receipt.filesChanged > 5 ? ` 等 ${thr.receipt.filesChanged} 个文件` : '';
             lines.push(
-              `- ✅ **${thr.agentName}** 已完成「${thr.title}」（${dur}）：更新 ${thr.receipt.filesChanged} 个文件（+${thr.receipt.additions} / -${thr.receipt.deletions}），涉及 ${fileList}${more} · ${thr.receipt.summary}${dcWarn}`
+              `- ✅ **${thr.agentName}** 已完成「${thr.title}」（${dur}）：更新 ${thr.receipt.filesChanged} 个文件（+${thr.receipt.additions} / -${thr.receipt.deletions}），涉及 ${fileList}${more}${cleanSummary ? ` · ${cleanSummary}` : ''}${dcWarn}`
             );
           } else {
-            const summaryText = thr.receipt?.summary || '已完成任务执行';
+            const summaryText = cleanSummary || '已完成任务执行';
             lines.push(`- ✅ **${thr.agentName}** 已完成「${thr.title}」（${dur}）：${summaryText}${dcWarn}`);
           }
         } else {
-          const failReason = thr.receipt?.summary || thr.latestLine || '执行未通过';
+          const failReason = compactReceiptSummary(thr.receipt?.summary) || thr.latestLine || '执行未通过';
           lines.push(`- ❌ **${thr.agentName}**「${thr.title}」未能完成（${dur}）：${failReason}`);
         }
       }
 
-      for (const thr of batchThreads) {
-        const agentAnswer = resolveAnswer(thr);
-        if (!agentAnswer) continue;
-        lines.push('', '---', `#### 💬 ${thr.agentName} · 执行说明与回答`, '', agentAnswer);
+      const resolvedAnswers = batchThreads.map((thr) => ({
+        thr,
+        answer: resolveAnswer(thr),
+        isAutoVerify:
+          thr.title === '类型检查、边界验证与变更核验' &&
+          thr.status === 'DONE' &&
+          (!thr.receipt || thr.receipt.filesChanged === 0),
+      }));
+      const hasCoreAnswer = resolvedAnswers.some((item) => !item.isAutoVerify && Boolean(item.answer));
+
+      for (const item of resolvedAnswers) {
+        if (!item.answer) continue;
+        if (item.isAutoVerify && hasCoreAnswer) continue;
+        lines.push('', '---', `#### 💬 ${item.thr.agentName} · 执行说明与回答`, '', item.answer);
       }
     }
 
@@ -3497,9 +3616,13 @@ export class Orchestrator implements SupervisorToolHandlers {
             ? `--effort ${thinkingLevel} --output-format stream-json${modelOverride ? ` --model ${modelOverride}` : ''}`
             : agent.id === 'grok'
               ? `--output-format streaming-json${modelOverride ? ` -m ${modelOverride}` : ''}`
-              : modelOverride
-                ? `-m ${modelOverride}`
-                : '';
+              : agent.id === 'copilot'
+                ? `--output-format json${modelOverride ? ` --model ${modelOverride}` : ''}`
+                : STREAM_JSON_CLI_IDS.has(agent.id)
+                  ? `--output-format stream-json${modelOverride ? ` --model ${modelOverride}` : ''}`
+                  : modelOverride
+                    ? `-m ${modelOverride}`
+                    : '';
 
     this.appendThreadLog(
       runtime.threadId,
@@ -3512,8 +3635,9 @@ export class Orchestrator implements SupervisorToolHandlers {
     const opencodeParser = agent.id === 'opencode' ? new OpenCodeJsonStreamParser() : null;
     const claudeParser = agent.id === 'claude' ? new ClaudeStreamJsonParser() : null;
     const codexParser = agent.id === 'codex' ? new CodexLiveStreamParser() : null;
-    const genericStreamJsonParser =
-      agent.id === 'antigravity' || agent.id === 'grok' ? new GenericStreamJsonParser() : null;
+    const genericStreamJsonParser = STREAM_JSON_CLI_IDS.has(agent.id)
+      ? new GenericStreamJsonParser()
+      : null;
     const genericThinkingFilter =
       !opencodeParser && !claudeParser && !codexParser && !genericStreamJsonParser
         ? new StreamingThinkingFilter()
@@ -3527,6 +3651,9 @@ export class Orchestrator implements SupervisorToolHandlers {
         const flushed = opencodeParser.flush();
         if (flushed.terminalText) {
           this.appendThreadLog(runtime.threadId, flushed.terminalText);
+        }
+        if (flushed.resetAssistant) {
+          this.resetThreadStreamText(thread.id);
         }
         if (flushed.assistantDelta) {
           this.pushRunStreamDelta(thread, flushed.assistantDelta);
@@ -3556,6 +3683,9 @@ export class Orchestrator implements SupervisorToolHandlers {
         if (flushed.terminalText) {
           this.appendThreadLog(runtime.threadId, flushed.terminalText);
         }
+        if (flushed.resetAssistant) {
+          this.resetThreadStreamText(thread.id);
+        }
         if (flushed.assistantDelta) {
           this.pushRunStreamDelta(thread, flushed.assistantDelta);
         }
@@ -3581,6 +3711,9 @@ export class Orchestrator implements SupervisorToolHandlers {
         }
       } else if (codexParser) {
         const flushed = codexParser.flush();
+        if (flushed.resetAssistant) {
+          this.resetThreadStreamText(thread.id);
+        }
         if (flushed.assistantDelta) {
           this.pushRunStreamDelta(thread, flushed.assistantDelta);
         }
@@ -3594,6 +3727,9 @@ export class Orchestrator implements SupervisorToolHandlers {
         const flushed = genericStreamJsonParser.flush();
         if (flushed.terminalText) {
           this.appendThreadLog(runtime.threadId, flushed.terminalText);
+        }
+        if (flushed.resetAssistant) {
+          this.resetThreadStreamText(thread.id);
         }
         if (flushed.assistantDelta) {
           this.pushRunStreamDelta(thread, flushed.assistantDelta);
@@ -3695,6 +3831,9 @@ export class Orchestrator implements SupervisorToolHandlers {
                   cliEstCompletion += estOut;
                   quotaChanged = true;
                 }
+              }
+              if (parsed.resetAssistant) {
+                this.resetThreadStreamText(thread.id);
               }
               if (parsed.assistantDelta) {
                 this.pushRunStreamDelta(thread, parsed.assistantDelta);
@@ -4681,12 +4820,12 @@ export class Orchestrator implements SupervisorToolHandlers {
     const supervisorPersona =
       params.policy.supervisorSystemPrompt?.trim() || DEFAULT_SUPERVISOR_SYSTEM_PROMPT;
     const memoryRule =
-      '若下方提供了「[当前会话任务台账]」和「[最近对话记忆]」，请严格依据其中的真实任务状态、失败原因与对话上下文回答；如有未完成/进行中/失败任务，请明确指出具体任务名称与现状，严禁忽略上下文或声称不知道什么任务。重要：不要把本次回答、思考过程或总结记录单独写成工作区文档文件（如 .md/.txt），除非用户明确要求生成文件；直接以文本回复。';
+      '若下方提供了「[当前会话任务台账]」和「[最近对话记忆]」，请严格依据其中的真实任务状态、失败原因与对话上下文回答；如有未完成/进行中/失败任务，请明确指出具体任务名称与现状，严禁忽略上下文或声称不知道什么任务。重要约束：1) 只针对当前消息或最近一轮任务作答，禁止顺带罗列更早之前已完成的历史任务清单；2) 禁止输出内部思考过程或冗长排查经过，直接给出简洁结论与结果；3) 不要把本次回答、思考过程或总结记录单独写成工作区文档文件（如 .md/.txt），除非用户明确要求生成文件。';
     const userPromptWithMemory = [
       params.sessionMemory || '',
       `[指挥官当前消息]\n${params.userGoal}`,
       params.isStatusInquiry
-        ? '请严格对照以上实时任务台账与历史对话，客观给出是否完成及具体未完成/已完成事项清单。'
+        ? '请只针对当前正在进行或最近一轮任务的最新结果作答，客观说明是否完成及是否存在报错；严禁把更早之前的多个历史已完成任务重新列一遍。'
         : '',
     ]
       .filter(Boolean)
@@ -4858,6 +4997,42 @@ export class Orchestrator implements SupervisorToolHandlers {
       if (model) {
         args.push('-m', model);
       }
+    } else if (supervisor.id === 'cursor') {
+      args = [
+        '-p',
+        '--mode',
+        'plan',
+        '--output-format',
+        'stream-json',
+        '--stream-partial-output',
+        '--trust',
+        '--workspace',
+        cwd,
+      ];
+      if (model) {
+        args.push('--model', model);
+      }
+      args.push(prompt);
+    } else if (supervisor.id === 'codebuddy') {
+      args = ['-p', prompt, '--permission-mode', 'plan', '--output-format', 'stream-json'];
+      if (model) {
+        args.push('--model', model);
+      }
+    } else if (supervisor.id === 'gemini' || supervisor.id === 'qwen') {
+      args = ['-p', prompt, '--output-format', 'stream-json'];
+      if (model) {
+        args.push('-m', model);
+      }
+    } else if (supervisor.id === 'kimi') {
+      args = ['-p', prompt, '--plan', '--output-format', 'stream-json'];
+      if (model) {
+        args.push('-m', model);
+      }
+    } else if (supervisor.id === 'copilot') {
+      args = ['-p', prompt, '--output-format', 'json', '--no-ask-user'];
+      if (model) {
+        args.push('--model', model);
+      }
     } else {
       return null;
     }
@@ -4876,10 +5051,9 @@ export class Orchestrator implements SupervisorToolHandlers {
     const claudeParser = supervisor.id === 'claude' ? new ClaudeStreamJsonParser() : null;
     const opencodeParser = supervisor.id === 'opencode' ? new OpenCodeJsonStreamParser() : null;
     const codexParser = supervisor.id === 'codex' ? new CodexLiveStreamParser() : null;
-    const genericStreamJsonParser =
-      supervisor.id === 'antigravity' || supervisor.id === 'grok'
-        ? new GenericStreamJsonParser()
-        : null;
+    const genericStreamJsonParser = STREAM_JSON_CLI_IDS.has(supervisor.id)
+      ? new GenericStreamJsonParser()
+      : null;
 
     return new Promise<string | null>((resolve) => {
       let settled = false;
@@ -5114,7 +5288,7 @@ export class Orchestrator implements SupervisorToolHandlers {
       cliAtt,
       `请严格返回 JSON 对象（不要额外解释）：
 {
-  "planMarkdown": "## 技术执行方案书\\n...",
+  "planMarkdown": "## 本轮目标与拆解\\n仅围绕当前 [用户目标] 给出 3~6 行核心思路与拆解要点（禁止罗列历史已完成任务、历史项目经验记忆、工作区路径或模型路由元信息）",
   "proposedTasks": [
     {
       "agentId": "成员id",
@@ -5251,10 +5425,6 @@ export class Orchestrator implements SupervisorToolHandlers {
       return `- \`${att.originalName}\` (${att.kind}, ${(att.size / 1024).toFixed(1)} KB · \`${att.localPath}\`)${preview}`;
     });
 
-    const memoryLines = params.memories
-      .slice(0, 3)
-      .map((m) => `- ${m.ruleSummary}`);
-
     const feedbackLines = params.feedbackHistory.map(
       (f, idx) => `- 修订轮次 #${idx + 1}：${f}`
     );
@@ -5309,39 +5479,16 @@ export class Orchestrator implements SupervisorToolHandlers {
     }
 
     const mdSections: string[] = [
-      `## 技术执行与任务拆解方案书${isRevised ? `（修订版 #${params.feedbackHistory.length}）` : ''}`,
-      `### 1. 需求目标与工作区`,
-      `- **工作区路径**：\`${params.session.workspacePath}\``,
-      `- **思考强度调度**：${params.assessment.label} (${params.assessment.level.toUpperCase()} · 评分 ${params.assessment.score}/100 · ${params.assessment.reasons.join('；')})`,
-      ...(params.supervisorRoute
-        ? [
-            `- **主控旗舰模型**：${params.supervisorRoute.agentName} (\`${params.supervisorRoute.modelId}\`) — 负责先完整拆解工程设计与接口边界`,
-          ]
-        : []),
-      ...(params.workerRoutePreview
-        ? [
-            `- **子任务成本路由**：\`${getRouteStageMeta(params.workerRoutePreview.stage).label}\` · ${params.workerRoutePreview.agentName} (\`${params.workerRoutePreview.modelId}\`) — ${params.workerRoutePreview.reason}`,
-          ]
-        : []),
-      ...(params.prerequisiteSkills.length > 0
-        ? [
-            `- **前置技能**：${params.prerequisiteSkills.map((s) => `\`${s.name}\``).join('、')} — 规划与派发前强制注入工程前置纪律`,
-          ]
-        : []),
-      `- **挂载 Skill**：${params.matchedSkill ? `\`${params.matchedSkill.name}\` — ${params.matchedSkill.description}` : '默认工程规范'}`,
-      `- **核心任务**：${params.userGoal}`,
+      `## 本轮目标与拆解${isRevised ? `（修订版 #${params.feedbackHistory.length}）` : ''}`,
+      `- **当前任务**：${params.userGoal}`,
     ];
 
     if (attachmentNotes.length > 0) {
-      mdSections.push(`### 2. 已解析的多模态附件上下文\n${attachmentNotes.join('\n')}`);
-    }
-
-    if (memoryLines.length > 0) {
-      mdSections.push(`### 3. 注入的项目长期经验记忆\n${memoryLines.join('\n')}`);
+      mdSections.push(`### 附件上下文\n${attachmentNotes.join('\n')}`);
     }
 
     if (feedbackLines.length > 0) {
-      mdSections.push(`### 4. 指挥官修订反馈记录\n${feedbackLines.join('\n')}`);
+      mdSections.push(`### 修订反馈\n${feedbackLines.join('\n')}`);
     }
 
     mdSections.push(

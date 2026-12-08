@@ -170,7 +170,7 @@ export const Office3DDiyDrawer: React.FC<Office3DDiyDrawerProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `agentoffice-3d-diy-${Date.now()}.json`;
+    a.download = `agentflagship-3d-diy-${Date.now()}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };

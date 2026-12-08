@@ -171,7 +171,7 @@ export const TopBar: React.FC = () => {
   );
 
   return (
-    <header className="h-[40px] shrink-0 bg-ao-rail border-b border-ao-hairline ao-drag-region ao-macos-traffic-inset px-3 flex items-center justify-between gap-2 select-none relative z-40">
+    <header className="h-[44px] shrink-0 bg-ao-rail border-b border-ao-hairline ao-drag-region ao-macos-traffic-inset px-3 flex items-center justify-between gap-2 select-none relative z-40">
       {/* 左侧：侧栏开关 + 几何品牌 Logo + 工作区路径微胶囊 + 扫描刷新 */}
       <div className="flex items-center gap-1.5 min-w-0 flex-1">
         <button
@@ -181,59 +181,33 @@ export const TopBar: React.FC = () => {
           aria-expanded={leftRailExpanded}
           onClick={toggleLeftRail}
           title={leftRailExpanded ? '折叠左侧栏 (⌘B)' : '展开左侧栏 (⌘B)'}
-          className="ao-no-drag h-[26px] w-[26px] rounded-md text-ao-muted hover:text-ao-primary hover:bg-ao-hover flex items-center justify-center transition-colors shrink-0 cursor-pointer"
+          className="ao-no-drag h-[28px] w-[28px] rounded-md text-ao-muted hover:text-ao-primary hover:bg-ao-hover flex items-center justify-center transition-colors shrink-0 cursor-pointer"
         >
           {leftRailExpanded ? (
-            <PanelLeftClose className="w-3.5 h-3.5" />
+            <PanelLeftClose className="w-4 h-4" />
           ) : (
-            <PanelLeftOpen className="w-3.5 h-3.5" />
+            <PanelLeftOpen className="w-4 h-4" />
           )}
         </button>
 
         <div className="ao-no-drag flex items-center gap-1.5 min-w-0">
-          {/* AgentOffice 精密几何指挥室品牌 Logo */}
-          <svg
-            width="18"
-            height="18"
-            viewBox="0 0 28 28"
-            fill="none"
-            aria-hidden="true"
-            className="shrink-0"
-          >
-            <rect
-              x="1.5"
-              y="1.5"
-              width="25"
-              height="25"
-              rx="6.5"
-              fill="var(--ao-bg-surface)"
-              stroke="var(--ao-border-hairline)"
-              strokeWidth="1.2"
-            />
-            <polygon
-              points="14,5.2 21.5,9.5 21.5,18.5 14,22.8 6.5,18.5 6.5,9.5"
-              stroke="var(--ao-accent)"
-              strokeWidth="1.4"
-              strokeOpacity="0.55"
-              strokeLinejoin="round"
-            />
-            <path
-              d="M14 7.8L19.4 18.6H16.6L14 13.1L11.4 18.6H8.6L14 7.8Z"
-              fill="var(--ao-text-primary)"
-            />
-            <circle cx="14" cy="17.8" r="2.1" fill="#10B981" />
-          </svg>
-          <span className="text-[12.5px] font-semibold tracking-tight text-ao-primary shrink-0 hidden sm:inline">
-            AgentOffice
+          {/* AgentFlagship 旗舰工作站品牌 Logo */}
+          <img
+            src="/agentflagship-icon.png"
+            alt="AgentFlagship"
+            className="w-[21px] h-[21px] rounded-[5px] object-cover shrink-0 shadow-[0_1px_2px_rgba(0,0,0,0.18)]"
+          />
+          <span className="text-[14px] font-semibold tracking-tight text-ao-primary shrink-0 hidden sm:inline">
+            AgentFlagship
           </span>
 
           <button
             type="button"
             onClick={() => setHistoryDrawerOpen(true)}
             title={`${fullPath}（点击查看会话与项目记忆）`}
-            className="hidden md:inline-flex items-center gap-1.5 h-[24px] px-2 ml-0.5 rounded-md bg-ao-surface/70 hover:bg-ao-hover border border-ao-hairline text-[11px] text-ao-secondary hover:text-ao-primary font-mono-tabular transition-colors min-w-0 max-w-[190px] xl:max-w-[230px] cursor-pointer"
+            className="hidden md:inline-flex items-center gap-1.5 h-[28px] px-2.5 ml-0.5 rounded-md bg-ao-surface/70 hover:bg-ao-hover border border-ao-hairline text-[12.5px] text-ao-secondary hover:text-ao-primary font-mono-tabular transition-colors min-w-0 max-w-[200px] xl:max-w-[240px] cursor-pointer"
           >
-            <FolderGit2 className="w-3 h-3 text-ao-muted shrink-0" />
+            <FolderGit2 className="w-3.5 h-3.5 text-ao-muted shrink-0" />
             <span className="truncate">{shortWorkspace}</span>
           </button>
 
@@ -244,7 +218,7 @@ export const TopBar: React.FC = () => {
               aria-label="打开本地项目目录"
               onClick={() => void handlePickWorkspace()}
               title="打开本地项目目录 (⌘O)"
-              className="hidden md:inline-flex h-[24px] w-[24px] items-center justify-center rounded-md text-ao-muted hover:text-ao-primary hover:bg-ao-hover transition-colors shrink-0 cursor-pointer"
+              className="hidden md:inline-flex h-[28px] w-[28px] items-center justify-center rounded-md text-ao-muted hover:text-ao-primary hover:bg-ao-hover transition-colors shrink-0 cursor-pointer"
             >
               <FolderOpen className="w-3.5 h-3.5" />
             </button>
@@ -257,20 +231,20 @@ export const TopBar: React.FC = () => {
           onClick={() => void scanAgents()}
           disabled={scanningAgents}
           title="重新扫描本地 CLI 智能体"
-          className="ao-no-drag h-[24px] w-[24px] shrink-0 flex items-center justify-center rounded-md text-ao-muted hover:text-ao-primary hover:bg-ao-hover transition-colors disabled:opacity-50 cursor-pointer"
+          className="ao-no-drag h-[28px] w-[28px] shrink-0 flex items-center justify-center rounded-md text-ao-muted hover:text-ao-primary hover:bg-ao-hover transition-colors disabled:opacity-50 cursor-pointer"
         >
           <RefreshCw
-            className={`w-3 h-3 ${scanningAgents ? 'animate-spin text-emerald-500' : ''}`}
+            className={`w-3.5 h-3.5 ${scanningAgents ? 'animate-spin text-emerald-500' : ''}`}
           />
         </button>
       </div>
 
-      {/* 中央：26px 精密工作台视图分段器 */}
+      {/* 中央：28px 精密工作台视图分段器 */}
       <div className="ao-no-drag flex items-center justify-center shrink-0">
         <div
           role="tablist"
           aria-label="工作台浮窗视图入口"
-          className="h-[26px] p-0.5 rounded-lg bg-ao-canvas border border-ao-hairline flex items-center relative"
+          className="h-[28px] p-0.5 rounded-lg bg-ao-canvas border border-ao-hairline flex items-center relative"
         >
           {VIEW_MODE_TABS.map((item) => {
             const active = stageFloatOpen && viewMode === item.key;
@@ -291,7 +265,7 @@ export const TopBar: React.FC = () => {
                 type="button"
                 title={titleText}
                 onClick={() => toggleStageFloat(item.key)}
-                className={`relative px-2 h-full rounded-[5px] text-[11px] font-medium transition-colors z-10 cursor-pointer whitespace-nowrap flex items-center gap-1 ${
+                className={`relative px-2.5 h-full rounded-[5px] text-[12.5px] font-medium transition-colors z-10 cursor-pointer whitespace-nowrap flex items-center gap-1 ${
                   active ? 'text-ao-primary' : 'text-ao-muted hover:text-ao-secondary'
                 }`}
               >
@@ -327,24 +301,24 @@ export const TopBar: React.FC = () => {
             aria-expanded={paletteOpen}
             onClick={() => setPaletteOpen((v) => !v)}
             title="切换皇冠主控大脑 (MCP)"
-            className={`h-[26px] px-2 rounded-md border flex items-center gap-1.5 text-[11px] transition-colors cursor-pointer ${
+            className={`h-[28px] px-2.5 rounded-md border flex items-center gap-1.5 text-[12.5px] transition-colors cursor-pointer ${
               paletteOpen
                 ? 'bg-ao-active border-ao-strong text-ao-primary'
                 : 'bg-ao-surface border-ao-hairline hover:border-ao-strong text-ao-primary'
             }`}
           >
-            <Crown className="w-3 h-3 text-amber-500 shrink-0" />
+            <Crown className="w-3.5 h-3.5 text-amber-500 shrink-0" />
             <CliBrandIcon
               agentIdOrName={supervisorAgent?.id || supervisorAgent?.name}
               kind={supervisorAgent?.kind}
-              size={12}
+              size={13}
               className="shrink-0"
             />
-            <span className="font-medium truncate max-w-[88px] hidden md:inline">
+            <span className="font-medium truncate max-w-[96px] hidden md:inline">
               {supervisorAgent?.displayName ?? '未选择主控'}
             </span>
             <span
-              className="hidden 2xl:inline-block text-[9px] px-1 py-0.2 rounded font-mono-tabular uppercase border"
+              className="hidden 2xl:inline-block text-[10px] px-1 py-0.2 rounded font-mono-tabular uppercase border"
               style={{
                 color: supTheme.brandColor,
                 backgroundColor: supTheme.softBg,
@@ -353,7 +327,7 @@ export const TopBar: React.FC = () => {
             >
               {supTheme.badgeLabel}
             </span>
-            <ChevronDown className="w-3 h-3 text-ao-muted shrink-0" />
+            <ChevronDown className="w-3.5 h-3.5 text-ao-muted shrink-0" />
           </button>
 
           <AnimatePresence>
@@ -365,16 +339,16 @@ export const TopBar: React.FC = () => {
                 transition={{ duration: 0.14 }}
                 role="menu"
                 aria-label="选择皇冠主控大脑"
-                className="absolute right-0 top-[32px] w-[292px] bg-ao-surface border border-ao-strong rounded-xl shadow-ao-modal overflow-hidden z-50"
+                className="absolute right-0 top-[34px] w-[304px] bg-ao-surface border border-ao-strong rounded-xl shadow-ao-modal overflow-hidden z-50"
               >
-                <div className="px-3 py-2 border-b border-ao-hairline flex items-center justify-between text-[11px] text-ao-muted">
+                <div className="px-3 py-2 border-b border-ao-hairline flex items-center justify-between text-[12px] text-ao-muted">
                   <span>皇冠主控大脑 (MCP 编排核心)</span>
                   <span className="font-mono-tabular">↑↓ ⏎</span>
                 </div>
 
                 <div className="max-h-[280px] overflow-y-auto py-1">
                   {sortedAgents.length === 0 ? (
-                    <div className="px-3 py-4 text-center text-[12px] text-ao-muted">
+                    <div className="px-3 py-4 text-center text-[13px] text-ao-muted">
                       未检测到可用 CLI 工具
                     </div>
                   ) : (
@@ -392,7 +366,7 @@ export const TopBar: React.FC = () => {
                           disabled={!agent.installed}
                           onMouseEnter={() => setPaletteHighlight(idx)}
                           onClick={() => void handleSelectSupervisor(agent.id)}
-                          className={`w-full px-3 py-2 flex items-center justify-between text-left text-[12px] transition-colors ${
+                          className={`w-full px-3 py-2 flex items-center justify-between text-left text-[13px] transition-colors ${
                             isHighlighted ? 'bg-ao-active' : 'hover:bg-ao-hover'
                           } ${!agent.installed ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}`}
                         >
@@ -451,7 +425,7 @@ export const TopBar: React.FC = () => {
           aria-pressed={requireApproval}
           onClick={() => void updateActiveSession({ requirePlanApproval: !requireApproval })}
           title="切换主控规划后是否暂停等待人工确认"
-          className="h-[26px] px-2 rounded-md bg-ao-surface hover:bg-ao-hover border border-ao-hairline flex items-center gap-1 text-[11px] transition-colors shrink-0 cursor-pointer"
+          className="h-[28px] px-2.5 rounded-md bg-ao-surface hover:bg-ao-hover border border-ao-hairline flex items-center gap-1 text-[12.5px] transition-colors shrink-0 cursor-pointer"
         >
           <ShieldCheck
             className={`w-3.5 h-3.5 shrink-0 ${
@@ -482,7 +456,7 @@ export const TopBar: React.FC = () => {
                 transition={SPRING_CONFIG}
               />
             </div>
-            <span className="text-[10.5px] text-ao-secondary font-mono-tabular whitespace-nowrap">
+            <span className="text-[11.5px] text-ao-secondary font-mono-tabular whitespace-nowrap">
               {globalProgress}%
               {totalThreads > 0 && (
                 <span className="text-ao-muted ml-0.5">
@@ -497,7 +471,7 @@ export const TopBar: React.FC = () => {
                 aria-label="终止全部运行中任务"
                 onClick={() => void stopAll()}
                 title="终止全部运行中任务"
-                className="h-[22px] w-[22px] rounded bg-red-500/15 hover:bg-red-500/25 border border-red-500/35 text-red-600 dark:text-red-400 flex items-center justify-center transition-colors cursor-pointer"
+                className="h-[24px] w-[24px] rounded bg-red-500/15 hover:bg-red-500/25 border border-red-500/35 text-red-600 dark:text-red-400 flex items-center justify-center transition-colors cursor-pointer"
               >
                 <Square className="w-2.5 h-2.5 fill-current" />
               </button>
@@ -512,9 +486,9 @@ export const TopBar: React.FC = () => {
           aria-label="打开全局快捷指令面板 (⌘K)"
           onClick={toggleCommandPalette}
           title="全局快捷指令面板 (⌘K)"
-          className="hidden sm:flex h-[26px] px-2 rounded-md hover:bg-ao-hover border border-transparent hover:border-ao-hairline text-[11px] text-ao-muted hover:text-ao-primary items-center gap-1 font-mono-tabular transition-colors shrink-0 cursor-pointer"
+          className="hidden sm:flex h-[28px] px-2 rounded-md hover:bg-ao-hover border border-transparent hover:border-ao-hairline text-[12px] text-ao-muted hover:text-ao-primary items-center gap-1 font-mono-tabular transition-colors shrink-0 cursor-pointer"
         >
-          <Command className="w-3 h-3 text-ao-accent" />
+          <Command className="w-3.5 h-3.5 text-ao-accent" />
           <span>⌘K</span>
         </button>
 
@@ -530,7 +504,7 @@ export const TopBar: React.FC = () => {
               ? '收起终端与监视栏 (⌘J)'
               : '展开终端与监视栏 (⌘J)'
           }
-          className={`h-[26px] px-2 rounded-md flex items-center gap-1 text-[11px] transition-colors border cursor-pointer shrink-0 ${
+          className={`h-[28px] px-2 rounded-md flex items-center gap-1 text-[12px] transition-colors border cursor-pointer shrink-0 ${
             inspectorOpen
               ? 'bg-ao-active border-ao-accent text-ao-primary'
               : 'bg-ao-surface border-ao-hairline text-ao-secondary hover:text-ao-primary hover:border-ao-strong'
@@ -545,7 +519,7 @@ export const TopBar: React.FC = () => {
             <PanelRightOpen className="w-3.5 h-3.5 text-ao-muted" />
           )}
           {totalThreads > 0 && (
-            <span className="text-[10px] font-mono-tabular text-ao-muted">
+            <span className="text-[11px] font-mono-tabular text-ao-muted">
               {totalThreads}
             </span>
           )}

@@ -1,9 +1,10 @@
 {
   "name": "@agent-office/desktop",
-  "version": "0.4.1",
+  "version": "1.0.0",
   "private": true,
-  "description": "AgentOffice 多 Agent 协同驾驶舱桌面客户端",
-  "author": "AgentOffice",
+  "license": "SEE LICENSE IN LICENSE",
+  "description": "AgentFlagship 多 Agent 协同旗舰工作站",
+  "author": "AgentFlagship",
   "main": "dist/main.cjs",
   "scripts": {
     "build:code": "esbuild src/main.ts src/preload.ts --bundle --platform=node --format=cjs --external:electron --outdir=dist --out-extension:.js=.cjs",
@@ -21,8 +22,9 @@
     "esbuild": "^0.24.0"
   },
   "build": {
-    "appId": "com.agentoffice.desktop",
-    "productName": "AgentOffice",
+    "appId": "com.agentflagship.desktop",
+    "productName": "AgentFlagship",
+    "copyright": "Copyright © 2026 19871017. All Rights Reserved. 完整版程序归作者个人所有，严禁用于商业用途（Non-Commercial Use Only）。",
     "directories": {
       "output": "release",
       "buildResources": "build"

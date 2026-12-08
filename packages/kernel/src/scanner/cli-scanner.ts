@@ -21,6 +21,7 @@ export interface BuiltinCliDefinition {
   packageName: string;
   installCommand: string;
   binaryName: string;
+  binaryAliases?: readonly string[];
   description: string;
   roleTag: string;
 }
@@ -92,6 +93,71 @@ export const BUILTIN_CLI_LIST: readonly BuiltinCliDefinition[] = [
     description: 'xAI 官方 Grok 终端编码助手，擅长高速推理、实时代码生成与问题排查',
     roleTag: '高速推理工程师',
   },
+  {
+    id: 'cursor',
+    name: 'cursor',
+    displayName: 'Cursor CLI',
+    packageName: 'cursor-cli',
+    installCommand:
+      process.platform === 'win32'
+        ? 'powershell -NoProfile -Command "irm \'https://cursor.com/install?win32=true\' | iex"'
+        : 'curl https://cursor.com/install -fsS | bash',
+    binaryName: 'cursor-agent',
+    binaryAliases: ['agent'],
+    description: 'Cursor 官方终端智能体（cursor-agent / agent），深度契合工程检索与实时流式编辑',
+    roleTag: '工程协同主程',
+  },
+  {
+    id: 'codebuddy',
+    name: 'codebuddy',
+    displayName: 'CodeBuddy / WorkBuddy',
+    packageName: '@tencent-ai/codebuddy-code',
+    installCommand: 'npm install -g @tencent-ai/codebuddy-code',
+    binaryName: 'codebuddy',
+    binaryAliases: ['cbc'],
+    description: '腾讯 CodeBuddy / WorkBuddy 官方终端编码引擎，支持中文工程规范与混元/DeepSeek 多模型',
+    roleTag: '全栈协作工程师',
+  },
+  {
+    id: 'gemini',
+    name: 'gemini',
+    displayName: 'Gemini CLI',
+    packageName: '@google/gemini-cli',
+    installCommand: 'npm install -g @google/gemini-cli',
+    binaryName: 'gemini',
+    description: 'Google 开源终端编码 Agent，支持 1M 超长上下文仓库理解与 stream-json 输出',
+    roleTag: '长上下文分析专家',
+  },
+  {
+    id: 'qwen',
+    name: 'qwen',
+    displayName: 'Qwen Code',
+    packageName: '@qwen-code/qwen-code',
+    installCommand: 'npm install -g @qwen-code/qwen-code',
+    binaryName: 'qwen',
+    description: '阿里通义开源终端编码 Agent，兼容通义千问及 DeepSeek 等多模型路由',
+    roleTag: '多模型全栈工程师',
+  },
+  {
+    id: 'kimi',
+    name: 'kimi',
+    displayName: 'Kimi Code CLI',
+    packageName: '@moonshot-ai/kimi-code',
+    installCommand: 'npm install -g @moonshot-ai/kimi-code',
+    binaryName: 'kimi',
+    description: '月之暗面 Kimi 官方终端编程智能体，擅长超长项目上下文分析与 Git 协同',
+    roleTag: '深度上下文工程师',
+  },
+  {
+    id: 'copilot',
+    name: 'copilot',
+    displayName: 'GitHub Copilot CLI',
+    packageName: '@github/copilot',
+    installCommand: 'npm install -g @github/copilot',
+    binaryName: 'copilot',
+    description: 'GitHub 官方独立终端编程 Agent，直接复用 GitHub Copilot 订阅与仓库协同流',
+    roleTag: 'GitHub 协同工程师',
+  },
 ];
 
 export interface AgentRuntimeOverlay {
@@ -155,6 +221,9 @@ export class CliScanner {
     dirs.add(path.join(home, '.antigravity', 'bin'));
     dirs.add(path.join(home, '.gemini', 'antigravity', 'bin'));
     dirs.add(path.join(home, '.gemini', 'antigravity-cli', 'bin'));
+    dirs.add(path.join(home, '.cursor', 'bin'));
+    dirs.add(path.join(home, '.codebuddy', 'bin'));
+    dirs.add(path.join(home, '.kimi', 'bin'));
 
     // 探测 nvm 安装的各版本 node bin 目录
     const nvmDir = path.join(home, '.nvm', 'versions', 'node');
@@ -250,15 +319,20 @@ export class CliScanner {
   }
 
   /**
-   * 扫描所有内置 CLI 工具状态
+   * 扫描所有内置 CLI 工具状态（支持主命令及官方别名按序探测）
    */
   async scanCliTools(): Promise<CliStoreItem[]> {
     const results = await Promise.all(
       BUILTIN_CLI_LIST.map(async (def): Promise<CliStoreItem> => {
-        const executablePath =
-          process.platform === 'win32'
-            ? await this.findBinaryWindows(def.binaryName)
-            : await this.findBinaryUnix(def.binaryName);
+        const candidates = [def.binaryName, ...(def.binaryAliases ?? [])];
+        let executablePath: string | undefined;
+        for (const bin of candidates) {
+          executablePath =
+            process.platform === 'win32'
+              ? await this.findBinaryWindows(bin)
+              : await this.findBinaryUnix(bin);
+          if (executablePath) break;
+        }
 
         const installed = Boolean(executablePath);
         const version = executablePath ? await this.probeBinaryVersion(executablePath) : undefined;

@@ -12,8 +12,19 @@ import { startKernelServer } from './server.js';
 import { Orchestrator } from './supervisor/orchestrator.js';
 import { SkillManager } from './supervisor/skill-manager.js';
 import { UploadManager } from './uploads/upload-manager.js';
+import { appendKernelLog } from './utils/logger.js';
 
 const __filename = fileURLToPath(import.meta.url);
+
+process.on('uncaughtException', (err) => {
+  appendKernelLog('ERROR', 'PROCESS', '捕获未处理异常 uncaughtException', err);
+  console.error('[AgentFlagship Kernel] uncaughtException:', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  appendKernelLog('ERROR', 'PROCESS', '捕获未处理 Promise 拒绝 unhandledRejection', reason);
+  console.error('[AgentFlagship Kernel] unhandledRejection:', reason);
+});
 
 async function runStdioMcpMode(): Promise<void> {
   const db = initDatabase();
@@ -62,13 +73,24 @@ async function main(): Promise<void> {
     uiDistDir,
   });
 
-  console.log(`[AgentOffice Kernel] HTTP & WS 网关已启动: http://${hostname}:${kernel.port}`);
-  console.log(`[AgentOffice Kernel] WebSocket 端点: ws://${hostname}:${kernel.port}/ws`);
+  appendKernelLog(
+    'INFO',
+    'BOOT',
+    `HTTP & WS 网关启动成功 http://${hostname}:${kernel.port}`,
+    {
+      port: kernel.port,
+      entry: path.resolve(__filename),
+      uiDistDir: uiDistDir ?? null,
+    }
+  );
+  console.log(`[AgentFlagship Kernel] HTTP & WS 网关已启动: http://${hostname}:${kernel.port}`);
+  console.log(`[AgentFlagship Kernel] WebSocket 端点: ws://${hostname}:${kernel.port}/ws`);
   if (uiDistDir) {
-    console.log(`[AgentOffice Kernel] 静态前端 UI 已托管: ${uiDistDir}`);
+    console.log(`[AgentFlagship Kernel] 静态前端 UI 已托管: ${uiDistDir}`);
   }
 
   const shutdown = async () => {
+    appendKernelLog('INFO', 'BOOT', '收到退出信号，正在优雅关闭内核');
     await kernel.close();
     process.exit(0);
   };
@@ -82,6 +104,7 @@ async function main(): Promise<void> {
 }
 
 void main().catch((err) => {
-  console.error('[AgentOffice Kernel] 启动失败:', err);
+  appendKernelLog('ERROR', 'BOOT', '内核启动失败', err);
+  console.error('[AgentFlagship Kernel] 启动失败:', err);
   process.exit(1);
 });
