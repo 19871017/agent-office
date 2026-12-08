@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -35,13 +35,28 @@ import {
   type ThreadNode,
   type WsServerEvent,
 } from '@agent-office/shared';
-import type { KernelRepository } from '../db/repository.js';
+import type {
+  KernelRepository,
+  TokenEfficiencySummary,
+  TokenTelemetryPhase,
+} from '../db/repository.js';
+import { ContextPackBuilder } from '../indexer/context-pack.js';
+import {
+  ProjectBlueprintService,
+  formatBlueprintPromptBlock,
+} from '../indexer/project-blueprint.js';
+import { RepoIndexer, type RepoIndexResult } from '../indexer/repo-indexer.js';
 import type {
   DispatchWorkerToolInput,
+  FindReferencesToolInput,
+  FindSymbolToolInput,
+  GetProjectBlueprintToolInput,
+  GetRepoMapToolInput,
   InspectVerifyToolInput,
   MatchSkillToolInput,
   ProposePlanToolInput,
   ReadHistoryMessageToolInput,
+  ReadSymbolBodyToolInput,
   SearchHistoryToolInput,
   SupervisorToolHandlers,
 } from '../mcp/mcp-server.js';
@@ -66,6 +81,7 @@ import {
   inferExpectedDeliverables,
   verifyTaskDelivery,
 } from './delivery-verifier.js';
+import { compactBuildOrTestDiagnostics } from './diagnostic-compactor.js';
 import {
   STRUCTURED_CHECKPOINT_SYSTEM_PROMPT,
   buildDeterministicRollingSummary,
@@ -307,6 +323,7 @@ interface PlanDraftResult {
 
 export interface OrchestratorDeps {
   repo: KernelRepository;
+  repoIndexer?: RepoIndexer;
   uploadManager: UploadManager;
   scanner: CliScanner;
   quotaTracker?: ModelQuotaTracker;
@@ -341,8 +358,16 @@ export class Orchestrator implements SupervisorToolHandlers {
   private readonly directMentionThreadIds = new Set<string>();
   private readonly summarizingSessions = new Set<string>();
   private readonly lastThreadLogPersistAt = new Map<string, number>();
+  private readonly threadSavedDiagChars = new Map<string, number>();
+  private readonly repoIndexer: RepoIndexer;
+  private readonly blueprintService: ProjectBlueprintService;
+  private readonly contextPackBuilder: ContextPackBuilder;
 
-  constructor(private readonly deps: OrchestratorDeps) {}
+  constructor(private readonly deps: OrchestratorDeps) {
+    this.repoIndexer = deps.repoIndexer ?? new RepoIndexer(deps.repo);
+    this.blueprintService = new ProjectBlueprintService(deps.repo, this.repoIndexer);
+    this.contextPackBuilder = new ContextPackBuilder(deps.repo, this.repoIndexer);
+  }
 
   listRecentDispatchTranscripts(limit = 30, sessionId?: string): DispatchTranscriptItem[] {
     return this.deps.repo.listDispatchTranscripts(limit, sessionId);
@@ -725,6 +750,251 @@ export class Orchestrator implements SupervisorToolHandlers {
     };
   }
 
+  private resolveWorkspacePath(requestedPath?: string): string {
+    const trimmed = requestedPath?.trim();
+    if (trimmed) return path.resolve(trimmed);
+    const activeSession = this.deps.repo.listSessions()[0];
+    if (activeSession?.workspacePath) return path.resolve(activeSession.workspacePath);
+    return process.cwd();
+  }
+
+  async indexWorkspaceRepo(workspacePath?: string, force = false): Promise<RepoIndexResult> {
+    const target = this.resolveWorkspacePath(workspacePath);
+    return this.repoIndexer.indexWorkspace(target, { force });
+  }
+
+  getRepoIndexStatus(workspacePath?: string) {
+    const target = this.resolveWorkspacePath(workspacePath);
+    return {
+      schemaVersion: this.deps.repo.getSchemaVersion(),
+      stats: this.repoIndexer.getStats(target),
+    };
+  }
+
+  async getRepoMap(input: GetRepoMapToolInput) {
+    const target = this.resolveWorkspacePath(input.workspacePath);
+    const result = await this.repoIndexer.buildRepoMap(target, {
+      focusDir: input.focusDir,
+      query: input.query,
+      maxChars: input.maxChars,
+    });
+    return {
+      workspacePath: target,
+      map: result.text,
+      shownFiles: result.shownFiles,
+      stats: {
+        fileCount: result.stats.fileCount,
+        symbolCount: result.stats.symbolCount,
+        edgeCount: result.stats.edgeCount,
+        lastIndexedAt: result.stats.lastIndexedAt,
+      },
+    };
+  }
+
+  async findSymbol(input: FindSymbolToolInput) {
+    const target = this.resolveWorkspacePath(input.workspacePath);
+    const symbols = await this.repoIndexer.findSymbol(target, {
+      query: input.query,
+      kind: input.kind,
+      filePrefix: input.filePrefix,
+      limit: input.limit,
+    });
+    return {
+      workspacePath: target,
+      total: symbols.length,
+      symbols: symbols.map((s) => ({
+        name: s.name,
+        qualifiedName: s.qualifiedName,
+        kind: s.kind,
+        relPath: s.relPath,
+        startLine: s.startLine,
+        endLine: s.endLine,
+        exported: s.exported,
+        signature: s.signature,
+        docSummary: s.docSummary,
+      })),
+    };
+  }
+
+  async readSymbolBody(input: ReadSymbolBodyToolInput) {
+    const target = this.resolveWorkspacePath(input.workspacePath);
+    const res = await this.repoIndexer.readSymbolBody(target, {
+      filePath: input.filePath,
+      symbolName: input.symbolName,
+      startLine: input.startLine,
+      endLine: input.endLine,
+      contextLines: input.contextLines,
+    });
+    return {
+      found: res.found,
+      workspacePath: res.workspacePath,
+      relPath: res.relPath,
+      symbolName: res.symbolName,
+      startLine: res.startLine,
+      endLine: res.endLine,
+      totalLines: res.totalLines,
+      truncated: res.truncated,
+      content: res.content,
+      ...(res.error ? { error: res.error } : {}),
+    };
+  }
+
+  async findReferences(input: FindReferencesToolInput) {
+    const target = this.resolveWorkspacePath(input.workspacePath);
+    const res = await this.repoIndexer.findReferences(target, {
+      symbolName: input.symbolName,
+      limit: input.limit,
+    });
+    return {
+      workspacePath: target,
+      symbolName: res.symbolName,
+      definitions: res.definitions.map((d) => ({
+        name: d.name,
+        qualifiedName: d.qualifiedName,
+        kind: d.kind,
+        relPath: d.relPath,
+        startLine: d.startLine,
+        endLine: d.endLine,
+        signature: d.signature,
+      })),
+      importEdges: res.importEdges.map((e) => ({
+        sourceRelPath: e.sourceRelPath,
+        targetSpecifier: e.targetSpecifier,
+        resolvedRelPath: e.resolvedRelPath,
+        importedNames: e.importedNames,
+      })),
+      references: res.references,
+    };
+  }
+
+  async getProjectBlueprint(input?: GetProjectBlueprintToolInput) {
+    const target = this.resolveWorkspacePath(input?.workspacePath);
+    const bp = await this.blueprintService.getOrBuildBlueprint(target, {
+      force: Boolean(input?.force),
+    });
+    return {
+      workspacePath: bp.workspacePath,
+      techStack: bp.techStack,
+      packageManager: bp.packageManager,
+      scripts: bp.scripts,
+      moduleMap: bp.moduleMap,
+      conventions: bp.conventions,
+      blueprintMarkdown: bp.blueprintMarkdown,
+      updatedAt: bp.updatedAt,
+    };
+  }
+
+  async buildTaskContextPack(input: {
+    sessionId: string;
+    threadId?: string;
+    workspacePath?: string;
+    taskTitle: string;
+    executionSpec: string;
+    targetFiles: string[];
+    siblingTargetFiles?: string[];
+    maxChars?: number;
+  }) {
+    const session = this.deps.repo.getSessionById(input.sessionId);
+    const workspace = this.resolveWorkspacePath(input.workspacePath ?? session?.workspacePath);
+    return this.contextPackBuilder.buildAndPersistContextPack({
+      sessionId: input.sessionId,
+      threadId: input.threadId,
+      workspacePath: workspace,
+      taskTitle: input.taskTitle,
+      executionSpec: input.executionSpec,
+      targetFiles: input.targetFiles,
+      siblingTargetFiles: input.siblingTargetFiles,
+      maxChars: input.maxChars,
+    });
+  }
+
+  listSessionContextPacks(sessionId: string, limit = 20) {
+    return this.deps.repo.listContextPacksBySession(sessionId, limit);
+  }
+
+  getTokenEfficiencySummary(sessionId?: string): TokenEfficiencySummary {
+    return this.deps.repo.getTokenEfficiencySummary(sessionId);
+  }
+
+  private recordTelemetryMetric(params: {
+    sessionId: string;
+    threadId?: string | null;
+    agentId: string;
+    agentName: string;
+    modelId: string;
+    phase: TokenTelemetryPhase;
+    attempt?: number;
+    promptTokens: number;
+    completionTokens: number;
+    cachedPromptTokens?: number;
+    staticPrefixTokens?: number;
+    contextPackTokens?: number;
+    prefixHash?: string;
+    savedDiagChars?: number;
+  }): void {
+    try {
+      const promptTokens = Math.max(0, Math.round(params.promptTokens));
+      const completionTokens = Math.max(0, Math.round(params.completionTokens));
+      const reworkWasteTokens =
+        params.phase === 'rework' ? promptTokens + completionTokens : 0;
+      this.deps.repo.recordTaskTokenTelemetry({
+        id: `tel_${randomUUID().slice(0, 12)}`,
+        sessionId: params.sessionId,
+        threadId: params.threadId ?? null,
+        agentId: params.agentId,
+        agentName: params.agentName,
+        modelId: params.modelId || 'default-model',
+        phase: params.phase,
+        attempt: params.attempt ?? 1,
+        promptTokens,
+        completionTokens,
+        cachedPromptTokens: Math.max(0, Math.round(params.cachedPromptTokens ?? 0)),
+        staticPrefixTokens: Math.max(0, Math.round(params.staticPrefixTokens ?? 0)),
+        contextPackTokens: Math.max(0, Math.round(params.contextPackTokens ?? 0)),
+        reworkWasteTokens,
+        savedDiagChars: Math.max(0, Math.round(params.savedDiagChars ?? 0)),
+        prefixHash: params.prefixHash ?? '',
+        createdAt: Date.now(),
+      });
+    } catch {
+      // 忽略遥测落库异常，避免影响主调度流程
+    }
+  }
+
+  private async buildRepoMapContextBlock(
+    workspacePath: string,
+    opts?: {
+      query?: string;
+      targetFiles?: string[];
+      maxChars?: number;
+      maxFiles?: number;
+      includeMcpHint?: boolean;
+    }
+  ): Promise<string> {
+    if (!workspacePath) return '';
+    try {
+      const mapRes = await this.repoIndexer.buildRepoMap(workspacePath, {
+        query: opts?.query,
+        targetFiles: opts?.targetFiles,
+        maxChars: opts?.maxChars ?? 5200,
+        maxFiles: opts?.maxFiles ?? 36,
+      });
+      if (!mapRes.text || mapRes.stats.fileCount === 0) return '';
+
+      const sections = [
+        `[代码库结构骨架图 (Repo Map · ${mapRes.shownFiles}/${mapRes.stats.fileCount} 文件)]\n${mapRes.text}`,
+      ];
+      if (opts?.includeMcpHint) {
+        sections.push(
+          '[精准代码查档能力]\n你已挂载 `get_repo_map`、`find_symbol`、`read_symbol_body` 与 `find_references` MCP 工具。定位函数或调用关系时请优先按符号与行号精准切片读取，避免整文件暴力检索以节省上下文 Token。'
+        );
+      }
+      return sections.join('\n\n');
+    } catch {
+      return '';
+    }
+  }
+
   async proposeExecutionPlan(
     input: ProposePlanToolInput & { existingMessageId?: string }
   ): Promise<PlanPayload> {
@@ -994,6 +1264,7 @@ export class Orchestrator implements SupervisorToolHandlers {
       assistantOutput: runtime?.assistantOutput,
       maxChars: 28000,
     });
+    const session = this.deps.repo.getSessionById(thread.sessionId);
     const hasFatalError =
       isAborted ||
       (exitCode !== 0 &&
@@ -1023,16 +1294,16 @@ export class Orchestrator implements SupervisorToolHandlers {
     }
 
     if (hasFatalError && !isAborted && thread.attempt < thread.maxAttempts) {
-      const reason = this.buildReworkReason(exitCode, logs);
+      const diag = this.buildReworkReason(exitCode, logs, session?.workspacePath);
       const receipt: ExecutionReceipt = {
         status: 'NEEDS_REWORK',
         durationMs,
         filesChanged: files.length,
         additions,
         deletions,
-        summary: `第 ${thread.attempt} 次执行未通过验收：${reason}`,
+        summary: `第 ${thread.attempt} 次执行未通过验收：${diag.summary}`,
         outputExcerpt,
-        testOutput: logs.slice(-800),
+        testOutput: diag.detail,
         files,
         verifiedAt: Date.now(),
       };
@@ -1043,6 +1314,9 @@ export class Orchestrator implements SupervisorToolHandlers {
       if (runtime?.worktreeCtx) {
         await this.deps.worktreeManager.cleanupWorktree(runtime.worktreeCtx);
       }
+      const diag = !isAborted
+        ? this.buildReworkReason(exitCode, logs, session?.workspacePath)
+        : null;
       return {
         status: 'FAILED',
         durationMs,
@@ -1051,15 +1325,14 @@ export class Orchestrator implements SupervisorToolHandlers {
         deletions,
         summary: isAborted
           ? '任务已被用户手动终止'
-          : `执行失败（已尝试 ${thread.attempt}/${thread.maxAttempts} 次）`,
+          : `执行失败（已尝试 ${thread.attempt}/${thread.maxAttempts} 次）：${diag?.summary ?? ''}`,
         outputExcerpt,
-        testOutput: logs.slice(-800),
+        testOutput: diag?.detail || logs.slice(-800),
         files,
         verifiedAt: Date.now(),
       };
     }
 
-    const session = this.deps.repo.getSessionById(thread.sessionId);
     const timedOut = logs.includes('[超时保护]');
     const timeoutSecMatch = logs.match(/\[超时保护\]\s*子 CLI 执行超过\s*(\d+)\s*秒/);
     const timeoutSecLabel = timeoutSecMatch?.[1] ? `${timeoutSecMatch[1]}s` : '600s';
@@ -2507,15 +2780,24 @@ export class Orchestrator implements SupervisorToolHandlers {
       // 4b. 自动返工状态机 (最多 3 次)
       if (receipt.status === 'NEEDS_REWORK' && !runtime.abortedByUser) {
         const nextAttempt = thread.attempt + 1;
-        const reason =
-          receipt.deliveryCheck?.reworkReason ||
-          this.buildReworkReason(runtime.exitCode ?? 1, runtime.logBuffer);
+        const deliveryReason = receipt.deliveryCheck?.reworkReason;
+        const diag = deliveryReason
+          ? null
+          : this.buildReworkReason(runtime.exitCode ?? 1, runtime.logBuffer, workspacePath);
+        if (diag && diag.savedChars > 0) {
+          this.threadSavedDiagChars.set(
+            threadId,
+            (this.threadSavedDiagChars.get(threadId) ?? 0) + diag.savedChars
+          );
+        }
+        const summaryText = deliveryReason || diag?.summary || '未通过验收质检';
+        const reason = deliveryReason || diag?.detail || summaryText;
         const reworked = this.deps.repo.updateThread(threadId, {
           status: 'REWORKING',
           progress: 35,
           attempt: nextAttempt,
           reworkReason: reason,
-          latestLine: `触发自动返工 (#${nextAttempt}/${thread.maxAttempts})：${reason}`,
+          latestLine: `触发自动返工 (#${nextAttempt}/${thread.maxAttempts})：${summaryText}`,
           logSnapshot: runtime.logBuffer,
           receipt,
         });
@@ -2528,7 +2810,7 @@ export class Orchestrator implements SupervisorToolHandlers {
           senderId: 'system',
           senderName: '验收质检',
           type: 'SYSTEM_EVENT',
-          content: `${agent.displayName}「${thread.title}」未通过质检，触发第 ${nextAttempt} 次返工：${reason}`,
+          content: `${agent.displayName}「${thread.title}」未通过质检，触发第 ${nextAttempt} 次返工：${summaryText}`,
           attachments: [],
           linkedThreadId: threadId,
         });
@@ -2545,6 +2827,7 @@ export class Orchestrator implements SupervisorToolHandlers {
       }
 
       // 5. 终态落盘（DONE / FAILED）
+      this.threadSavedDiagChars.delete(threadId);
       this.flushThreadLog(threadId);
       const finalStatus = receipt.status === 'PASSED' ? 'DONE' : 'FAILED';
       const finalThread = this.deps.repo.updateThread(threadId, {
@@ -2768,6 +3051,7 @@ export class Orchestrator implements SupervisorToolHandlers {
     this.pruneMapHead(this.threadRouteMap, 80);
     this.pruneMapHead(this.threadUsageMap, 80);
     this.pruneMapHead(this.lastThreadLogPersistAt, 80);
+    this.pruneMapHead(this.threadSavedDiagChars, 80);
     this.pruneSetHead(this.directMentionThreadIds, 80);
     this.pruneSetHead(this.approvedPlanIds, 40);
     this.pruneMapHead(this.planThinkingMap, 40);
@@ -2794,6 +3078,7 @@ export class Orchestrator implements SupervisorToolHandlers {
         this.threadUsageMap.delete(tid);
         this.directMentionThreadIds.delete(tid);
         this.lastThreadLogPersistAt.delete(tid);
+        this.threadSavedDiagChars.delete(tid);
       }
       batch.streamTextByThread.clear();
       this.runBatches.delete(runId);
@@ -2804,6 +3089,7 @@ export class Orchestrator implements SupervisorToolHandlers {
         runtime.abortController.abort();
         this.activeThreads.delete(tid);
         this.lastThreadLogPersistAt.delete(tid);
+        this.threadSavedDiagChars.delete(tid);
       }
     }
   }
@@ -2930,7 +3216,8 @@ export class Orchestrator implements SupervisorToolHandlers {
       `你是 ${agent.displayName}（${agent.roleTag ?? '工程师'}）。请严格按照任务规范输出高质量实现方案、代码补丁与验收总结。`;
 
     let effectiveModelId = modelId;
-    const workerPromptText = this.buildWorkerPrompt(thread, thinkingLevel);
+    const workerPromptBundle = await this.buildWorkerPromptWithRepoMap(thread, thinkingLevel);
+    const workerPromptText = workerPromptBundle.prompt;
     const estPromptTokens =
       this.deps.quotaTracker?.recordPromptTokens(
         agent.id,
@@ -3072,6 +3359,24 @@ export class Orchestrator implements SupervisorToolHandlers {
             completionTokens: calibratedCompletion,
             usedTokens: calibratedTotal,
           });
+          const consumedSavedDiag = this.threadSavedDiagChars.get(thread.id) ?? 0;
+          if (consumedSavedDiag > 0) this.threadSavedDiagChars.delete(thread.id);
+          this.recordTelemetryMetric({
+            sessionId: thread.sessionId,
+            threadId: thread.id,
+            agentId: agent.id,
+            agentName: agent.displayName,
+            modelId: effectiveModelId,
+            phase: thread.attempt > 1 ? 'rework' : 'worker',
+            attempt: thread.attempt,
+            promptTokens: actualPrompt,
+            completionTokens: actualCompletion,
+            cachedPromptTokens: telemetry.cachedPromptTokens ?? 0,
+            staticPrefixTokens: workerPromptBundle.staticPrefixTokens,
+            contextPackTokens: workerPromptBundle.contextPackTokens,
+            prefixHash: workerPromptBundle.prefixHash,
+            savedDiagChars: consumedSavedDiag,
+          });
           this.broadcastAgentsUpdated(thread.sessionId);
           const curThread = this.deps.repo.getThreadById(runtime.threadId);
           if (curThread) {
@@ -3149,7 +3454,8 @@ export class Orchestrator implements SupervisorToolHandlers {
           ? routeDecision.modelId
           : undefined);
 
-    const cliPrompt = this.buildWorkerPrompt(thread, thinkingLevel);
+    const cliPromptBundle = await this.buildWorkerPromptWithRepoMap(thread, thinkingLevel);
+    const cliPrompt = cliPromptBundle.prompt;
     const cliEffectiveModel =
       modelOverride ?? agent.quota?.modelId ?? agent.modelId ?? undefined;
     this.recordWorkerDispatchTranscript({
@@ -3215,6 +3521,7 @@ export class Orchestrator implements SupervisorToolHandlers {
     let genericLineBuffer = '';
     let cliEstCompletion = 0;
 
+    let cliFinalAggTokens: { inputTokens?: number; outputTokens?: number } | null = null;
     const finalizeCliOutputs = () => {
       if (opencodeParser) {
         const flushed = opencodeParser.flush();
@@ -3230,6 +3537,7 @@ export class Orchestrator implements SupervisorToolHandlers {
         }
         const agg = opencodeParser.getAggregatedTokens();
         if (agg) {
+          cliFinalAggTokens = { inputTokens: agg.inputTokens, outputTokens: agg.outputTokens };
           this.deps.quotaTracker?.reconcileApiTelemetry(
             agent.id,
             cliEffectiveModel ?? agent.modelId ?? 'opencode-default',
@@ -3257,6 +3565,7 @@ export class Orchestrator implements SupervisorToolHandlers {
         }
         const agg = claudeParser.getAggregatedTokens();
         if (agg) {
+          cliFinalAggTokens = { inputTokens: agg.inputTokens, outputTokens: agg.outputTokens };
           this.deps.quotaTracker?.reconcileApiTelemetry(
             agent.id,
             cliEffectiveModel ?? agent.modelId ?? 'claude-default',
@@ -3295,6 +3604,7 @@ export class Orchestrator implements SupervisorToolHandlers {
         }
         const agg = genericStreamJsonParser.getAggregatedTokens();
         if (agg) {
+          cliFinalAggTokens = { inputTokens: agg.inputTokens, outputTokens: agg.outputTokens };
           this.deps.quotaTracker?.reconcileApiTelemetry(
             agent.id,
             cliEffectiveModel ?? agent.modelId ?? `${agent.id}-default`,
@@ -3479,6 +3789,28 @@ export class Orchestrator implements SupervisorToolHandlers {
             if (timeoutTimer) clearTimeout(timeoutTimer);
             runtime.abortController.signal.removeEventListener('abort', onAbort);
             finalizeCliOutputs();
+            const finalUsage = this.threadUsageMap.get(thread.id);
+            const recPrompt = cliFinalAggTokens?.inputTokens ?? cliPromptTokens;
+            const recComp =
+              cliFinalAggTokens?.outputTokens ??
+              (finalUsage ? finalUsage.completionTokens : cliEstCompletion);
+            const consumedSavedDiag = this.threadSavedDiagChars.get(thread.id) ?? 0;
+            if (consumedSavedDiag > 0) this.threadSavedDiagChars.delete(thread.id);
+            this.recordTelemetryMetric({
+              sessionId: thread.sessionId,
+              threadId: thread.id,
+              agentId: agent.id,
+              agentName: agent.displayName,
+              modelId: cliEffectiveModel ?? agent.modelId ?? 'default-model',
+              phase: thread.attempt > 1 ? 'rework' : 'worker',
+              attempt: thread.attempt,
+              promptTokens: recPrompt,
+              completionTokens: recComp,
+              staticPrefixTokens: cliPromptBundle.staticPrefixTokens,
+              contextPackTokens: cliPromptBundle.contextPackTokens,
+              prefixHash: cliPromptBundle.prefixHash,
+              savedDiagChars: consumedSavedDiag,
+            });
             this.appendThreadLog(
               runtime.threadId,
               `\r\n\x1b[90m[进程退出 code=${code}]\x1b[0m\r\n`
@@ -3499,7 +3831,101 @@ export class Orchestrator implements SupervisorToolHandlers {
     });
   }
 
-  private buildWorkerPrompt(thread: ThreadNode, thinkingLevel: ThinkingLevel = 'medium'): string {
+  private async buildWorkerPromptWithRepoMap(
+    thread: ThreadNode,
+    thinkingLevel: ThinkingLevel = 'medium'
+  ): Promise<{
+    prompt: string;
+    staticPrefix: string;
+    dynamicSuffix: string;
+    staticPrefixTokens: number;
+    prefixHash: string;
+    contextPackTokens: number;
+  }> {
+    const session = this.deps.repo.getSessionById(thread.sessionId);
+    const shouldInjectCodeContext =
+      Boolean(session?.workspacePath) &&
+      (thinkingLevel !== 'low' || thread.targetFiles.length > 0) &&
+      !thread.executionSpec.includes('[任务精准上下文包') &&
+      !thread.executionSpec.includes('[代码库结构骨架图');
+
+    let workerBlueprintBlock = '';
+    let taskContextBlock = '';
+    let contextPackTokens = 0;
+
+    if (shouldInjectCodeContext && session?.workspacePath) {
+      // 1. 稳定静态前缀部分：精简版项目架构蓝图（技术栈 + 标准校验命令 + 红线约束）
+      try {
+        const bp = await this.blueprintService.getOrBuildBlueprint(session.workspacePath);
+        workerBlueprintBlock = formatBlueprintPromptBlock(bp, true);
+      } catch {
+        workerBlueprintBlock = '';
+      }
+
+      // 2. 动态后缀部分：同会话内其他活跃兄弟线程防冲突边界 + 精准任务上下文包
+      const siblingTargetFiles = this.deps.repo
+        .listThreadsBySession(thread.sessionId)
+        .filter((t) => t.id !== thread.id && ACTIVE_THREAD_STATUSES.has(t.status))
+        .flatMap((t) => t.targetFiles);
+
+      try {
+        const packRes = await this.contextPackBuilder.buildAndPersistContextPack({
+          sessionId: thread.sessionId,
+          threadId: thread.id,
+          workspacePath: session.workspacePath,
+          taskTitle: thread.title,
+          executionSpec: thread.executionSpec,
+          targetFiles: thread.targetFiles,
+          siblingTargetFiles,
+          maxChars: 3400,
+        });
+        if (packRes.text) {
+          taskContextBlock = packRes.text;
+          contextPackTokens = packRes.record.estimatedTokens;
+        } else {
+          taskContextBlock = await this.buildRepoMapContextBlock(session.workspacePath, {
+            query: `${thread.title}\n${thread.targetFiles.join(' ')}`,
+            targetFiles: thread.targetFiles,
+            maxChars: 2400,
+            maxFiles: 18,
+            includeMcpHint: false,
+          });
+        }
+      } catch {
+        taskContextBlock = await this.buildRepoMapContextBlock(session.workspacePath, {
+          query: `${thread.title}\n${thread.targetFiles.join(' ')}`,
+          targetFiles: thread.targetFiles,
+          maxChars: 2400,
+          maxFiles: 18,
+          includeMcpHint: false,
+        });
+      }
+    }
+
+    const parts = this.buildWorkerPromptParts(
+      thread,
+      thinkingLevel,
+      workerBlueprintBlock,
+      taskContextBlock
+    );
+    return {
+      ...parts,
+      contextPackTokens,
+    };
+  }
+
+  buildWorkerPromptParts(
+    thread: ThreadNode,
+    thinkingLevel: ThinkingLevel = 'medium',
+    workerBlueprintBlock = '',
+    taskContextBlock = ''
+  ): {
+    prompt: string;
+    staticPrefix: string;
+    dynamicSuffix: string;
+    staticPrefixTokens: number;
+    prefixHash: string;
+  } {
     const cliAttachments = this.deps.uploadManager.formatAttachmentsForCli(thread.attachments);
     const thinkingHint =
       thinkingLevel === 'high'
@@ -3508,10 +3934,9 @@ export class Orchestrator implements SupervisorToolHandlers {
           ? '[推理模式: 快速响应] 请直接切入主题并给出精炼准确的结果或最小必要修改。'
           : '';
     const policy = this.deps.repo.getModelRoutingPolicy();
-    const dispatchPreface =
-      thinkingLevel !== 'low' && !thread.executionSpec.includes('[主控管理者派单指示]')
-        ? policy.workerDispatchPreface?.trim() || DEFAULT_WORKER_DISPATCH_PREFACE
-        : '';
+    const dispatchPreface = !thread.executionSpec.includes('[主控管理者派单指示]')
+      ? policy.workerDispatchPreface?.trim() || DEFAULT_WORKER_DISPATCH_PREFACE
+      : '';
     const session = this.deps.repo.getSessionById(thread.sessionId);
     const prerequisitesDisabled = this.sessionPrerequisitesDisabled.get(thread.sessionId) ?? false;
     const prerequisiteSkills =
@@ -3545,20 +3970,58 @@ export class Orchestrator implements SupervisorToolHandlers {
       targetFiles: thread.targetFiles,
     });
     const deliveryHint = buildDeliveryRequirementHint(expectedDeliverables);
-    const parts = [
-      thinkingHint,
-      dispatchPreface,
+
+    // 严格静态前缀（跨任务稳定不变，最大化命中厂商 Prompt Prefix Cache）
+    const staticPrefix = [
+      thinkingLevel !== 'low' ? dispatchPreface : '',
       noExtraDocRule,
-      deliveryHint,
       prerequisiteHint,
+      workerBlueprintBlock,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    // 动态后缀（按单次任务/返工轮次变化）
+    const dynamicSuffix = [
+      thinkingHint,
+      deliveryHint,
       sessionMemory,
+      taskContextBlock,
       `任务标题: ${thread.title}`,
       thread.targetFiles.length > 0 ? `目标文件: ${thread.targetFiles.join(', ')}` : '',
       thread.reworkReason ? `上次返工纠偏要求: ${thread.reworkReason}` : '',
       `执行规范:\n${thread.executionSpec}`,
       cliAttachments,
-    ];
-    return parts.filter(Boolean).join('\n\n');
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const prompt = [staticPrefix, '---', dynamicSuffix].filter(Boolean).join('\n\n');
+    const prefixHash = staticPrefix
+      ? createHash('sha256').update(staticPrefix).digest('hex').slice(0, 16)
+      : '';
+
+    return {
+      prompt,
+      staticPrefix,
+      dynamicSuffix,
+      staticPrefixTokens: staticPrefix ? estimateTokenCount(staticPrefix) : 0,
+      prefixHash,
+    };
+  }
+
+  private buildWorkerPrompt(
+    thread: ThreadNode,
+    thinkingLevel: ThinkingLevel = 'medium',
+    taskContextBlock = '',
+    workerBlueprintBlock = ''
+  ): string {
+    return this.buildWorkerPromptParts(
+      thread,
+      thinkingLevel,
+      workerBlueprintBlock,
+      taskContextBlock
+    ).prompt;
   }
 
   private appendThreadLog(threadId: string, chunk: string): void {
@@ -3636,18 +4099,42 @@ export class Orchestrator implements SupervisorToolHandlers {
     }
   }
 
-  private buildReworkReason(exitCode: number, logs: string): string {
+  private buildReworkReason(
+    exitCode: number,
+    logs: string,
+    workspacePath?: string
+  ): { summary: string; detail: string; savedChars: number } {
     const lower = logs.toLowerCase();
     if (lower.includes('api key') || lower.includes('unauthorized') || lower.includes('login')) {
-      return '目标 CLI 缺少有效的模型 API 认证凭据';
+      const msg = '目标 CLI 缺少有效的模型 API 认证凭据';
+      return { summary: msg, detail: msg, savedChars: 0 };
+    }
+    const compacted = compactBuildOrTestDiagnostics({
+      rawLogs: logs,
+      workspacePath,
+      exitCode,
+      maxChars: 1800,
+    });
+    const savedChars = Math.max(0, compacted.rawChars - compacted.compactChars);
+    if (compacted.errorCount > 0) {
+      return {
+        summary: compacted.summary,
+        detail: compacted.compactText,
+        savedChars,
+      };
     }
     if (lower.includes('enoent') || lower.includes('not found')) {
-      return '目标文件或命令行依赖不存在';
+      return {
+        summary: '目标文件或命令行依赖不存在',
+        detail: compacted.compactText,
+        savedChars,
+      };
     }
-    if (lower.includes('type') && lower.includes('error')) {
-      return '存在 TypeScript 类型校验错误需要修复';
-    }
-    return `子任务进程非正常退出 (exitCode=${exitCode})，需核验输出并重试`;
+    return {
+      summary: compacted.summary || `子任务进程非正常退出 (exitCode=${exitCode})，需核验输出并重试`,
+      detail: compacted.compactText,
+      savedChars,
+    };
   }
 
   private recomputeSessionCompletion(sessionId: string): void {
@@ -4006,7 +4493,6 @@ export class Orchestrator implements SupervisorToolHandlers {
   }): Promise<PlanDraftResult> {
     const supervisor = this.findAgentByIdOrName(params.supervisorId, params.supervisorId);
     const workers = this.selectCandidateWorkers(params.availableAgents, params.supervisorId);
-    const prompt = this.buildSupervisorPlanningPrompt(params, workers);
     const thinkingLevel = params.assessment.level;
 
     // 轻量问答且无附件/历史修订/Skill 约束时直接走快速结构化方案，避免冗余拉起一次主控规划进程
@@ -4018,6 +4504,26 @@ export class Orchestrator implements SupervisorToolHandlers {
     ) {
       return this.buildDeterministicPlanDraft(params, workers);
     }
+
+    let blueprintBlock = '';
+    try {
+      const bp = await this.blueprintService.getOrBuildBlueprint(params.session.workspacePath);
+      blueprintBlock = formatBlueprintPromptBlock(bp, false);
+    } catch {
+      blueprintBlock = '';
+    }
+
+    // 主控 Repo Map 故意不传动态 userGoal query，保持按全局入度稳定排序，最大化触发 Prompt Prefix Cache
+    const repoMap = await this.buildRepoMapContextBlock(params.session.workspacePath, {
+      maxChars: 5200,
+      maxFiles: 36,
+      includeMcpHint: Boolean(this.deps.getSupervisorMcpConfigPath?.()),
+    });
+    const promptParts = this.buildSupervisorPlanningPromptParts(
+      { ...params, projectBlueprint: blueprintBlock, repoMap },
+      workers
+    );
+    const prompt = promptParts.prompt;
 
     // 1. 优先通过最强思考模型所在的第三方 API 服务商生成完整拆解方案
     const useApiPlanner =
@@ -4083,6 +4589,18 @@ export class Orchestrator implements SupervisorToolHandlers {
                 estPlannerPrompt,
                 0
               );
+              this.recordTelemetryMetric({
+                sessionId: params.session.id,
+                agentId: apiAgentId ?? params.supervisorId,
+                agentName: supervisor?.displayName ?? params.supervisorId,
+                modelId: effectivePlannerModelId,
+                phase: 'planning',
+                promptTokens: telemetry.promptTokens ?? estPlannerPrompt,
+                completionTokens: telemetry.completionTokens ?? 0,
+                cachedPromptTokens: telemetry.cachedPromptTokens ?? 0,
+                staticPrefixTokens: promptParts.staticPrefixTokens,
+                prefixHash: promptParts.prefixHash,
+              });
               this.broadcastAgentsUpdated(params.session.id);
             },
           });
@@ -4124,6 +4642,21 @@ export class Orchestrator implements SupervisorToolHandlers {
         }
       );
       if (cliOutput) {
+        this.recordTelemetryMetric({
+          sessionId: params.session.id,
+          agentId: plannerCliAgent.id,
+          agentName: plannerCliAgent.displayName,
+          modelId:
+            cliModelOverride ??
+            plannerCliAgent.quota?.modelId ??
+            plannerCliAgent.modelId ??
+            'default-model',
+          phase: 'planning',
+          promptTokens: estimateTokenCount(prompt),
+          completionTokens: estimateTokenCount(cliOutput),
+          staticPrefixTokens: promptParts.staticPrefixTokens,
+          prefixHash: promptParts.prefixHash,
+        });
         const parsed = this.tryParsePlanJson(cliOutput, workers);
         if (parsed) return parsed;
       }
@@ -4510,7 +5043,7 @@ export class Orchestrator implements SupervisorToolHandlers {
     });
   }
 
-  private buildSupervisorPlanningPrompt(
+  buildSupervisorPlanningPromptParts(
     params: {
       session: { workspacePath: string };
       userGoal: string;
@@ -4518,13 +5051,21 @@ export class Orchestrator implements SupervisorToolHandlers {
       matchedSkill: SkillItem | null;
       prerequisiteSkills: SkillItem[];
       sessionMemory?: string;
+      projectBlueprint?: string;
+      repoMap?: string;
       memories: ProjectMemory[];
       feedbackHistory: string[];
       supervisorRoute?: ModelRouteDecision;
       workerRoutePreview?: ModelRouteDecision;
     },
     workers: AgentInfo[]
-  ): string {
+  ): {
+    prompt: string;
+    staticPrefix: string;
+    dynamicSuffix: string;
+    staticPrefixTokens: number;
+    prefixHash: string;
+  } {
     const cliAtt = this.deps.uploadManager.formatAttachmentsForCli(params.attachments);
     const memoryBlock =
       params.memories.length > 0
@@ -4540,31 +5081,37 @@ export class Orchestrator implements SupervisorToolHandlers {
 
     const feedbackBlock =
       params.feedbackHistory.length > 0
-        ? `\n[用户修改意见历史]\n${params.feedbackHistory.map((f, i) => `${i + 1}. ${f}`).join('\n')}`
+        ? `[用户修改意见历史]\n${params.feedbackHistory.map((f, i) => `${i + 1}. ${f}`).join('\n')}`
         : '';
 
     const supervisorPersona =
       this.deps.repo.getModelRoutingPolicy().supervisorSystemPrompt?.trim() ||
       DEFAULT_SUPERVISOR_SYSTEM_PROMPT;
 
-    const hasLongTermInSessionMemory = Boolean(
-      params.sessionMemory?.includes('[工作区长期记忆')
-    );
-
-    return [
+    // 严格静态前缀（跨多轮请求逐字节不变，最大化触发 Prompt Prefix Cache）
+    const staticPrefix = [
       `[皇冠主控管理者人设]\n${supervisorPersona}`,
       `你正在为工作区 ${params.session.workspacePath} 制定《技术执行与任务拆解方案书》。`,
-      params.supervisorRoute
-        ? `[分层成本调度规范]\n主控当前使用最强思考模型（${params.supervisorRoute.modelId}）。请务必先把系统设计、数据流边界、目标文件清单与完整执行规范拆解清楚，再分派给下游低成本子 Agent（${params.workerRoutePreview ? `${params.workerRoutePreview.agentName} / ${params.workerRoutePreview.modelId}` : '经济/免费模型'}）直接落地代码。`
-        : '',
-      `[用户目标]\n${params.userGoal}`,
-      params.sessionMemory || '',
+      `[分层成本调度规范]\n主控当前使用最强思考模型（${params.supervisorRoute?.modelId || '旗舰模型'}）。请务必先把系统设计、数据流边界、目标文件清单与完整执行规范拆解清楚，再分派给下游低成本子 Agent 直接落地代码。`,
+      params.projectBlueprint || '',
       prerequisiteSkillsSection(params.prerequisiteSkills),
-      matchedSkillSection(params.matchedSkill),
-      !hasLongTermInSessionMemory ? `[项目长期记忆]\n${memoryBlock}` : '',
-      cliAtt,
+      params.repoMap || '',
+      `[项目长期记忆]\n${memoryBlock}`,
       `[可派发成员清单]\n${workerList}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    // 动态后缀（含每轮变化的路由预览、会话记忆、修订意见、当前用户目标与附件）
+    const dynamicSuffix = [
+      params.workerRoutePreview
+        ? `[本轮下游经济模型预览] ${params.workerRoutePreview.agentName} (${params.workerRoutePreview.modelId})`
+        : '',
+      matchedSkillSection(params.matchedSkill),
+      params.sessionMemory || '',
       feedbackBlock,
+      `[用户目标]\n${params.userGoal}`,
+      cliAtt,
       `请严格返回 JSON 对象（不要额外解释）：
 {
   "planMarkdown": "## 技术执行方案书\\n...",
@@ -4580,6 +5127,26 @@ export class Orchestrator implements SupervisorToolHandlers {
     ]
       .filter(Boolean)
       .join('\n\n');
+
+    const prompt = [staticPrefix, '---', dynamicSuffix].filter(Boolean).join('\n\n');
+    const prefixHash = staticPrefix
+      ? createHash('sha256').update(staticPrefix).digest('hex').slice(0, 16)
+      : '';
+
+    return {
+      prompt,
+      staticPrefix,
+      dynamicSuffix,
+      staticPrefixTokens: staticPrefix ? estimateTokenCount(staticPrefix) : 0,
+      prefixHash,
+    };
+  }
+
+  private buildSupervisorPlanningPrompt(
+    params: Parameters<Orchestrator['buildSupervisorPlanningPromptParts']>[0],
+    workers: AgentInfo[]
+  ): string {
+    return this.buildSupervisorPlanningPromptParts(params, workers).prompt;
   }
 
   private tryParsePlanJson(

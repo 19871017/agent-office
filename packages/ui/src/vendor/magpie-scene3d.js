@@ -2685,19 +2685,17 @@
       this._box(fb, darken(theme.metal, 0.45), x + sx, 0.36, z + sz, 0.065, 0.72, 0.065, { metal: 0.6 })
     }
     this._box(fb, darken(theme.metal, 0.45), x, 0.24, z, 1.9, 0.04, 0.04, { metal: 0.6, cast: false })
-    // 优先加载外部 Style A / 自定义 pingPongTable.glb，加载成功后自动隐藏程序化回退球台
-    this._placeGlbFurniture(g, FURN_BASE + "pingPongTable.glb", {
-      x, y: 0, z, targetW: 2.52, targetD: 1.46, targetH: 0.79, fallbackGroup: fb,
-    })
     // idle resting paddles on table (hidden automatically while workers are playing)
     const tablePaddles = new THREE.Group()
+    tablePaddles.position.y = 0.795
     g.add(tablePaddles)
-    for (const [px, pz, col, dir] of [[x - 0.88, z - 0.22, "#dc2626", -1], [x + 0.88, z + 0.22, "#2563eb", 1]]) {
-      this._cyl(tablePaddles, col, px, 0.815, pz, 0.095, 0.022, { cast: false })
-      this._box(tablePaddles, "#7c2d12", px + dir * 0.11, 0.815, pz, 0.12, 0.02, 0.036, { cast: false })
+    for (const [px, pz, col, dir] of [[x - 0.84, z - 0.22, "#dc2626", -1], [x + 0.84, z + 0.22, "#1e3a8a", 1]]) {
+      this._cyl(tablePaddles, "#0f172a", px, 0.011, pz, 0.098, 0.016, { cast: false })
+      this._cyl(tablePaddles, col, px, 0.012, pz, 0.092, 0.020, { cast: false })
+      this._box(tablePaddles, "#a16207", px + dir * 0.11, 0.011, pz, 0.12, 0.020, 0.036, { cast: false })
     }
     // dynamic pingpong ball
-    const ball = this._sphere(g, "#ffffff", x - 0.35, 0.84, z + 0.08, 0.038, {
+    const ball = this._sphere(g, "#ffffff", x - 0.35, 0.795 + 0.038, z + 0.08, 0.038, {
       emissive: "#fef3c7", ei: 0.22, rough: 0.25, cast: false,
     })
     this._pingpongState = {
@@ -2709,6 +2707,71 @@
       active: false,
       clock: 0,
     }
+    // 优先加载外部 Style A / 自定义 pingPongTable.glb，加载成功后压平烘焙球拍并铺设纯净台面覆层
+    this._placeGlbFurniture(g, FURN_BASE + "pingPongTable.glb", {
+      x,
+      y: 0,
+      z,
+      targetW: 2.52,
+      targetD: 1.56,
+      targetH: 0.945,
+      fallbackGroup: fb,
+      onPlaced: (holder, scaledBox) => {
+        // 1. 克隆 GLB 几何体并压平左半台烘焙的红拍凸起（保留 x ∈ [0.0081, 0.0282] 的球网与网夹）
+        holder.traverse((n) => {
+          if (!n.isMesh || !n.geometry) return
+          const geo = n.geometry.clone()
+          n.geometry = geo
+          this._envGeo.add(geo)
+          geo.computeBoundingBox()
+          const bb = geo.boundingBox
+          const pos = geo.attributes && geo.attributes.position
+          if (!bb || !pos) return
+          const minY = bb.min.y
+          const sy = bb.max.y - minY
+          if (sy <= 1e-4) return
+          const capY = minY + 0.805 * sy
+          let modified = false
+          for (let i = 0; i < pos.count; i++) {
+            const vx = pos.getX(i)
+            const vy = pos.getY(i)
+            if ((vx < -0.015 || vx > 0.055) && vy > capY) {
+              pos.setY(i, capY)
+              modified = true
+            }
+          }
+          if (modified) {
+            pos.needsUpdate = true
+            geo.computeVertexNormals()
+            geo.computeBoundingBox()
+            geo.computeBoundingSphere()
+          }
+        })
+        // 2. 铺设纯净比赛蓝台面覆层与清晰白线（彻底遮盖烘焙红拍贴图与 UV 杂线，保留原木桌腿、包边与球网）
+        const glbHeight = scaledBox.max.y - scaledBox.min.y
+        const plateCenterY = scaledBox.min.y + 0.813 * glbHeight
+        const topSurfaceY = plateCenterY + 0.006
+        const topSkin = new THREE.Group()
+        g.add(topSkin)
+        this._box(topSkin, "#24658c", x, plateCenterY, z, 2.44, 0.012, 1.25, {
+          rough: 0.36, metal: 0.05, cast: false, receive: true,
+        })
+        const lineY = topSurfaceY + 0.002
+        this._box(topSkin, "#f8fafc", x, lineY, z - 0.59, 2.38, 0.004, 0.022, { cast: false, receive: true })
+        this._box(topSkin, "#f8fafc", x, lineY, z + 0.59, 2.38, 0.004, 0.022, { cast: false, receive: true })
+        this._box(topSkin, "#f8fafc", x - 1.18, lineY, z, 0.022, 0.004, 1.20, { cast: false, receive: true })
+        this._box(topSkin, "#f8fafc", x + 1.18, lineY, z, 0.022, 0.004, 1.20, { cast: false, receive: true })
+        this._box(topSkin, "#f8fafc", x, lineY, z, 2.38, 0.004, 0.018, { cast: false, receive: true })
+        // 3. 同步静止球拍与乒乓球到真实台面高度 topSurfaceY
+        tablePaddles.position.y = topSurfaceY
+        if (this._pingpongState) {
+          this._pingpongState.tableY = topSurfaceY
+          if (!this._pingpongState.active && this._pingpongState.ball) {
+            this._pingpongState.ball.position.y = topSurfaceY + 0.038
+          }
+        }
+      },
+    })
   }
 
   AgentOfficeScene3D.prototype._propBuilders.bookshelf = function (env, theme) {

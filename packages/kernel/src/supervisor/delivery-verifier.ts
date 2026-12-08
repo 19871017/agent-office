@@ -62,14 +62,26 @@ function extractUserIntentText(input: {
         trimmed.startsWith('[关联历史记录原文召回') ||
         trimmed.startsWith('[跨会话关联历史召回') ||
         trimmed.startsWith('[历史全量归档查档能力]') ||
+        trimmed.startsWith('[代码库结构骨架图') ||
+        trimmed.startsWith('[精准代码查档能力]') ||
+        trimmed.startsWith('[项目架构蓝图') ||
+        trimmed.startsWith('[任务精准上下文包') ||
+        trimmed.startsWith('[并行防冲突禁改边界]') ||
+        trimmed.startsWith('[压缩错误诊断') ||
         trimmed.startsWith('[会话前情提要') ||
         trimmed.startsWith('[工作区长期记忆') ||
         trimmed.startsWith('[前置工程纪律:') ||
         trimmed.startsWith('[前置技能') ||
+        trimmed.startsWith('[皇冠主控管理者人设]') ||
+        trimmed.startsWith('[分层成本调度规范]') ||
+        trimmed.startsWith('[项目长期记忆]') ||
+        trimmed.startsWith('[可派发成员清单]') ||
+        trimmed.startsWith('[本轮下游经济模型预览]') ||
         trimmed.startsWith('[交付落地验收要求]') ||
         trimmed.startsWith('[主控管理者派单指示]') ||
         trimmed.startsWith('[全局方案确认单]') ||
-        trimmed.startsWith('[工作区文件与附件]')
+        trimmed.startsWith('[工作区文件与附件]') ||
+        trimmed.startsWith('请严格返回 JSON 对象')
       ) {
         skippingBlock = true;
         continue;
@@ -80,14 +92,17 @@ function extractUserIntentText(input: {
           trimmed.startsWith('用户需求:') ||
           trimmed.startsWith('执行规范:') ||
           trimmed.startsWith('目标:') ||
-          trimmed.startsWith('## '))
+          trimmed.startsWith('[用户目标]'))
       ) {
         skippingBlock = false;
+        if (trimmed.startsWith('[用户目标]')) continue;
       }
       if (skippingBlock) continue;
       if (
         trimmed.startsWith('重要：不要把本次回答') ||
-        trimmed.startsWith('[推理模式:')
+        trimmed.startsWith('你正在为工作区 ') ||
+        trimmed.startsWith('[推理模式:') ||
+        trimmed === '---'
       ) {
         continue;
       }

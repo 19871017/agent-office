@@ -141,6 +141,25 @@ export function resolveAdaptiveApiModel(
   return { modelId: baseModelId, switched: false };
 }
 
+function extractCachedPromptTokens(usage: unknown, providerMetadata: unknown): number {
+  const u = usage as Record<string, unknown> | undefined;
+  const meta = providerMetadata as Record<string, Record<string, unknown>> | undefined;
+  const details = u?.promptTokensDetails as Record<string, unknown> | undefined;
+  const candidates = [
+    u?.cachedPromptTokens,
+    details?.cachedTokens,
+    meta?.anthropic?.cacheReadInputTokens,
+    meta?.openai?.cachedPromptTokens,
+    meta?.google?.cachedContentTokenCount,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      return Math.round(val);
+    }
+  }
+  return 0;
+}
+
 /**
  * 仅对已验证原生支持扩展思考/推理强度的模型生成 providerOptions，避免非兼容代理接口报 400
  */
@@ -416,6 +435,7 @@ export class ProviderRouter {
       promptTokens?: number;
       completionTokens?: number;
       totalTokens?: number;
+      cachedPromptTokens?: number;
       responseHeaders?: Record<string, string>;
     }) => void;
     abortSignal?: AbortSignal;
@@ -498,18 +518,20 @@ export class ProviderRouter {
             const telemetryRace = Promise.allSettled([
               Promise.resolve(result.usage),
               Promise.resolve((result as unknown as { response?: unknown }).response),
+              Promise.resolve((result as unknown as { providerMetadata?: unknown }).providerMetadata),
             ]);
             const timeoutRace = new Promise<null>((resolve) =>
               setTimeout(() => resolve(null), 1500)
             );
             const settled = await Promise.race([telemetryRace, timeoutRace]);
             if (Array.isArray(settled)) {
-              const [usageRes, responseRes] = settled;
+              const [usageRes, responseRes, metaRes] = settled;
               const usage = usageRes.status === 'fulfilled' ? usageRes.value : undefined;
               const resp =
                 responseRes.status === 'fulfilled'
                   ? (responseRes.value as { headers?: unknown } | undefined)
                   : undefined;
+              const providerMetadata = metaRes?.status === 'fulfilled' ? metaRes.value : undefined;
               const estPrompt = estimateTokenCount(`${params.systemPrompt}\n${fullTextPrompt}`);
               const estComp = estimateTokenCount(fullOutput);
               const promptTokens =
@@ -524,10 +546,12 @@ export class ProviderRouter {
                 typeof usage?.totalTokens === 'number' && usage.totalTokens > 0
                   ? usage.totalTokens
                   : promptTokens + completionTokens;
+              const cachedPromptTokens = extractCachedPromptTokens(usage, providerMetadata);
               params.onTelemetry({
                 promptTokens,
                 completionTokens,
                 totalTokens,
+                ...(cachedPromptTokens > 0 ? { cachedPromptTokens } : {}),
                 responseHeaders: normalizeHeaders(resp?.headers),
               });
             } else {
@@ -608,10 +632,15 @@ export class ProviderRouter {
           typeof result.usage?.totalTokens === 'number' && result.usage.totalTokens > 0
             ? result.usage.totalTokens
             : promptTokens + completionTokens;
+        const cachedPromptTokens = extractCachedPromptTokens(
+          result.usage,
+          (result as unknown as { providerMetadata?: unknown }).providerMetadata
+        );
         params.onTelemetry({
           promptTokens,
           completionTokens,
           totalTokens,
+          ...(cachedPromptTokens > 0 ? { cachedPromptTokens } : {}),
           responseHeaders: normalizeHeaders(resp?.headers),
         });
       } catch {

@@ -10,7 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { DispatchTranscriptItem } from '@agent-office/shared';
-import { apiClient } from '../api/client';
+import { apiClient, type TokenEfficiencySummaryDto } from '../api/client';
 import { useOfficeStore } from '../store/useOfficeStore';
 import { formatTimeHms } from '../utils/format';
 import { RouteStageBadge } from './ThinkingLevelBadge';
@@ -31,6 +31,7 @@ export const DispatchLogsTab: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [efficiency, setEfficiency] = useState<TokenEfficiencySummaryDto | null>(null);
   const hasAutoExpandedRef = useRef(false);
 
   const loadLogs = useCallback(async () => {
@@ -38,9 +39,13 @@ export const DispatchLogsTab: React.FC = () => {
     try {
       const targetSessionId =
         scopeFilter === 'session' && activeSession?.id ? activeSession.id : undefined;
-      const res = await apiClient.listDispatchTranscripts(50, targetSessionId);
+      const [res, effRes] = await Promise.all([
+        apiClient.listDispatchTranscripts(50, targetSessionId),
+        apiClient.getTokenEfficiency(targetSessionId).catch(() => null),
+      ]);
       const nextLogs = res.logs ?? [];
       setLogs(nextLogs);
+      if (effRes) setEfficiency(effRes);
 
       if (nextLogs.length === 0) {
         setExpandedLogId(null);
@@ -148,6 +153,58 @@ export const DispatchLogsTab: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* Token 效率与省流归因看板 */}
+      {efficiency && (
+        <div
+          data-testid="token-efficiency-strip"
+          className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+        >
+          <div className="p-2 rounded-lg bg-ao-canvas border border-ao-hairline">
+            <div className="text-[10.5px] text-ao-muted">总消耗 ({efficiency.totalCalls} 次)</div>
+            <div className="text-[13px] font-semibold font-mono-tabular text-ao-primary mt-0.5">
+              {efficiency.totalTokens.toLocaleString()} tok
+            </div>
+            <div className="text-[10px] text-ao-muted mt-0.5 truncate">
+              规划 {efficiency.planningTokens.toLocaleString()} · 执行 {efficiency.workerTokens.toLocaleString()}
+            </div>
+          </div>
+
+          <div className="p-2 rounded-lg bg-ao-canvas border border-ao-hairline">
+            <div className="text-[10.5px] text-ao-muted">静态前缀 & 缓存复用</div>
+            <div className="text-[13px] font-semibold font-mono-tabular text-emerald-500 mt-0.5">
+              {Math.round(efficiency.cacheablePrefixRatio * 100)}% 前缀
+            </div>
+            <div className="text-[10px] text-ao-muted mt-0.5 truncate">
+              命中 {efficiency.cachedPromptTokens.toLocaleString()} tok · 复用 {efficiency.prefixRepeatHits} 次
+            </div>
+          </div>
+
+          <div className="p-2 rounded-lg bg-ao-canvas border border-ao-hairline">
+            <div className="text-[10.5px] text-ao-muted">精准 Context Pack 均值</div>
+            <div className="text-[13px] font-semibold font-mono-tabular text-sky-500 mt-0.5">
+              {efficiency.avgContextPackTokens.toLocaleString()} tok
+            </div>
+            <div className="text-[10px] text-ao-muted mt-0.5 truncate">
+              仅注入目标骨架 + 1-Hop 契约
+            </div>
+          </div>
+
+          <div className="p-2 rounded-lg bg-ao-canvas border border-ao-hairline">
+            <div className="text-[10.5px] text-ao-muted">返工占比 & 诊断省流</div>
+            <div
+              className={`text-[13px] font-semibold font-mono-tabular mt-0.5 ${
+                efficiency.reworkWasteRatio > 0.25 ? 'text-amber-500' : 'text-ao-primary'
+              }`}
+            >
+              {Math.round(efficiency.reworkWasteRatio * 100)}% 返工
+            </div>
+            <div className="text-[10px] text-ao-muted mt-0.5 truncate">
+              日志压缩省 {efficiency.totalSavedDiagChars.toLocaleString()} 字符
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 筛选与搜索栏 */}
       <div className="flex flex-wrap items-center gap-2">

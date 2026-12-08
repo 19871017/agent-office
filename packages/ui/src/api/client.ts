@@ -39,6 +39,31 @@ import type {
 } from '@agent-office/shared';
 import type { WorktreeFileNode } from '../utils/codeWorktree';
 
+export interface TokenEfficiencySummaryDto {
+  sessionId?: string;
+  totalCalls: number;
+  totalTokens: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedPromptTokens: number;
+  staticPrefixTokens: number;
+  cacheablePrefixRatio: number;
+  prefixRepeatHits: number;
+  planningTokens: number;
+  workerTokens: number;
+  reworkWasteTokens: number;
+  reworkWasteRatio: number;
+  avgContextPackTokens: number;
+  totalSavedDiagChars: number;
+  byPhase: Array<{
+    phase: 'planning' | 'worker' | 'rework';
+    calls: number;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  }>;
+}
+
 /** 统一 REST 请求封装：处理 JSON 解析与服务端错误抛出 */
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
@@ -455,5 +480,11 @@ export const apiClient = {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
+  },
+
+  /** 获取 Token 效率与省流归因汇总 */
+  getTokenEfficiency(sessionId?: string): Promise<TokenEfficiencySummaryDto> {
+    const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
+    return requestJson<TokenEfficiencySummaryDto>(`/api/telemetry/token-efficiency${query}`);
   },
 };

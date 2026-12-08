@@ -4,6 +4,29 @@
 
 ---
 
+## [0.4.0] - 2026-12-08
+
+### 高效代码库理解与精准查档（里程碑 1）
+- **版本化 SQLite 增量迁移底座（`database.ts`）**：建立基于 `PRAGMA user_version` 与 `schema_migrations` 的事务型增量迁移机制（`v1` → `v4`），无损兼容历史库升级。
+- **增量 AST 代码骨架索引器（`repo-indexer.ts` / `repository.ts`）**：新增 `repo_files`、`repo_symbols`、`repo_edges` 与 `repo_symbols_fts`（`trigram` 全文索引）；基于 TypeScript Compiler AST 按 `mtime_ms` + `sha256` 增量抽取 TS/TSX/JS/JSX（含原型挂接）及 Python/Go/Rust/Java 符号签名与跨文件依赖边，压缩生成带精准行号与入度排序的 `Repo Map`。
+- **MCP 精准查代码工具与 HTTP 接口（`mcp-server.ts` / `orchestrator.ts` / `server.ts`）**：注册 `get_repo_map`、`find_symbol`、`read_symbol_body`、`find_references`，并开放 `GET /api/repo/status`、`POST /api/repo/index`、`GET /api/repo/map`、`GET /api/repo/symbols/search`、`GET /api/repo/symbol/body`、`GET /api/repo/references`。
+
+### 0-Token 项目蓝图、精准 Context Pack 与错误诊断压缩（里程碑 2）
+- **持久化项目架构蓝图（`project-blueprint.ts` / `get_project_blueprint`）**：纯本地零 Token 提取技术栈、包管理器、标准 `build/typecheck/test/dev` 命令、模块入口分布与已置顶工程红线（带指纹缓存，`project_blueprints`），主控规划与 Worker 均自动按需注入；新增 `GET /api/repo/blueprint`。
+- **任务精准上下文包（`context-pack.ts`）**：自动汇集目标文件精确符号骨架、1-Hop 上游依赖导出契约、1-Hop 下游调用方影响面，以及同批次活跃兄弟线程的 **`[并行防冲突禁改边界]`** 并持久化至 `context_packs`；新增 `POST /api/repo/context-pack` 与 `GET /api/sessions/:id/context-packs`。
+- **构建/测试错误日志压缩器（`diagnostic-compactor.ts`）**：清洗 ANSI 与打包噪音、按 `file:line:code:message` 去重并附带出错行前后 ±4 行源码上下文，显著削减返工纠偏 Token（实测压缩率 93%+），同时严格拦截 `.env`/私钥路径读取。
+
+### Prompt 前缀缓存对齐、Worktree 依赖共享与归因看板（里程碑 3）
+- **Prompt 前缀缓存对齐与缓存命中提取（`orchestrator.ts` / `provider-router.ts`）**：重构主控规划与 Worker Prompt 结构，将完全稳定的静态前缀（人设/规范/蓝图/纪律/稳定全局 Repo Map）严格置于 `---` 分隔线之前、动态内容置后，并从 Anthropic / OpenAI / DeepSeek / Gemini 提取 `cachedPromptTokens`。
+- **Worktree 依赖共享与 `.agentoffice.json` 支持（`worktree-manager.ts`）**：自动探测软链共享 `node_modules`、`packages/*/node_modules`、`apps/*/node_modules`、`.venv`、`.turbo`、`.next/cache`（支持 `.agentoffice.json` 配置 `sharedDirs` 与 `setupCommands`），写入 `$GIT_COMMON_DIR/info/exclude` 并在 `collectDiff`/`finalizeAndCleanup`/`cleanupWorktree` 全程隔离清理，杜绝软链入库或误删源目录。
+- **全链路 Token 效率归因看板（`repository.ts` / `server.ts` / `DispatchLogsTab.tsx`）**：新增 `task_token_telemetry` 表与 `GET /api/telemetry/token-efficiency`，在派单日志页顶部上线「Token 效率与省流归因」4 格指标条（总消耗拆解、静态前缀可缓存占比与复用命中、Context Pack 均值、返工浪费占比与诊断压缩省流）。
+
+### 3D 办公室与稳定性精修
+- **3D 乒乓球桌精修（`magpie-scene3d.js`）**：压平 `pingPongTable.glb` 左半台烘焙红拍凸起并覆设纯净比赛蓝台面与标准白线，校准台面高度 `0.7743m`，消除多余第 3 把球拍与浮空现象。
+- **反向审计 Bug 修复（`delivery-verifier.ts` / `orchestrator.ts` / `repo-indexer.ts`）**：修复 `stripSystemSections` 遇到 `## ` 提前退出跳过导致 Repo Map/Checkpoint 误触发 `file` 交付核验的隐藏 Bug；补齐 `threadSavedDiagChars` 与 `lastIndexedAtByWorkspace` 生命周期清理。
+
+---
+
 ## [0.3.0] - 2026-12-07
 
 ### 反重力级四层长记忆与上下文压缩引擎

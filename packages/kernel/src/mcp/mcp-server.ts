@@ -60,6 +60,41 @@ export interface ReadHistoryMessageToolInput {
   neighborRadius?: number;
 }
 
+export interface GetRepoMapToolInput {
+  workspacePath?: string;
+  focusDir?: string;
+  query?: string;
+  maxChars?: number;
+}
+
+export interface FindSymbolToolInput {
+  query: string;
+  workspacePath?: string;
+  kind?: string;
+  filePrefix?: string;
+  limit?: number;
+}
+
+export interface ReadSymbolBodyToolInput {
+  filePath: string;
+  symbolName?: string;
+  startLine?: number;
+  endLine?: number;
+  contextLines?: number;
+  workspacePath?: string;
+}
+
+export interface FindReferencesToolInput {
+  symbolName: string;
+  workspacePath?: string;
+  limit?: number;
+}
+
+export interface GetProjectBlueprintToolInput {
+  workspacePath?: string;
+  force?: boolean;
+}
+
 /**
  * 统一工具调度器契约：同时供本地 MCP Server 与内核 Orchestrator 复用
  */
@@ -97,6 +132,79 @@ export interface SupervisorToolHandlers {
       isTarget: boolean;
     }>;
   }>;
+  getRepoMap?: (input: GetRepoMapToolInput) => Promise<{
+    workspacePath: string;
+    map: string;
+    shownFiles: number;
+    stats: {
+      fileCount: number;
+      symbolCount: number;
+      edgeCount: number;
+      lastIndexedAt: number | null;
+    };
+  }>;
+  findSymbol?: (input: FindSymbolToolInput) => Promise<{
+    workspacePath: string;
+    total: number;
+    symbols: Array<{
+      name: string;
+      qualifiedName: string;
+      kind: string;
+      relPath: string;
+      startLine: number;
+      endLine: number;
+      exported: boolean;
+      signature: string;
+      docSummary: string;
+    }>;
+  }>;
+  readSymbolBody?: (input: ReadSymbolBodyToolInput) => Promise<{
+    found: boolean;
+    workspacePath: string;
+    relPath: string;
+    symbolName?: string;
+    startLine: number;
+    endLine: number;
+    totalLines: number;
+    truncated: boolean;
+    content: string;
+    error?: string;
+  }>;
+  findReferences?: (input: FindReferencesToolInput) => Promise<{
+    workspacePath: string;
+    symbolName: string;
+    definitions: Array<{
+      name: string;
+      qualifiedName: string;
+      kind: string;
+      relPath: string;
+      startLine: number;
+      endLine: number;
+      signature: string;
+    }>;
+    importEdges: Array<{
+      sourceRelPath: string;
+      targetSpecifier: string;
+      resolvedRelPath: string | null;
+      importedNames: string[];
+    }>;
+    references: Array<{
+      relPath: string;
+      line: number;
+      snippet: string;
+      matchType: string;
+    }>;
+  }>;
+  getProjectBlueprint?: (input: GetProjectBlueprintToolInput) => Promise<{
+    workspacePath: string;
+    techStack: string[];
+    packageManager: string;
+    scripts: Record<string, string>;
+    moduleMap: Array<{ name: string; fileCount: number; entries: string[] }>;
+    conventions: string[];
+    blueprintMarkdown: string;
+    updatedAt: number;
+  }>;
 }
 
 const ProposedTaskSchema = z.object({
@@ -118,7 +226,7 @@ export class AgentOfficeMcpServer {
   constructor(private readonly handlers: SupervisorToolHandlers) {
     this.mcp = new McpServer({
       name: 'agent-office-supervisor',
-      version: '0.3.0',
+      version: '0.4.0',
     });
     this.registerCoreTools();
   }
@@ -336,6 +444,156 @@ export class AgentOfficeMcpServer {
         const res = await this.handlers.readHistoryMessage({
           messageId: args.message_id,
           neighborRadius: args.neighbor_radius,
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        };
+      }
+    );
+
+    this.mcp.registerTool(
+      'get_repo_map',
+      {
+        description:
+          '获取工作区增量 AST 代码骨架图（文件路径、核心函数/类/接口签名与精准行号），用于以极低 Token 快速把握项目全貌而不必整文件读取。',
+        inputSchema: {
+          workspace_path: z.string().optional().describe('可选工作区目录，默认当前活跃会话工作区'),
+          focus_dir: z.string().optional().describe('聚焦相对子目录，例如 packages/kernel/src/supervisor'),
+          query: z.string().optional().describe('按相关性加权的关键词或任务描述'),
+          max_chars: z.number().int().min(800).max(20000).optional().default(6000).describe('最大返回字符数'),
+        },
+      },
+      async (args) => {
+        if (!this.handlers.getRepoMap) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ error: '代码骨架索引器未挂载' }) }],
+          };
+        }
+        const res = await this.handlers.getRepoMap({
+          workspacePath: args.workspace_path,
+          focusDir: args.focus_dir,
+          query: args.query,
+          maxChars: args.max_chars,
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        };
+      }
+    );
+
+    this.mcp.registerTool(
+      'find_symbol',
+      {
+        description:
+          '按符号名称、类方法（如 Orchestrator.buildWorkerPrompt）或关键词检索定义所在文件路径、精确起止行号与签名。',
+        inputSchema: {
+          query: z.string().describe('符号名称或检索关键词'),
+          workspace_path: z.string().optional().describe('可选工作区目录'),
+          kind: z.string().optional().describe('可选符号类型过滤，如 function / class / method / interface / type'),
+          file_prefix: z.string().optional().describe('可选相对路径前缀过滤，如 packages/kernel/'),
+          limit: z.number().int().min(1).max(50).optional().default(15).describe('最多返回条数'),
+        },
+      },
+      async (args) => {
+        if (!this.handlers.findSymbol) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ error: '符号检索引擎未挂载' }) }],
+          };
+        }
+        const res = await this.handlers.findSymbol({
+          query: args.query,
+          workspacePath: args.workspace_path,
+          kind: args.kind,
+          filePrefix: args.file_prefix,
+          limit: args.limit,
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        };
+      }
+    );
+
+    this.mcp.registerTool(
+      'read_symbol_body',
+      {
+        description:
+          '精准读取指定文件中目标函数/类/接口本身或起止行号范围内的带行号源码切片（避免读取整文件浪费 Token）。',
+        inputSchema: {
+          file_path: z.string().describe('相对工作区的文件路径'),
+          symbol_name: z.string().optional().describe('目标符号名称（如 buildWorkerPrompt 或 Orchestrator.buildWorkerPrompt）'),
+          start_line: z.number().int().min(1).optional().describe('若不按符号名定位，可指定起始行号（1-based）'),
+          end_line: z.number().int().min(1).optional().describe('可选结束行号'),
+          context_lines: z.number().int().min(0).max(30).optional().default(2).describe('上下附带上下文行数，默认 2'),
+          workspace_path: z.string().optional().describe('可选工作区目录'),
+        },
+      },
+      async (args) => {
+        if (!this.handlers.readSymbolBody) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ error: '源码切片读取器未挂载' }) }],
+          };
+        }
+        const res = await this.handlers.readSymbolBody({
+          filePath: args.file_path,
+          symbolName: args.symbol_name,
+          startLine: args.start_line,
+          endLine: args.end_line,
+          contextLines: args.context_lines,
+          workspacePath: args.workspace_path,
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        };
+      }
+    );
+
+    this.mcp.registerTool(
+      'find_references',
+      {
+        description:
+          '查找某个符号在工作区中的全部定义位置、模块 import 依赖边及各处引用行号与代码片段。',
+        inputSchema: {
+          symbol_name: z.string().describe('精确符号名，例如 initDatabase 或 buildWorkerPrompt'),
+          workspace_path: z.string().optional().describe('可选工作区目录'),
+          limit: z.number().int().min(1).max(80).optional().default(30).describe('最多返回引用条数'),
+        },
+      },
+      async (args) => {
+        if (!this.handlers.findReferences) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ error: '引用分析器未挂载' }) }],
+          };
+        }
+        const res = await this.handlers.findReferences({
+          symbolName: args.symbol_name,
+          workspacePath: args.workspace_path,
+          limit: args.limit,
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        };
+      }
+    );
+
+    this.mcp.registerTool(
+      'get_project_blueprint',
+      {
+        description:
+          '获取工作区持久化项目架构蓝图（技术栈、包管理器、标准 build/typecheck/test/dev 脚本、模块目录入口及已置顶工程避坑规范）。',
+        inputSchema: {
+          workspace_path: z.string().optional().describe('可选工作区目录，默认当前活跃会话工作区'),
+          force: z.boolean().optional().default(false).describe('是否强制刷新重构蓝图'),
+        },
+      },
+      async (args) => {
+        if (!this.handlers.getProjectBlueprint) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ error: '项目蓝图服务未挂载' }) }],
+          };
+        }
+        const res = await this.handlers.getProjectBlueprint({
+          workspacePath: args.workspace_path,
+          force: args.force,
         });
         return {
           content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],

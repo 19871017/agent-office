@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
+import { getDatabaseSchemaVersion } from './database.js';
 import {
   DEFAULT_MODEL_ROUTING_POLICY,
   DEFAULT_OFFICE3D_DIY_CONFIG,
@@ -35,6 +36,135 @@ import {
   type UpsertMemoryRequest,
   type UpsertProviderRequest,
 } from '@agent-office/shared';
+
+export interface RepoFileRecord {
+  id: string;
+  workspacePath: string;
+  relPath: string;
+  language: string;
+  sizeBytes: number;
+  lineCount: number;
+  mtimeMs: number;
+  contentHash: string;
+  importsCount: number;
+  exportsCount: number;
+  summary: string;
+  indexedAt: number;
+}
+
+export interface RepoSymbolRecord {
+  id: string;
+  workspacePath: string;
+  relPath: string;
+  name: string;
+  qualifiedName: string;
+  kind: string;
+  signature: string;
+  startLine: number;
+  endLine: number;
+  exported: boolean;
+  docSummary: string;
+}
+
+export interface RepoEdgeRecord {
+  id: string;
+  workspacePath: string;
+  sourceRelPath: string;
+  targetSpecifier: string;
+  resolvedRelPath: string | null;
+  importedNames: string[];
+  kind: string;
+}
+
+export interface RepoIndexStats {
+  workspacePath: string;
+  fileCount: number;
+  symbolCount: number;
+  edgeCount: number;
+  lastIndexedAt: number | null;
+}
+
+export interface ProjectBlueprintModuleInfo {
+  name: string;
+  fileCount: number;
+  entries: string[];
+}
+
+export interface ProjectBlueprintRecord {
+  workspacePath: string;
+  techStack: string[];
+  packageManager: string;
+  scripts: Record<string, string>;
+  moduleMap: ProjectBlueprintModuleInfo[];
+  conventions: string[];
+  blueprintMarkdown: string;
+  sourceFingerprint: string;
+  updatedAt: number;
+}
+
+export interface ContextPackRecord {
+  id: string;
+  sessionId: string;
+  threadId: string | null;
+  workspacePath: string;
+  taskTitle: string;
+  targetFiles: string[];
+  forbiddenFiles: string[];
+  dependencyFiles: string[];
+  packText: string;
+  estimatedTokens: number;
+  createdAt: number;
+}
+
+export type TokenTelemetryPhase = 'planning' | 'worker' | 'rework';
+
+export interface TaskTokenTelemetryRecord {
+  id: string;
+  sessionId: string;
+  threadId: string | null;
+  agentId: string;
+  agentName: string;
+  modelId: string;
+  phase: TokenTelemetryPhase;
+  attempt: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedPromptTokens: number;
+  staticPrefixTokens: number;
+  contextPackTokens: number;
+  reworkWasteTokens: number;
+  savedDiagChars: number;
+  prefixHash: string;
+  createdAt: number;
+}
+
+export interface TokenEfficiencyPhaseBreakdown {
+  phase: TokenTelemetryPhase;
+  calls: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
+export interface TokenEfficiencySummary {
+  sessionId?: string;
+  totalCalls: number;
+  totalTokens: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedPromptTokens: number;
+  staticPrefixTokens: number;
+  cacheablePrefixRatio: number;
+  prefixRepeatHits: number;
+  planningTokens: number;
+  workerTokens: number;
+  reworkWasteTokens: number;
+  reworkWasteRatio: number;
+  avgContextPackTokens: number;
+  totalSavedDiagChars: number;
+  byPhase: TokenEfficiencyPhaseBreakdown[];
+  recent: TaskTokenTelemetryRecord[];
+}
 
 function normalizeMemoryCategory(raw: unknown): ProjectMemoryCategory {
   if (raw === 'preference' || raw === 'architecture' || raw === 'pitfall' || raw === 'experience') {
@@ -1599,5 +1729,832 @@ export class KernelRepository {
       .run(KernelRepository.OFFICE3D_DIY_CONFIG_KEY, JSON.stringify(next), now);
 
     return next;
+  }
+
+  // ============================================================================
+  // Repo Code Index (AST 骨架索引、符号搜索与引用边查询)
+  // ============================================================================
+
+  getSchemaVersion(): number {
+    return getDatabaseSchemaVersion(this.db);
+  }
+
+  private mapRepoFileRow(row: DbRow): RepoFileRecord {
+    return {
+      id: asString(row.id),
+      workspacePath: asString(row.workspace_path),
+      relPath: asString(row.rel_path),
+      language: asString(row.language),
+      sizeBytes: asNumber(row.size_bytes),
+      lineCount: asNumber(row.line_count),
+      mtimeMs: asNumber(row.mtime_ms),
+      contentHash: asString(row.content_hash),
+      importsCount: asNumber(row.imports_count),
+      exportsCount: asNumber(row.exports_count),
+      summary: asString(row.summary),
+      indexedAt: asNumber(row.indexed_at),
+    };
+  }
+
+  private mapRepoSymbolRow(row: DbRow): RepoSymbolRecord {
+    return {
+      id: asString(row.id),
+      workspacePath: asString(row.workspace_path),
+      relPath: asString(row.rel_path),
+      name: asString(row.name),
+      qualifiedName: asString(row.qualified_name),
+      kind: asString(row.kind),
+      signature: asString(row.signature),
+      startLine: asNumber(row.start_line),
+      endLine: asNumber(row.end_line),
+      exported: asNumber(row.exported, 0) !== 0,
+      docSummary: asString(row.doc_summary),
+    };
+  }
+
+  private mapRepoEdgeRow(row: DbRow): RepoEdgeRecord {
+    return {
+      id: asString(row.id),
+      workspacePath: asString(row.workspace_path),
+      sourceRelPath: asString(row.source_rel_path),
+      targetSpecifier: asString(row.target_specifier),
+      resolvedRelPath: asOptionalString(row.resolved_rel_path) ?? null,
+      importedNames: safeParseJson<string[]>(row.imported_names_json, []),
+      kind: asString(row.kind, 'import'),
+    };
+  }
+
+  listRepoFiles(workspacePath: string): RepoFileRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM repo_files WHERE workspace_path = ? ORDER BY rel_path ASC')
+      .all(workspacePath) as DbRow[];
+    return rows.map((row) => this.mapRepoFileRow(row));
+  }
+
+  replaceRepoFileIndex(
+    file: RepoFileRecord,
+    symbols: RepoSymbolRecord[],
+    edges: RepoEdgeRecord[]
+  ): void {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      // 删除旧文件记录会经由外键 ON DELETE CASCADE 自动清理 repo_symbols、repo_edges 及 repo_symbols_fts
+      this.db
+        .prepare('DELETE FROM repo_files WHERE workspace_path = ? AND rel_path = ?')
+        .run(file.workspacePath, file.relPath);
+
+      this.db
+        .prepare(
+          `
+          INSERT INTO repo_files (
+            id, workspace_path, rel_path, language, size_bytes, line_count,
+            mtime_ms, content_hash, imports_count, exports_count, summary, indexed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `
+        )
+        .run(
+          file.id,
+          file.workspacePath,
+          file.relPath,
+          file.language,
+          file.sizeBytes,
+          file.lineCount,
+          file.mtimeMs,
+          file.contentHash,
+          file.importsCount,
+          file.exportsCount,
+          file.summary,
+          file.indexedAt
+        );
+
+      const insertSymbol = this.db.prepare(`
+        INSERT INTO repo_symbols (
+          id, workspace_path, rel_path, name, qualified_name, kind,
+          signature, start_line, end_line, exported, doc_summary
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const sym of symbols) {
+        insertSymbol.run(
+          sym.id,
+          sym.workspacePath,
+          sym.relPath,
+          sym.name,
+          sym.qualifiedName,
+          sym.kind,
+          sym.signature,
+          sym.startLine,
+          sym.endLine,
+          sym.exported ? 1 : 0,
+          sym.docSummary
+        );
+      }
+
+      const insertEdge = this.db.prepare(`
+        INSERT INTO repo_edges (
+          id, workspace_path, source_rel_path, target_specifier,
+          resolved_rel_path, imported_names_json, kind
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const edge of edges) {
+        insertEdge.run(
+          edge.id,
+          edge.workspacePath,
+          edge.sourceRelPath,
+          edge.targetSpecifier,
+          edge.resolvedRelPath,
+          JSON.stringify(edge.importedNames ?? []),
+          edge.kind
+        );
+      }
+
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  }
+
+  touchRepoFileMtime(
+    workspacePath: string,
+    relPath: string,
+    mtimeMs: number,
+    indexedAt: number
+  ): void {
+    this.db
+      .prepare(
+        `
+        UPDATE repo_files
+        SET mtime_ms = ?, indexed_at = ?
+        WHERE workspace_path = ? AND rel_path = ?
+      `
+      )
+      .run(mtimeMs, indexedAt, workspacePath, relPath);
+  }
+
+  deleteStaleRepoFiles(workspacePath: string, keepRelPaths: Set<string>): number {
+    const existing = this.db
+      .prepare('SELECT rel_path FROM repo_files WHERE workspace_path = ?')
+      .all(workspacePath) as DbRow[];
+    const stalePaths = existing
+      .map((row) => asString(row.rel_path))
+      .filter((relPath) => relPath && !keepRelPaths.has(relPath));
+    if (stalePaths.length === 0) return 0;
+
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const delStmt = this.db.prepare(
+        'DELETE FROM repo_files WHERE workspace_path = ? AND rel_path = ?'
+      );
+      for (const relPath of stalePaths) {
+        delStmt.run(workspacePath, relPath);
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+    return stalePaths.length;
+  }
+
+  listRepoEdgesByWorkspace(workspacePath: string): RepoEdgeRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM repo_edges WHERE workspace_path = ?')
+      .all(workspacePath) as DbRow[];
+    return rows.map((row) => this.mapRepoEdgeRow(row));
+  }
+
+  updateRepoEdgesResolvedPaths(
+    workspacePath: string,
+    updates: Array<{ id: string; resolvedRelPath: string | null }>
+  ): void {
+    if (updates.length === 0) return;
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const stmt = this.db.prepare(
+        'UPDATE repo_edges SET resolved_rel_path = ? WHERE workspace_path = ? AND id = ?'
+      );
+      for (const u of updates) {
+        stmt.run(u.resolvedRelPath, workspacePath, u.id);
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  }
+
+  getRepoFileInDegrees(workspacePath: string): Map<string, number> {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT resolved_rel_path AS rel_path, COUNT(DISTINCT source_rel_path) AS in_degree
+        FROM repo_edges
+        WHERE workspace_path = ? AND resolved_rel_path IS NOT NULL
+        GROUP BY resolved_rel_path
+      `
+      )
+      .all(workspacePath) as DbRow[];
+    const map = new Map<string, number>();
+    for (const row of rows) {
+      const rel = asString(row.rel_path);
+      if (rel) {
+        map.set(rel, asNumber(row.in_degree, 0));
+      }
+    }
+    return map;
+  }
+
+  listRepoSymbolsByFiles(workspacePath: string, relPaths: string[]): RepoSymbolRecord[] {
+    if (relPaths.length === 0) return [];
+    const results: RepoSymbolRecord[] = [];
+    const chunkSize = 200;
+    for (let i = 0; i < relPaths.length; i += chunkSize) {
+      const chunk = relPaths.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(
+          `
+          SELECT * FROM repo_symbols
+          WHERE workspace_path = ? AND rel_path IN (${placeholders})
+          ORDER BY rel_path ASC, start_line ASC
+        `
+        )
+        .all(workspacePath, ...chunk) as DbRow[];
+      for (const row of rows) {
+        results.push(this.mapRepoSymbolRow(row));
+      }
+    }
+    return results;
+  }
+
+  searchRepoSymbols(
+    workspacePath: string,
+    opts: { query: string; kind?: string; filePrefix?: string; limit?: number }
+  ): RepoSymbolRecord[] {
+    const rawQuery = (opts.query || '').trim();
+    if (!rawQuery) return [];
+    const limit = Math.max(1, Math.min(50, Math.floor(opts.limit ?? 20)));
+    const lowerQuery = rawQuery.toLowerCase();
+    const tokens = Array.from(
+      new Set(
+        lowerQuery
+          .split(/[\s./:()<>[\],;]+/)
+          .map((t) => t.trim())
+          .filter(Boolean)
+      )
+    );
+    if (tokens.length === 0) tokens.push(lowerQuery);
+
+    const candidateMap = new Map<string, RepoSymbolRecord>();
+    const addCandidate = (sym: RepoSymbolRecord) => {
+      if (opts.kind && sym.kind.toLowerCase() !== opts.kind.toLowerCase()) return;
+      if (opts.filePrefix && !sym.relPath.startsWith(opts.filePrefix)) return;
+      candidateMap.set(sym.id, sym);
+    };
+
+    // 1. 长度 >= 3 时优先使用 FTS5 trigram 倒排索引
+    const ftsTokens = tokens.filter((t) => t.length >= 3).slice(0, 6);
+    if (ftsTokens.length > 0) {
+      try {
+        const ftsExpr = ftsTokens
+          .map((t) => `"${t.replace(/"/g, '""')}"`)
+          .join(' OR ');
+        const ftsRows = this.db
+          .prepare(
+            `
+            SELECT s.*
+            FROM repo_symbols_fts f
+            JOIN repo_symbols s ON s.id = f.symbol_id
+            WHERE f.repo_symbols_fts MATCH ? AND s.workspace_path = ?
+            LIMIT 200
+          `
+          )
+          .all(ftsExpr, workspacePath) as DbRow[];
+        for (const row of ftsRows) {
+          addCandidate(this.mapRepoSymbolRow(row));
+        }
+      } catch {
+        // FTS5 不可用或特殊语法失败时回退到 SQL LIKE
+      }
+    }
+
+    // 2. SQL LIKE 兜底（覆盖 1~2 字符短查询及精确字段匹配）
+    const primaryLike = `%${lowerQuery}%`;
+    const whereParts: string[] = [
+      'workspace_path = ?',
+      '(lower(name) LIKE ? OR lower(qualified_name) LIKE ? OR lower(signature) LIKE ? OR lower(rel_path) LIKE ?)',
+    ];
+    const bindParams: Array<string | number> = [
+      workspacePath,
+      primaryLike,
+      primaryLike,
+      primaryLike,
+      primaryLike,
+    ];
+    if (opts.kind) {
+      whereParts.push('lower(kind) = ?');
+      bindParams.push(opts.kind.toLowerCase());
+    }
+    if (opts.filePrefix) {
+      whereParts.push('rel_path LIKE ?');
+      bindParams.push(`${opts.filePrefix}%`);
+    }
+    const likeRows = this.db
+      .prepare(
+        `
+        SELECT * FROM repo_symbols
+        WHERE ${whereParts.join(' AND ')}
+        LIMIT 200
+      `
+      )
+      .all(...bindParams) as DbRow[];
+    for (const row of likeRows) {
+      addCandidate(this.mapRepoSymbolRow(row));
+    }
+
+    if (candidateMap.size === 0) return [];
+    const inDegrees = this.getRepoFileInDegrees(workspacePath);
+
+    const scored = Array.from(candidateMap.values()).map((sym) => {
+      const nameLower = sym.name.toLowerCase();
+      const qualLower = sym.qualifiedName.toLowerCase();
+      const sigLower = sym.signature.toLowerCase();
+      const pathLower = sym.relPath.toLowerCase();
+      let score = 0;
+
+      if (nameLower === lowerQuery) score += 100;
+      else if (qualLower === lowerQuery) score += 90;
+      else if (nameLower.startsWith(lowerQuery)) score += 65;
+      else if (qualLower.endsWith(`.${lowerQuery}`)) score += 60;
+      else if (nameLower.includes(lowerQuery)) score += 45;
+      else if (qualLower.includes(lowerQuery)) score += 35;
+      else if (sigLower.includes(lowerQuery)) score += 20;
+      else if (pathLower.includes(lowerQuery)) score += 10;
+
+      for (const tok of tokens) {
+        if (nameLower.includes(tok)) score += 8;
+        if (qualLower.includes(tok)) score += 5;
+        if (pathLower.includes(tok)) score += 3;
+      }
+
+      if (sym.exported) score += 12;
+      score += Math.min(15, (inDegrees.get(sym.relPath) ?? 0) * 2);
+      return { sym, score };
+    });
+
+    scored.sort(
+      (a, b) =>
+        b.score - a.score ||
+        a.sym.relPath.localeCompare(b.sym.relPath) ||
+        a.sym.startLine - b.sym.startLine
+    );
+    return scored.slice(0, limit).map((item) => item.sym);
+  }
+
+  findRepoSymbolInFile(
+    workspacePath: string,
+    relPath: string,
+    symbolName: string
+  ): RepoSymbolRecord | null {
+    const target = symbolName.trim();
+    if (!target) return null;
+
+    const exactQualified = this.db
+      .prepare(
+        `
+        SELECT * FROM repo_symbols
+        WHERE workspace_path = ? AND rel_path = ? AND qualified_name = ?
+        ORDER BY start_line ASC
+        LIMIT 1
+      `
+      )
+      .get(workspacePath, relPath, target) as DbRow | undefined;
+    if (exactQualified) return this.mapRepoSymbolRow(exactQualified);
+
+    const exactName = this.db
+      .prepare(
+        `
+        SELECT * FROM repo_symbols
+        WHERE workspace_path = ? AND rel_path = ? AND lower(name) = ?
+        ORDER BY exported DESC, start_line ASC
+        LIMIT 1
+      `
+      )
+      .get(workspacePath, relPath, target.toLowerCase()) as DbRow | undefined;
+    if (exactName) return this.mapRepoSymbolRow(exactName);
+
+    const suffixMatch = this.db
+      .prepare(
+        `
+        SELECT * FROM repo_symbols
+        WHERE workspace_path = ? AND rel_path = ? AND lower(qualified_name) LIKE ?
+        ORDER BY exported DESC, start_line ASC
+        LIMIT 1
+      `
+      )
+      .get(workspacePath, relPath, `%.${target.toLowerCase()}`) as DbRow | undefined;
+    return suffixMatch ? this.mapRepoSymbolRow(suffixMatch) : null;
+  }
+
+  findRepoEdgesForReferences(
+    workspacePath: string,
+    targetFiles: string[],
+    symbolName: string
+  ): RepoEdgeRecord[] {
+    const cleanSymbol = symbolName.trim();
+    const edgeMap = new Map<string, RepoEdgeRecord>();
+
+    if (targetFiles.length > 0) {
+      const chunkSize = 100;
+      for (let i = 0; i < targetFiles.length; i += chunkSize) {
+        const chunk = targetFiles.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const rows = this.db
+          .prepare(
+            `
+            SELECT * FROM repo_edges
+            WHERE workspace_path = ? AND resolved_rel_path IN (${placeholders})
+          `
+          )
+          .all(workspacePath, ...chunk) as DbRow[];
+        for (const row of rows) {
+          const edge = this.mapRepoEdgeRow(row);
+          edgeMap.set(edge.id, edge);
+        }
+      }
+    }
+
+    if (cleanSymbol) {
+      const rows = this.db
+        .prepare(
+          `
+          SELECT * FROM repo_edges
+          WHERE workspace_path = ? AND imported_names_json LIKE ?
+          LIMIT 200
+        `
+        )
+        .all(workspacePath, `%${cleanSymbol}%`) as DbRow[];
+      for (const row of rows) {
+        const edge = this.mapRepoEdgeRow(row);
+        if (
+          edge.importedNames.includes(cleanSymbol) ||
+          edge.importedNames.includes('*')
+        ) {
+          edgeMap.set(edge.id, edge);
+        }
+      }
+    }
+
+    return Array.from(edgeMap.values());
+  }
+
+  getRepoIndexStats(workspacePath: string): RepoIndexStats {
+    const fileRow = this.db
+      .prepare(
+        `
+        SELECT COUNT(*) AS file_count, MAX(indexed_at) AS last_indexed_at
+        FROM repo_files
+        WHERE workspace_path = ?
+      `
+      )
+      .get(workspacePath) as DbRow | undefined;
+
+    const symRow = this.db
+      .prepare('SELECT COUNT(*) AS symbol_count FROM repo_symbols WHERE workspace_path = ?')
+      .get(workspacePath) as DbRow | undefined;
+
+    const edgeRow = this.db
+      .prepare('SELECT COUNT(*) AS edge_count FROM repo_edges WHERE workspace_path = ?')
+      .get(workspacePath) as DbRow | undefined;
+
+    const lastRaw = fileRow?.last_indexed_at;
+    return {
+      workspacePath,
+      fileCount: asNumber(fileRow?.file_count, 0),
+      symbolCount: asNumber(symRow?.symbol_count, 0),
+      edgeCount: asNumber(edgeRow?.edge_count, 0),
+      lastIndexedAt:
+        typeof lastRaw === 'number' || typeof lastRaw === 'bigint' ? Number(lastRaw) : null,
+    };
+  }
+
+  private queryRepoEdgesByColumn(
+    workspacePath: string,
+    column: 'source_rel_path' | 'resolved_rel_path',
+    relPaths: string[]
+  ): RepoEdgeRecord[] {
+    if (relPaths.length === 0) return [];
+    const results: RepoEdgeRecord[] = [];
+    const chunkSize = 150;
+    for (let i = 0; i < relPaths.length; i += chunkSize) {
+      const chunk = relPaths.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(
+          `
+          SELECT * FROM repo_edges
+          WHERE workspace_path = ? AND ${column} IN (${placeholders})
+        `
+        )
+        .all(workspacePath, ...chunk) as DbRow[];
+      for (const row of rows) {
+        results.push(this.mapRepoEdgeRow(row));
+      }
+    }
+    return results;
+  }
+
+  listRepoEdgesFromFiles(workspacePath: string, sourceRelPaths: string[]): RepoEdgeRecord[] {
+    return this.queryRepoEdgesByColumn(workspacePath, 'source_rel_path', sourceRelPaths);
+  }
+
+  listRepoEdgesToFiles(workspacePath: string, targetRelPaths: string[]): RepoEdgeRecord[] {
+    return this.queryRepoEdgesByColumn(workspacePath, 'resolved_rel_path', targetRelPaths);
+  }
+
+  // ============================================================================
+  // Project Blueprints & Context Packs (v3)
+  // ============================================================================
+
+  private mapProjectBlueprintRow(row: DbRow): ProjectBlueprintRecord {
+    return {
+      workspacePath: asString(row.workspace_path),
+      techStack: safeParseJson<string[]>(row.tech_stack_json, []),
+      packageManager: asString(row.package_manager),
+      scripts: safeParseJson<Record<string, string>>(row.scripts_json, {}),
+      moduleMap: safeParseJson<ProjectBlueprintModuleInfo[]>(row.module_map_json, []),
+      conventions: safeParseJson<string[]>(row.conventions_json, []),
+      blueprintMarkdown: asString(row.blueprint_markdown),
+      sourceFingerprint: asString(row.source_fingerprint),
+      updatedAt: asNumber(row.updated_at),
+    };
+  }
+
+  getProjectBlueprint(workspacePath: string): ProjectBlueprintRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM project_blueprints WHERE workspace_path = ?')
+      .get(workspacePath) as DbRow | undefined;
+    return row ? this.mapProjectBlueprintRow(row) : null;
+  }
+
+  upsertProjectBlueprint(record: ProjectBlueprintRecord): ProjectBlueprintRecord {
+    this.db
+      .prepare(
+        `
+        INSERT OR REPLACE INTO project_blueprints (
+          workspace_path, tech_stack_json, package_manager, scripts_json,
+          module_map_json, conventions_json, blueprint_markdown,
+          source_fingerprint, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `
+      )
+      .run(
+        record.workspacePath,
+        JSON.stringify(record.techStack ?? []),
+        record.packageManager ?? '',
+        JSON.stringify(record.scripts ?? {}),
+        JSON.stringify(record.moduleMap ?? []),
+        JSON.stringify(record.conventions ?? []),
+        record.blueprintMarkdown,
+        record.sourceFingerprint ?? '',
+        record.updatedAt
+      );
+    return record;
+  }
+
+  private mapContextPackRow(row: DbRow): ContextPackRecord {
+    return {
+      id: asString(row.id),
+      sessionId: asString(row.session_id),
+      threadId: asOptionalString(row.thread_id) ?? null,
+      workspacePath: asString(row.workspace_path),
+      taskTitle: asString(row.task_title),
+      targetFiles: safeParseJson<string[]>(row.target_files_json, []),
+      forbiddenFiles: safeParseJson<string[]>(row.forbidden_files_json, []),
+      dependencyFiles: safeParseJson<string[]>(row.dependency_files_json, []),
+      packText: asString(row.pack_text),
+      estimatedTokens: asNumber(row.estimated_tokens, 0),
+      createdAt: asNumber(row.created_at),
+    };
+  }
+
+  saveContextPack(pack: ContextPackRecord): ContextPackRecord {
+    this.db
+      .prepare(
+        `
+        INSERT OR REPLACE INTO context_packs (
+          id, session_id, thread_id, workspace_path, task_title,
+          target_files_json, forbidden_files_json, dependency_files_json,
+          pack_text, estimated_tokens, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `
+      )
+      .run(
+        pack.id,
+        pack.sessionId,
+        pack.threadId,
+        pack.workspacePath,
+        pack.taskTitle,
+        JSON.stringify(pack.targetFiles ?? []),
+        JSON.stringify(pack.forbiddenFiles ?? []),
+        JSON.stringify(pack.dependencyFiles ?? []),
+        pack.packText,
+        pack.estimatedTokens,
+        pack.createdAt
+      );
+    return pack;
+  }
+
+  getLatestContextPackForThread(threadId: string): ContextPackRecord | null {
+    const row = this.db
+      .prepare(
+        'SELECT * FROM context_packs WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1'
+      )
+      .get(threadId) as DbRow | undefined;
+    return row ? this.mapContextPackRow(row) : null;
+  }
+
+  listContextPacksBySession(sessionId: string, limit = 20): ContextPackRecord[] {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM context_packs WHERE session_id = ? ORDER BY created_at DESC LIMIT ?'
+      )
+      .all(sessionId, safeLimit) as DbRow[];
+    return rows.map((row) => this.mapContextPackRow(row));
+  }
+
+  // ============================================================================
+  // Task Token Efficiency Telemetry (v4)
+  // ============================================================================
+
+  private mapTokenTelemetryRow(row: DbRow): TaskTokenTelemetryRecord {
+    const rawPhase = asString(row.phase, 'worker');
+    const phase: TokenTelemetryPhase =
+      rawPhase === 'planning' || rawPhase === 'rework' ? rawPhase : 'worker';
+    return {
+      id: asString(row.id),
+      sessionId: asString(row.session_id),
+      threadId: asOptionalString(row.thread_id) ?? null,
+      agentId: asString(row.agent_id),
+      agentName: asString(row.agent_name),
+      modelId: asString(row.model_id),
+      phase,
+      attempt: asNumber(row.attempt, 1),
+      promptTokens: asNumber(row.prompt_tokens, 0),
+      completionTokens: asNumber(row.completion_tokens, 0),
+      cachedPromptTokens: asNumber(row.cached_prompt_tokens, 0),
+      staticPrefixTokens: asNumber(row.static_prefix_tokens, 0),
+      contextPackTokens: asNumber(row.context_pack_tokens, 0),
+      reworkWasteTokens: asNumber(row.rework_waste_tokens, 0),
+      savedDiagChars: asNumber(row.saved_diag_chars, 0),
+      prefixHash: asString(row.prefix_hash),
+      createdAt: asNumber(row.created_at),
+    };
+  }
+
+  recordTaskTokenTelemetry(item: TaskTokenTelemetryRecord): void {
+    this.db
+      .prepare(
+        `
+        INSERT OR REPLACE INTO task_token_telemetry (
+          id, session_id, thread_id, agent_id, agent_name, model_id,
+          phase, attempt, prompt_tokens, completion_tokens,
+          cached_prompt_tokens, static_prefix_tokens, context_pack_tokens,
+          rework_waste_tokens, saved_diag_chars, prefix_hash, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `
+      )
+      .run(
+        item.id,
+        item.sessionId,
+        item.threadId,
+        item.agentId,
+        item.agentName,
+        item.modelId,
+        item.phase,
+        item.attempt,
+        Math.max(0, Math.round(item.promptTokens)),
+        Math.max(0, Math.round(item.completionTokens)),
+        Math.max(0, Math.round(item.cachedPromptTokens)),
+        Math.max(0, Math.round(item.staticPrefixTokens)),
+        Math.max(0, Math.round(item.contextPackTokens)),
+        Math.max(0, Math.round(item.reworkWasteTokens)),
+        Math.max(0, Math.round(item.savedDiagChars)),
+        item.prefixHash ?? '',
+        item.createdAt
+      );
+
+    // 保留最近 500 条遥测记录，避免无限膨胀
+    this.db
+      .prepare(
+        `
+        DELETE FROM task_token_telemetry
+        WHERE id NOT IN (
+          SELECT id FROM task_token_telemetry ORDER BY created_at DESC LIMIT 500
+        )
+      `
+      )
+      .run();
+  }
+
+  getTokenEfficiencySummary(sessionId?: string): TokenEfficiencySummary {
+    const trimmedSessionId = sessionId?.trim() || undefined;
+    const rows = trimmedSessionId
+      ? (this.db
+          .prepare(
+            'SELECT * FROM task_token_telemetry WHERE session_id = ? ORDER BY created_at DESC LIMIT 500'
+          )
+          .all(trimmedSessionId) as DbRow[])
+      : (this.db
+          .prepare('SELECT * FROM task_token_telemetry ORDER BY created_at DESC LIMIT 500')
+          .all() as DbRow[]);
+
+    const records = rows.map((r) => this.mapTokenTelemetryRow(r));
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let cachedPromptTokens = 0;
+    let staticPrefixTokens = 0;
+    let reworkWasteTokens = 0;
+    let totalSavedDiagChars = 0;
+    let contextPackTokenSum = 0;
+    let contextPackCalls = 0;
+
+    const phaseMap = new Map<TokenTelemetryPhase, TokenEfficiencyPhaseBreakdown>([
+      ['planning', { phase: 'planning', calls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 }],
+      ['worker', { phase: 'worker', calls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 }],
+      ['rework', { phase: 'rework', calls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 }],
+    ]);
+
+    const seenPrefixCounts = new Map<string, number>();
+    for (const r of records) {
+      promptTokens += r.promptTokens;
+      completionTokens += r.completionTokens;
+      cachedPromptTokens += r.cachedPromptTokens;
+      staticPrefixTokens += r.staticPrefixTokens;
+      reworkWasteTokens += r.reworkWasteTokens;
+      totalSavedDiagChars += r.savedDiagChars;
+      if (r.contextPackTokens > 0) {
+        contextPackTokenSum += r.contextPackTokens;
+        contextPackCalls += 1;
+      }
+      if (r.prefixHash) {
+        seenPrefixCounts.set(r.prefixHash, (seenPrefixCounts.get(r.prefixHash) ?? 0) + 1);
+      }
+
+      const bucket = phaseMap.get(r.phase)!;
+      bucket.calls += 1;
+      bucket.promptTokens += r.promptTokens;
+      bucket.completionTokens += r.completionTokens;
+      bucket.totalTokens += r.promptTokens + r.completionTokens;
+    }
+
+    let prefixRepeatHits = 0;
+    for (const count of seenPrefixCounts.values()) {
+      if (count > 1) prefixRepeatHits += count - 1;
+    }
+
+    const totalTokens = promptTokens + completionTokens;
+    const cacheablePrefixRatio =
+      promptTokens > 0
+        ? Math.min(1, Number((staticPrefixTokens / promptTokens).toFixed(4)))
+        : 0;
+    const reworkWasteRatio =
+      totalTokens > 0
+        ? Math.min(1, Number((reworkWasteTokens / totalTokens).toFixed(4)))
+        : 0;
+
+    return {
+      ...(trimmedSessionId ? { sessionId: trimmedSessionId } : {}),
+      totalCalls: records.length,
+      totalTokens,
+      promptTokens,
+      completionTokens,
+      cachedPromptTokens,
+      staticPrefixTokens,
+      cacheablePrefixRatio,
+      prefixRepeatHits,
+      planningTokens: phaseMap.get('planning')!.totalTokens,
+      workerTokens: phaseMap.get('worker')!.totalTokens,
+      reworkWasteTokens,
+      reworkWasteRatio,
+      avgContextPackTokens:
+        contextPackCalls > 0 ? Math.round(contextPackTokenSum / contextPackCalls) : 0,
+      totalSavedDiagChars,
+      byPhase: Array.from(phaseMap.values()),
+      recent: records.slice(0, 15),
+    };
   }
 }

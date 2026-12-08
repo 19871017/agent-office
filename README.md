@@ -1,4 +1,4 @@
-# AgentOffice (`v0.3.0`)
+# AgentOffice (`v0.4.0`)
 
 多 CLI 智能体本地研发指挥室（Multi-Agent Local Engineering Cockpit）——将本机安装的 **Claude Code**、**Codex CLI**、**OpenCode**、**Antigravity CLI (`agy`)**、**Grok CLI (`grok`)**、**Aider** 等 AI 编程工具收编到统一作战平台中，在主控的完整架构拆解下并行协作、隔离验收并实时追踪模型用量与交付落地状态。
 
@@ -25,6 +25,8 @@
    - **按需浮窗工作台**：点击弹出可拖拽、可缩放浮窗，随时切换 **2D 动态编排拓扑**（仅高亮当前活跃子 Agent）、**3D 沙盘办公室**（配备高精 PBR 家具、工位独立昼夜吊灯、动态 Mac/Win 曲面电脑屏、全景昼夜窗景、DIY 装扮抽屉与自由行为模拟小人）、**完整办公花名册** 与 **分屏协同视图**。
 6. **长对话失忆与上下文膨胀**
    - **四层长记忆与上下文压缩引擎**：基于 SQLite FTS5 全文倒排索引支持同工作区跨会话混合召回；按当前模型真实 `context_window` 动态扩容近期原文记忆预算；采用 5 段结构化 Checkpoint 压缩历史并清洗模板/CLI 噪音；同时提供 MCP 主动查档工具（`search_conversation_history` / `read_history_message`）、`/compact` 斜杠命令与历史抽屉一键「压缩检查点」。
+7. **多 Agent 重复摸仓与代码开发 Token 消耗过大**
+   - **高效代码库理解与省 Token 引擎**：增量 AST 代码骨架索引（`Repo Map`）与 `get_repo_map` / `find_symbol` / `read_symbol_body` / `find_references` MCP 精准切片工具避免整文件暴力读入；0-Token 项目架构蓝图 + 含 1-Hop 接口契约及并行禁改边界的精准 `Context Pack` 让子 Agent 零探索直接编码；构建/测试错误日志压缩器自动附带源码行上下文大幅压缩返工体积；叠加 Prompt 静态前缀缓存对齐、Worktree 软链共享依赖（支持 `.agentoffice.json`）与全链路 Token 效率归因看板。
 
 ---
 

@@ -16,7 +16,27 @@ export interface WorktreeContext {
   executionPath: string;
   /** 隔离分支名（仅 Git Worktree 模式） */
   branchName?: string;
+  /** 本次在 worktree 中建立的共享依赖软链相对路径清单（清理/合入前自动移除） */
+  sharedLinks?: string[];
+  /** .agentoffice.json setupCommands 执行附注 */
+  setupNotes?: string[];
 }
+
+export interface AgentOfficeProjectConfig {
+  worktree?: {
+    sharedDirs?: string[];
+    setupCommands?: string[];
+  };
+}
+
+const DEFAULT_SHARED_PATTERNS = [
+  'node_modules',
+  'packages/*/node_modules',
+  'apps/*/node_modules',
+  '.venv',
+  '.turbo',
+  '.next/cache',
+];
 
 interface ExecResult {
   ok: boolean;
@@ -40,6 +60,64 @@ async function runGit(cwd: string, args: string[]): Promise<ExecResult> {
       stderr: error.stderr ?? error.message ?? '',
     };
   }
+}
+
+function readAgentOfficeConfig(workspacePath: string): AgentOfficeProjectConfig {
+  const cfgPath = path.join(workspacePath, '.agentoffice.json');
+  try {
+    if (!fs.existsSync(cfgPath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as AgentOfficeProjectConfig;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function expandSharedDirCandidates(workspacePath: string, customDirs?: string[]): string[] {
+  const resolvedRoot = path.resolve(workspacePath);
+  const candidates = new Set<string>();
+
+  const tryAddSafeRel = (relPath: string) => {
+    const clean = relPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!clean || clean === '.' || clean === '.git' || clean.startsWith('.git/')) return;
+    if (path.isAbsolute(clean) || clean.split('/').includes('..')) return;
+    const abs = path.resolve(resolvedRoot, clean);
+    if (abs !== resolvedRoot && !abs.startsWith(`${resolvedRoot}${path.sep}`)) return;
+    try {
+      const stat = fs.statSync(abs);
+      if (stat.isDirectory()) candidates.add(clean);
+    } catch {
+      // ignore missing path
+    }
+  };
+
+  for (const pattern of DEFAULT_SHARED_PATTERNS) {
+    if (!pattern.includes('*')) {
+      tryAddSafeRel(pattern);
+      continue;
+    }
+    const [parentDir, wildcardPart, ...restParts] = pattern.split('/');
+    if (wildcardPart !== '*') continue;
+    const parentAbs = path.join(resolvedRoot, parentDir);
+    if (!fs.existsSync(parentAbs)) continue;
+    try {
+      const subDirs = fs.readdirSync(parentAbs, { withFileTypes: true });
+      for (const entry of subDirs) {
+        if (!entry.isDirectory()) continue;
+        tryAddSafeRel([parentDir, entry.name, ...restParts].join('/'));
+      }
+    } catch {
+      // ignore read dir errors
+    }
+  }
+
+  for (const raw of customDirs ?? []) {
+    if (typeof raw === 'string') {
+      tryAddSafeRel(raw);
+    }
+  }
+
+  return Array.from(candidates);
 }
 
 /**
@@ -113,11 +191,23 @@ export class WorktreeManager {
     ]);
 
     if (added.ok && fs.existsSync(worktreeDir)) {
+      const config = readAgentOfficeConfig(workspacePath);
+      const sharedLinks = await this.linkSharedDirs(
+        workspacePath,
+        worktreeDir,
+        config.worktree?.sharedDirs
+      );
+      const setupNotes = await this.runSetupCommands(
+        worktreeDir,
+        config.worktree?.setupCommands
+      );
       return {
         isGitWorktree: true,
         workspacePath,
         executionPath: worktreeDir,
         branchName,
+        ...(sharedLinks.length > 0 ? { sharedLinks } : {}),
+        ...(setupNotes.length > 0 ? { setupNotes } : {}),
       };
     }
 
@@ -127,6 +217,104 @@ export class WorktreeManager {
       workspacePath,
       executionPath: workspacePath,
     };
+  }
+
+  private async linkSharedDirs(
+    workspacePath: string,
+    worktreeDir: string,
+    customSharedDirs?: string[]
+  ): Promise<string[]> {
+    const relDirs = expandSharedDirCandidates(workspacePath, customSharedDirs);
+    if (relDirs.length === 0) return [];
+
+    const linked: string[] = [];
+    for (const rel of relDirs) {
+      const srcAbs = path.resolve(workspacePath, rel);
+      const dstAbs = path.resolve(worktreeDir, rel);
+      if (!dstAbs.startsWith(`${path.resolve(worktreeDir)}${path.sep}`)) continue;
+      // 若 worktree 中已存在受 Git 跟踪的文件或目录，绝不覆盖
+      if (fs.existsSync(dstAbs)) continue;
+
+      try {
+        fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+        fs.symlinkSync(srcAbs, dstAbs, 'dir');
+        linked.push(rel);
+      } catch {
+        // 忽略权限或系统不支持符号链接的情况
+      }
+    }
+
+    if (linked.length > 0) {
+      await this.appendToGitInfoExclude(worktreeDir, linked);
+    }
+    return linked;
+  }
+
+  private async appendToGitInfoExclude(worktreeDir: string, relPaths: string[]): Promise<void> {
+    const res = await runGit(worktreeDir, ['rev-parse', '--git-path', 'info/exclude']);
+    if (!res.ok || !res.stdout.trim()) return;
+    const excludePath = path.resolve(worktreeDir, res.stdout.trim());
+    try {
+      fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+      const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
+      const existingLines = new Set(existing.split(/\r?\n/).map((l) => l.trim()));
+      const additions: string[] = [];
+      for (const rel of relPaths) {
+        const anchored = `/${rel}`;
+        if (!existingLines.has(anchored) && !existingLines.has(rel)) {
+          additions.push(anchored);
+        }
+      }
+      if (additions.length > 0) {
+        const prefix = existing && !existing.endsWith('\n') ? '\n' : '';
+        fs.appendFileSync(excludePath, `${prefix}${additions.join('\n')}\n`, 'utf8');
+      }
+    } catch {
+      // 忽略 exclude 写入异常
+    }
+  }
+
+  private async runSetupCommands(
+    worktreeDir: string,
+    commands?: string[]
+  ): Promise<string[]> {
+    if (!Array.isArray(commands) || commands.length === 0) return [];
+    const notes: string[] = [];
+    const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
+    for (const rawCmd of commands.slice(0, 3)) {
+      const cmd = typeof rawCmd === 'string' ? rawCmd.trim() : '';
+      if (!cmd) continue;
+      try {
+        const args = process.platform === 'win32' ? ['/c', cmd] : ['-c', cmd];
+        await execFileAsync(shell, args, {
+          cwd: worktreeDir,
+          timeout: 30_000,
+          maxBuffer: 1024 * 1024,
+        });
+        notes.push(`setup OK: ${cmd.slice(0, 60)}`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        notes.push(`setup failed (${cmd.slice(0, 40)}): ${msg.slice(0, 100)}`);
+      }
+    }
+    return notes;
+  }
+
+  private async unlinkSharedDirs(ctx: WorktreeContext): Promise<void> {
+    if (!ctx.sharedLinks || ctx.sharedLinks.length === 0) return;
+    const resolvedExec = path.resolve(ctx.executionPath);
+    for (const rel of ctx.sharedLinks) {
+      const target = path.resolve(resolvedExec, rel);
+      if (!target.startsWith(`${resolvedExec}${path.sep}`)) continue;
+      try {
+        const lstat = fs.lstatSync(target);
+        if (lstat.isSymbolicLink()) {
+          await fs.promises.unlink(target);
+        }
+      } catch {
+        // 已不存在或已清理时忽略
+      }
+    }
   }
 
   /**
@@ -141,7 +329,12 @@ export class WorktreeManager {
       return [];
     }
 
-    // 标记新产生的未跟踪文件，使其进入 git diff 统计范围
+    // 标记新产生的未跟踪文件，使其进入 git diff 统计范围（严格跳过共享软链）
+    const sharedSet = new Set(ctx.sharedLinks ?? []);
+    const isSharedPath = (rel: string) =>
+      sharedSet.has(rel) ||
+      Array.from(sharedSet).some((link) => rel.startsWith(`${link}/`));
+
     const untrackedRes = await runGit(targetDir, [
       'ls-files',
       '--others',
@@ -151,7 +344,7 @@ export class WorktreeManager {
       ? untrackedRes.stdout
           .split(/\r?\n/)
           .map((s) => s.trim())
-          .filter(Boolean)
+          .filter((s) => Boolean(s) && !isSharedPath(s))
       : [];
 
     for (const file of untrackedFiles) {
@@ -187,6 +380,7 @@ export class WorktreeManager {
       const addCount = parts[0] === '-' ? 0 : Number.parseInt(parts[0], 10) || 0;
       const delCount = parts[1] === '-' ? 0 : Number.parseInt(parts[1], 10) || 0;
       const filePath = parts.slice(2).join('\t');
+      if (isSharedPath(filePath)) continue;
 
       const fileDiffRes = await runGit(targetDir, [
         'diff',
@@ -220,6 +414,9 @@ export class WorktreeManager {
     let note: string | undefined;
 
     try {
+      // 提交前先行移除共享软链，确保绝不误把软链打进 git commit
+      await this.unlinkSharedDirs(ctx);
+
       // 检查 worktree 内是否有未提交变更或新增 commit
       const statusRes = await runGit(ctx.executionPath, ['status', '--porcelain']);
       const hasWorkingChanges = statusRes.ok && statusRes.stdout.trim().length > 0;
@@ -278,6 +475,7 @@ export class WorktreeManager {
    */
   async cleanupWorktree(ctx: WorktreeContext): Promise<void> {
     if (!ctx.isGitWorktree) return;
+    await this.unlinkSharedDirs(ctx);
     await runGit(ctx.workspacePath, ['worktree', 'remove', '--force', ctx.executionPath]);
     if (fs.existsSync(ctx.executionPath)) {
       await fs.promises.rm(ctx.executionPath, { recursive: true, force: true }).catch(() => {});

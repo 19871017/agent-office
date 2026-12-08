@@ -484,6 +484,17 @@ export async function startKernelServer(options?: {
     return c.json(detail);
   });
 
+  app.get('/api/sessions/:id/context-packs', (c) => {
+    const sessionId = c.req.param('id');
+    if (!repo.getSessionById(sessionId)) {
+      return errorJson(c, 404, '会话不存在', 'SESSION_NOT_FOUND');
+    }
+    const limitParam = Number(c.req.query('limit') ?? 20);
+    const limit = Number.isFinite(limitParam) ? Math.min(100, Math.max(1, limitParam)) : 20;
+    const packs = orchestrator.listSessionContextPacks(sessionId, limit);
+    return c.json({ total: packs.length, packs });
+  });
+
   app.post('/api/sessions/:id/uploads', async (c) => {
     const sessionId = c.req.param('id');
     if (!repo.getSessionById(sessionId)) {
@@ -848,6 +859,11 @@ export async function startKernelServer(options?: {
     return c.json({ ok: true, deleted });
   });
 
+  app.get('/api/telemetry/token-efficiency', (c) => {
+    const sessionId = c.req.query('sessionId')?.trim() || undefined;
+    return c.json(orchestrator.getTokenEfficiencySummary(sessionId));
+  });
+
   app.get('/api/office3d/diy-config', (c) => {
     return c.json({ config: repo.getOffice3DDiyConfig() });
   });
@@ -1030,6 +1046,176 @@ export async function startKernelServer(options?: {
       nodes,
       changedFiles,
     });
+  });
+
+  // ==========================================================================
+  // AST 代码骨架索引与精准查档 (Repo Map / Symbol / References)
+  // ==========================================================================
+
+  const resolveRepoTargetWorkspace = (sessionId?: string, explicitWorkspace?: string): string => {
+    if (explicitWorkspace?.trim()) {
+      return path.resolve(explicitWorkspace.trim());
+    }
+    return resolveWorkspaceRootForQuery(sessionId).rootPath;
+  };
+
+  app.get('/api/repo/status', (c) => {
+    const workspace = resolveRepoTargetWorkspace(
+      c.req.query('sessionId'),
+      c.req.query('workspacePath')
+    );
+    return c.json(orchestrator.getRepoIndexStatus(workspace));
+  });
+
+  app.post('/api/repo/index', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      sessionId?: string;
+      workspacePath?: string;
+      force?: boolean;
+    };
+    const workspace = resolveRepoTargetWorkspace(
+      body.sessionId ?? c.req.query('sessionId'),
+      body.workspacePath ?? c.req.query('workspacePath')
+    );
+    const result = await orchestrator.indexWorkspaceRepo(workspace, Boolean(body.force));
+    return c.json({
+      schemaVersion: repo.getSchemaVersion(),
+      ...result,
+    });
+  });
+
+  app.get('/api/repo/map', async (c) => {
+    const workspace = resolveRepoTargetWorkspace(
+      c.req.query('sessionId'),
+      c.req.query('workspacePath')
+    );
+    const focusDir = c.req.query('focusDir') ?? undefined;
+    const query = c.req.query('query') ?? undefined;
+    const maxCharsParam = Number(c.req.query('maxChars') ?? 6000);
+    const maxChars = Number.isFinite(maxCharsParam) ? maxCharsParam : 6000;
+    const result = await orchestrator.getRepoMap({
+      workspacePath: workspace,
+      focusDir,
+      query,
+      maxChars,
+    });
+    return c.json(result);
+  });
+
+  app.get('/api/repo/symbols/search', async (c) => {
+    const q = (c.req.query('q') ?? '').trim();
+    if (!q) {
+      return errorJson(c, 400, '缺少查询关键词参数 q', 'MISSING_QUERY');
+    }
+    const workspace = resolveRepoTargetWorkspace(
+      c.req.query('sessionId'),
+      c.req.query('workspacePath')
+    );
+    const kind = c.req.query('kind') ?? undefined;
+    const filePrefix = c.req.query('filePrefix') ?? undefined;
+    const limitParam = Number(c.req.query('limit') ?? 15);
+    const limit = Number.isFinite(limitParam) ? limitParam : 15;
+    const result = await orchestrator.findSymbol({
+      workspacePath: workspace,
+      query: q,
+      kind,
+      filePrefix,
+      limit,
+    });
+    return c.json(result);
+  });
+
+  app.get('/api/repo/symbol/body', async (c) => {
+    const filePath = (c.req.query('file') ?? '').trim();
+    if (!filePath) {
+      return errorJson(c, 400, '缺少文件路径参数 file', 'MISSING_FILE');
+    }
+    const workspace = resolveRepoTargetWorkspace(
+      c.req.query('sessionId'),
+      c.req.query('workspacePath')
+    );
+    const symbolName = c.req.query('symbol') ?? undefined;
+    const startRaw = c.req.query('startLine');
+    const endRaw = c.req.query('endLine');
+    const ctxRaw = c.req.query('contextLines');
+    const startLine = startRaw !== undefined && Number.isFinite(Number(startRaw)) ? Number(startRaw) : undefined;
+    const endLine = endRaw !== undefined && Number.isFinite(Number(endRaw)) ? Number(endRaw) : undefined;
+    const contextLines = ctxRaw !== undefined && Number.isFinite(Number(ctxRaw)) ? Number(ctxRaw) : undefined;
+    const result = await orchestrator.readSymbolBody({
+      workspacePath: workspace,
+      filePath,
+      symbolName,
+      startLine,
+      endLine,
+      contextLines,
+    });
+    if (!result.found) {
+      const status = result.error?.includes('禁止') ? 403 : 404;
+      return errorJson(c, status, result.error || '未找到目标源码片段', 'SYMBOL_NOT_FOUND');
+    }
+    return c.json(result);
+  });
+
+  app.get('/api/repo/references', async (c) => {
+    const symbolName = (c.req.query('symbol') ?? '').trim();
+    if (!symbolName) {
+      return errorJson(c, 400, '缺少符号名称参数 symbol', 'MISSING_SYMBOL');
+    }
+    const workspace = resolveRepoTargetWorkspace(
+      c.req.query('sessionId'),
+      c.req.query('workspacePath')
+    );
+    const limitParam = Number(c.req.query('limit') ?? 30);
+    const limit = Number.isFinite(limitParam) ? limitParam : 30;
+    const result = await orchestrator.findReferences({
+      workspacePath: workspace,
+      symbolName,
+      limit,
+    });
+    return c.json(result);
+  });
+
+  app.get('/api/repo/blueprint', async (c) => {
+    const workspace = resolveRepoTargetWorkspace(
+      c.req.query('sessionId'),
+      c.req.query('workspacePath')
+    );
+    const force = c.req.query('force') === 'true';
+    const result = await orchestrator.getProjectBlueprint({
+      workspacePath: workspace,
+      force,
+    });
+    return c.json(result);
+  });
+
+  app.post('/api/repo/context-pack', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as {
+      sessionId?: string;
+      threadId?: string;
+      workspacePath?: string;
+      taskTitle?: string;
+      executionSpec?: string;
+      targetFiles?: string[];
+      siblingTargetFiles?: string[];
+      maxChars?: number;
+    } | null;
+    if (!body || typeof body.taskTitle !== 'string' || !body.taskTitle.trim()) {
+      return errorJson(c, 400, '缺少任务标题 taskTitle', 'MISSING_TASK_TITLE');
+    }
+    const activeSession = resolveActiveSession(body.sessionId);
+    const result = await orchestrator.buildTaskContextPack({
+      sessionId: activeSession.id,
+      threadId: body.threadId,
+      workspacePath: body.workspacePath ?? activeSession.workspacePath,
+      taskTitle: body.taskTitle.trim(),
+      executionSpec: body.executionSpec ?? '',
+      targetFiles: Array.isArray(body.targetFiles) ? body.targetFiles : [],
+      siblingTargetFiles: Array.isArray(body.siblingTargetFiles)
+        ? body.siblingTargetFiles
+        : undefined,
+      maxChars: body.maxChars,
+    });
+    return c.json(result);
   });
 
   app.get('/api/workspace/file', async (c) => {
