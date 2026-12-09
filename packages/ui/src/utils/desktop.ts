@@ -17,6 +17,7 @@ export interface AgentOfficeDesktopBridge {
   selectWorkspaceDirectory?: () => Promise<string | null>;
   openExternal?: (url: string) => Promise<void>;
   onMenuAction?: (cb: (action: DesktopMenuAction) => void) => () => void;
+  getAppVersion?: () => string | null;
 }
 
 declare global {
@@ -51,6 +52,33 @@ export function isElectronDesktop(): boolean {
 export function isMacPlatform(): boolean {
   if (typeof navigator === 'undefined') return false;
   return getDesktopPlatform() === 'macos' || /Mac|iPhone|iPad|iPod/i.test(navigator.platform);
+}
+
+/** 获取 Electron 主进程暴露的应用版本；浏览器预览返回 null。 */
+export function getAppVersion(): string | null {
+  if (typeof window === 'undefined') return null;
+  const bridgeVersion = window.agentOfficeDesktop?.appVersion;
+  if (typeof bridgeVersion === 'string' && bridgeVersion.trim()) return bridgeVersion.trim();
+  try {
+    return window.agentOfficeDesktop?.getAppVersion?.() ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** 在系统默认浏览器打开外链；纯 Web 预览降级为新标签页。 */
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!/^https?:\/\//i.test(url)) return;
+  if (typeof window === 'undefined') return;
+  try {
+    if (window.agentOfficeDesktop?.openExternal) {
+      await window.agentOfficeDesktop.openExternal(url);
+      return;
+    }
+  } catch {
+    // 降级为浏览器新标签页
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
 }
 
 /** 调用 Electron 原生文件夹选择框；Web 端返回 null */

@@ -11,6 +11,10 @@ const bundleKernelDir = path.join(bundleDir, 'kernel');
 const bundleUiDir = path.join(bundleDir, 'ui');
 const iconPath = path.join(desktopDir, 'build', 'icon.png');
 
+function readJson(relativePath) {
+  return JSON.parse(fs.readFileSync(relativePath, 'utf8'));
+}
+
 function run(cmd, args, cwd = repoRoot) {
   console.log(`[prepare-bundle] > ${cmd} ${args.join(' ')}`);
   execFileSync(cmd, args, {
@@ -30,12 +34,36 @@ run('pnpm', ['--filter', '@agent-office/kernel', 'build']);
 run('pnpm', ['--filter', '@agent-office/ui', 'build']);
 run('pnpm', ['--filter', '@agent-office/desktop', 'build']);
 
-// 3. 清理旧 bundle 目录
+// 3. 写入可追溯的构建信息（版本、构建时间、Git commit、更新通道）
+const rootPkg = readJson(path.join(repoRoot, 'package.json'));
+let gitCommit = 'unknown';
+try {
+  gitCommit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
+} catch {
+  // 非 Git 导出目录也能完成打包
+}
+const buildInfo = {
+  version: rootPkg.version,
+  buildTime: new Date().toISOString(),
+  gitCommit,
+  channel: 'stable',
+};
+fs.writeFileSync(
+  path.join(repoRoot, 'packages', 'ui', 'dist', 'build-info.json'),
+  `${JSON.stringify(buildInfo, null, 2)}\n`,
+  'utf8',
+);
+
+// 4. 清理旧 bundle 目录
 fs.rmSync(bundleDir, { recursive: true, force: true });
 fs.mkdirSync(bundleKernelDir, { recursive: true });
 fs.mkdirSync(bundleUiDir, { recursive: true });
 
-// 4. 部署完全独立、无外部 pnpm 软链的生产态 @agent-office/kernel
+// 5. 部署完全独立、无外部 pnpm 软链的生产态 @agent-office/kernel
 try {
   run('pnpm', ['--filter', '@agent-office/kernel', 'deploy', '--prod', '--legacy', bundleKernelDir]);
 } catch {
@@ -80,11 +108,11 @@ if (fs.existsSync(bundledSharedDir) && fs.existsSync(sharedDistSrc)) {
   }
 }
 
-// 5. 拷贝前端静态构建产物至 bundle/ui
+// 6. 拷贝前端静态构建产物至 bundle/ui
 const uiDistSrc = path.join(repoRoot, 'packages', 'ui', 'dist');
 fs.cpSync(uiDistSrc, bundleUiDir, { recursive: true, force: true });
 
-// 6. 校验独立打包资源完整性
+// 7. 校验独立打包资源完整性
 const entryCheck = path.join(bundleKernelDir, 'dist', 'index.js');
 const uiIndexCheck = path.join(bundleUiDir, 'index.html');
 if (!fs.existsSync(entryCheck)) {

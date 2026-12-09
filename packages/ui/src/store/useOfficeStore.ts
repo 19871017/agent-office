@@ -86,7 +86,14 @@ export type StageDisplayMode = 'docked' | 'floating';
 export type StageHeightMode = 'compact' | 'standard' | 'expanded';
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type ResolvedTheme = 'light' | 'dark';
-export type SettingsTab = 'providers' | 'relays' | 'routing' | 'dispatch' | 'skills' | 'cli';
+export type SettingsTab =
+  | 'providers'
+  | 'relays'
+  | 'routing'
+  | 'dispatch'
+  | 'skills'
+  | 'cli'
+  | 'update';
 export type InspectorTab = 'terminal' | 'spec' | 'receipt';
 export type WsConnectionStatus = 'connecting' | 'connected' | 'disconnected';
 
@@ -751,18 +758,14 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
           prevThread?.status !== incoming.status &&
           (incoming.status === 'DISPATCHING' || incoming.status === 'RUNNING');
 
-        // 新任务开始执行时：自动解锁焦点、展开右侧实时终端监视器并切回最新轮次
+        // 新任务开始执行时：自动解锁焦点、选中最新轮次，但不抢开右侧监视栏
         let nextSelected = state.selectedThreadId;
         let nextManualLock = state.manualThreadLock;
-        let nextInspectorOpen = state.inspectorOpen;
-        let nextInspectorTab = state.inspectorTab;
         let nextSelectedRunId = state.selectedRunId;
 
         if (isNewlyCreatedActive || justStartedRunning) {
           nextSelected = incoming.id;
           nextManualLock = false;
-          nextInspectorOpen = true;
-          nextInspectorTab = 'terminal';
           nextSelectedRunId = 'latest';
         } else if (!state.manualThreadLock || !nextSelected) {
           nextSelected = pickMostActiveThread(threads);
@@ -778,8 +781,6 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
           ptyBuffers: nextBuffers,
           selectedThreadId: nextSelected,
           manualThreadLock: nextManualLock,
-          inspectorOpen: nextInspectorOpen,
-          inspectorTab: nextInspectorTab,
           selectedRunId: nextSelectedRunId,
         });
         break;

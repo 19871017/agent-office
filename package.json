@@ -12,7 +12,8 @@
     "build": "pnpm -r build",
     "build:desktop": "pnpm --filter @agent-office/desktop package:dir",
     "package:mac": "pnpm --filter @agent-office/desktop package:mac",
-    "typecheck": "pnpm -r typecheck"
+    "typecheck": "pnpm -r typecheck",
+    "verify:app-shell": "node --experimental-strip-types scripts/verify-app-shell.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.1.0",

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Bot,
@@ -36,6 +36,14 @@ import {
   useOfficeStore,
 } from '../store/useOfficeStore';
 import { CliBrandIcon, getCliTheme, getCliTileStyle } from '../utils/cliTheme';
+import { getAppVersion, getDesktopPlatform, openExternalUrl } from '../utils/desktop';
+import {
+  type AppUpdateCheckResult,
+  type BuildInfo,
+  checkForAppUpdate,
+  fetchBuildInfo,
+  normalizeAppVersion,
+} from '../utils/update';
 import { DispatchLogsTab } from './DispatchLogsTab';
 import { LocalRelaysTab } from './LocalRelaysTab';
 import { RoutingPolicyTab } from './RoutingPolicyTab';
@@ -1455,6 +1463,7 @@ const NAV_GROUPS: NavGroup[] = [
     groupLabel: '运行洞察',
     items: [
       { key: 'dispatch', label: '派单与能耗', icon: <MessageSquareText className="w-3.5 h-3.5" /> },
+      { key: 'update', label: '关于与更新', icon: <RefreshCw className="w-3.5 h-3.5" /> },
     ],
   },
 ];
@@ -1484,6 +1493,10 @@ const TAB_HEADER_META: Record<SettingsTab, { title: string; subtitle: string }> 
     title: '派单与省流统计',
     subtitle: '查看主控派单历史上下文、Token 节省比例与代码索引诊断收益',
   },
+  update: {
+    title: '关于与更新',
+    subtitle: '查看当前版本、检查 GitHub 正式版，并安全下载最新安装包',
+  },
 };
 
 const THEME_BUTTONS: { mode: ThemeMode; label: string; icon: React.ReactNode }[] = [
@@ -1491,6 +1504,144 @@ const THEME_BUTTONS: { mode: ThemeMode; label: string; icon: React.ReactNode }[]
   { mode: 'light', label: '浅色', icon: <Sun className="w-3 h-3" /> },
   { mode: 'dark', label: '深色', icon: <Moon className="w-3 h-3" /> },
 ];
+
+const UpdateTab: React.FC = () => {
+  const [checkResult, setCheckResult] = useState<AppUpdateCheckResult>({
+    status: 'idle',
+    latest: null,
+    error: null,
+  });
+  const [checking, setChecking] = useState(false);
+  const [buildInfo, setBuildInfo] = useState<BuildInfo | null>(null);
+  const currentVersion = useMemo(
+    () => normalizeAppVersion(getAppVersion() || '1.0.1'),
+    [],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchBuildInfo().then((info) => {
+      if (!cancelled) setBuildInfo(info);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const runCheck = useCallback(async () => {
+    setChecking(true);
+    setCheckResult({
+      status: 'checking',
+      latest: null,
+      error: null,
+    });
+    try {
+      const result = await checkForAppUpdate({
+        currentVersion,
+        platform: getDesktopPlatform(),
+      });
+      setCheckResult(result);
+    } finally {
+      setChecking(false);
+    }
+  }, [currentVersion]);
+
+  const statusLabel = useMemo(() => {
+    if (checkResult.status === 'update-available') return '发现新版本';
+    if (checkResult.status === 'up-to-date') return '已是最新版本';
+    if (checkResult.status === 'error') return '检查失败';
+    if (checking) return '正在检查…';
+    return '尚未检查';
+  }, [checkResult.status, checking]);
+
+  return (
+    <div className="space-y-4">
+      <section className="rounded-xl border border-ao-hairline bg-ao-canvas/60 p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="text-[12px] text-ao-muted">当前安装版本</div>
+            <div className="mt-1 text-[28px] font-semibold tracking-tight font-mono-tabular text-ao-primary">
+              v{currentVersion}
+            </div>
+            <div className="mt-1 text-[12.5px] text-ao-muted">
+              AgentFlagship · {getDesktopPlatform()} · GitHub 正式发布通道
+            </div>
+            <div className="mt-2 text-[12px] text-ao-muted/90 font-mono-tabular">
+              构建：{buildInfo?.buildTime ? new Date(buildInfo.buildTime).toLocaleString('zh-CN') : '开发模式'} ·
+              Commit：{buildInfo?.gitCommit ?? 'dev'} · 通道：{buildInfo?.channel ?? 'dev'}
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="update-check-button"
+            onClick={() => void runCheck()}
+            disabled={checking}
+            className="h-9 px-3 rounded-lg border border-ao-hairline bg-ao-surface hover:border-ao-strong hover:bg-ao-hover text-[13px] text-ao-primary flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-default"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${checking ? 'animate-spin' : ''}`} />
+            {checking ? '检查中' : '检查更新'}
+          </button>
+        </div>
+        <div className="mt-3 text-[13px] text-ao-secondary">检查结果：{statusLabel}</div>
+        {checkResult.error && (
+          <div className="mt-2 text-[12.5px] text-red-500">{checkResult.error}</div>
+        )}
+      </section>
+
+      {checkResult.status === 'update-available' && checkResult.latest && (
+        <section className="rounded-xl border border-emerald-500/40 bg-emerald-500/[0.06] p-4 space-y-3">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-[14px] font-semibold text-ao-primary">
+                最新版本 v{checkResult.latest.version}
+              </div>
+              <div className="text-[12.5px] text-ao-muted mt-0.5">
+                {checkResult.latest.releaseName}
+              </div>
+            </div>
+            {checkResult.latest.downloadUrl && (
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(checkResult.latest!.downloadUrl!)}
+                className="h-8 px-3 rounded-lg bg-ao-accent text-white hover:opacity-90 text-[12.5px] flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                下载安装包
+              </button>
+            )}
+          </div>
+          <pre className="max-h-44 overflow-y-auto whitespace-pre-wrap text-[12.5px] leading-relaxed text-ao-secondary font-mono-tabular">
+            {checkResult.latest.notes}
+          </pre>
+          <button
+            type="button"
+            onClick={() => void openExternalUrl(checkResult.latest!.releaseUrl)}
+            className="text-[12.5px] text-ao-accent hover:underline cursor-pointer"
+          >
+            查看完整 Release 说明 →
+          </button>
+        </section>
+      )}
+
+      {checkResult.status === 'up-to-date' && checkResult.latest && (
+        <section className="rounded-xl border border-ao-hairline bg-ao-surface p-4 flex items-center gap-2 text-[13px] text-ao-secondary">
+          <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+          当前 v{currentVersion} 已是 GitHub 最新正式版。
+        </section>
+      )}
+
+      <section className="rounded-xl border border-ao-hairline bg-ao-surface p-4 text-[12.5px] leading-relaxed text-ao-muted space-y-2">
+        <div className="flex items-center gap-2 text-ao-secondary font-medium">
+          <RefreshCw className="w-4 h-4 text-ao-accent" />
+          升级方式
+        </div>
+        <p>更新检查只读取 GitHub Releases，不会自动下载或替换正在运行的程序。</p>
+        <p>下载 DMG 后请校验 SHA256，关闭当前应用再拖入「应用程序」完成覆盖安装。</p>
+        <p>前端资源热更新会作为独立的带签名清单方案推出，当前版本不启用静默更新。</p>
+      </section>
+    </div>
+  );
+};
 
 /**
  * 极简桌面级系统设置中心模态框
@@ -1650,6 +1801,7 @@ export const SettingsModal: React.FC = () => {
                 {activeTab === 'dispatch' && <DispatchLogsTab />}
                 {activeTab === 'skills' && <SkillsTab />}
                 {activeTab === 'cli' && <CliStoreTab />}
+                {activeTab === 'update' && <UpdateTab />}
               </div>
             </div>
           </motion.div>

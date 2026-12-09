@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const read = (relativePath) => readFileSync(path.join(repoRoot, relativePath), 'utf8');
+
+function collectUiSources(dir, out = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectUiSources(fullPath, out);
+    } else if (/\.(ts|tsx)$/.test(entry.name)) {
+      out.push(fullPath);
+    }
+  }
+  return out;
+}
+
+const {
+  normalizeAppVersion,
+  compareAppVersions,
+  checkForAppUpdate,
+  fetchBuildInfo,
+} = await import('../packages/ui/src/utils/update.ts');
+
+assert.equal(normalizeAppVersion('v1.0.1'), '1.0.1');
+assert.equal(normalizeAppVersion(' 1.2.3-beta.1 '), '1.2.3-beta.1');
+assert.ok(compareAppVersions('1.0.2', '1.0.1') > 0);
+assert.ok(compareAppVersions('1.1.0', '1.0.9') > 0);
+assert.ok(compareAppVersions('1.0.1', '1.0.1') === 0);
+assert.ok(compareAppVersions('1.0.0', '1.0.1') < 0);
+
+const latestRelease = await checkForAppUpdate({
+  currentVersion: '1.0.0',
+  platform: 'darwin',
+  fetchImpl: async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      tag_name: 'v1.0.2',
+      html_url: 'https://github.com/19871017/agent-office/releases/tag/v1.0.2',
+      body: '测试更新',
+      published_at: '2026-12-10T00:00:00Z',
+      assets: [
+        {
+          name: 'AgentFlagship-1.0.2-arm64.dmg',
+          browser_download_url:
+            'https://github.com/19871017/agent-office/releases/download/v1.0.2/AgentFlagship-1.0.2-arm64.dmg',
+        },
+      ],
+    }),
+  }),
+});
+assert.equal(latestRelease.status, 'update-available');
+assert.equal(latestRelease.latest?.version, '1.0.2');
+assert.match(latestRelease.latest?.downloadUrl ?? '', /\.dmg$/);
+
+const currentRelease = await checkForAppUpdate({
+  currentVersion: '1.0.2',
+  platform: 'darwin',
+  fetchImpl: async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      tag_name: 'v1.0.2',
+      html_url: 'https://github.com/19871017/agent-office/releases/tag/v1.0.2',
+      assets: [],
+    }),
+  }),
+});
+assert.equal(currentRelease.status, 'up-to-date');
+
+const buildInfo = await fetchBuildInfo(async () => ({
+  ok: true,
+  status: 200,
+  json: async () => ({
+    version: 'v1.0.1',
+    buildTime: '2026-12-09T10:00:00.000Z',
+    gitCommit: 'abc1234',
+    channel: 'stable',
+  }),
+}));
+assert.deepEqual(buildInfo, {
+  version: '1.0.1',
+  buildTime: '2026-12-09T10:00:00.000Z',
+  gitCommit: 'abc1234',
+  channel: 'stable',
+});
+
+const storeSource = read('packages/ui/src/store/useOfficeStore.ts');
+assert.doesNotMatch(storeSource, /nextInspectorOpen\s*=\s*true/);
+
+const uiSources = collectUiSources(path.join(repoRoot, 'packages/ui/src'));
+const railToggleFiles = uiSources.filter((file) =>
+  readFileSync(file, 'utf8').includes('data-testid="rail-expand-toggle"'),
+);
+assert.equal(
+  railToggleFiles.length,
+  1,
+  `rail-expand-toggle 应仅有一处，实际：${railToggleFiles.map((f) => path.relative(repoRoot, f)).join(', ')}`,
+);
+assert.match(path.relative(repoRoot, railToggleFiles[0]), /LeftRail\.tsx$/);
+
+const preloadSource = read('packages/desktop/src/preload.ts');
+const desktopBridgeSource = read('packages/ui/src/utils/desktop.ts');
+const mainSource = read('packages/desktop/src/main.ts');
+assert.match(preloadSource, /getAppVersion/);
+assert.match(desktopBridgeSource, /getAppVersion/);
+assert.match(mainSource, /desktop:get-app-version/);
+
+const settingsSource = read('packages/ui/src/components/SettingsModal.tsx');
+assert.match(settingsSource, /key: 'update'/);
+assert.match(settingsSource, /<UpdateTab \/>/);
+assert.match(read('packages/desktop/scripts/prepare-bundle.mjs'), /build-info\.json/);
+
+console.log('app-shell verification: 18 assertions passed');
