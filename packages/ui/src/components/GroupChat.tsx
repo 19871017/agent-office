@@ -769,27 +769,27 @@ const ExecutionFeedbackCard: React.FC<{
         style={{ backgroundColor: barColor }}
       />
       <div className="px-3.5 py-2.5 border-b border-ao-hairline flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-[13.5px]">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 flex-1 text-[13.5px]">
           <Crown className="w-4 h-4 text-amber-500 shrink-0" />
-          <span className="font-semibold text-ao-primary">
+          <span className="font-semibold text-ao-primary break-words">
             {message.senderName || '主控 Agent'} · 工作任务汇报
           </span>
           {isStreaming && (
-            <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full bg-sky-500/12 border border-sky-500/30 text-[11.5px] text-sky-600 dark:text-sky-300 font-medium">
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full bg-sky-500/12 border border-sky-500/30 text-[11.5px] text-sky-600 dark:text-sky-300 font-medium shrink-0 whitespace-nowrap">
               <span className="w-1.5 h-1.5 rounded-full bg-sky-500 animate-pulse" />
               <span>流式输出中</span>
             </span>
           )}
-          <span className="text-[12px] text-ao-muted font-mono-tabular">
+          <span className="text-[12px] text-ao-muted font-mono-tabular shrink-0 whitespace-nowrap">
             {formatTimeHms(message.timestamp)}
           </span>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0 ml-auto">
           {isLongReport && (
             <button
               type="button"
               onClick={() => setExpanded((v) => !v)}
-              className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+              className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 whitespace-nowrap cursor-pointer"
             >
               <span>{expanded ? '收起' : '展开全文'}</span>
               <ChevronDown
@@ -800,7 +800,7 @@ const ExecutionFeedbackCard: React.FC<{
           <button
             type="button"
             onClick={() => openStageFloat('2d')}
-            className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+            className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 whitespace-nowrap cursor-pointer"
           >
             <LayoutGrid className="w-3.5 h-3.5 text-ao-accent" />
             <span>2D 路由</span>
@@ -810,7 +810,7 @@ const ExecutionFeedbackCard: React.FC<{
               type="button"
               data-testid="feedback-open-worktree-btn"
               onClick={() => selectThread(message.linkedThreadId!, true, true, 'receipt')}
-              className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-emerald-600 dark:text-emerald-400 hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+              className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-emerald-600 dark:text-emerald-400 hover:text-ao-primary flex items-center gap-1 whitespace-nowrap cursor-pointer"
             >
               <Check className="w-3.5 h-3.5" />
               <span>代码工作树</span>
@@ -821,7 +821,7 @@ const ExecutionFeedbackCard: React.FC<{
               type="button"
               data-testid="feedback-open-terminal-btn"
               onClick={() => selectThread(terminalThreadId, true, true, 'terminal')}
-              className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+              className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 whitespace-nowrap cursor-pointer"
             >
               <Terminal className="w-3.5 h-3.5 text-ao-accent" />
               <span>实时终端</span>
@@ -917,8 +917,8 @@ const ExecutionFeedbackCard: React.FC<{
             )}
             {streamSplit.openFence && (
               <div className="my-2 rounded-lg border border-sky-500/30 bg-sky-500/5 overflow-hidden">
-                <div className="px-3 py-2 flex items-center justify-between gap-2 text-[11.5px]">
-                  <div className="flex items-center gap-2 text-ao-primary">
+                <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 flex-1 text-ao-primary">
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-500 shrink-0" />
                     <span className="font-medium">
                       正在生成 {streamSplit.openFence.lang.toUpperCase()} 成品代码
@@ -930,7 +930,7 @@ const ExecutionFeedbackCard: React.FC<{
                   <button
                     type="button"
                     onClick={() => setShowStreamingRawCode((v) => !v)}
-                    className="h-6 px-2 rounded border border-ao-hairline bg-ao-surface hover:bg-ao-hover text-[11px] text-ao-secondary hover:text-ao-primary cursor-pointer"
+                    className="h-6 px-2 rounded border border-ao-hairline bg-ao-surface hover:bg-ao-hover text-[11px] text-ao-secondary hover:text-ao-primary shrink-0 whitespace-nowrap ml-auto cursor-pointer"
                   >
                     {showStreamingRawCode ? '隐藏源码' : '查看源码'}
                   </button>
@@ -964,18 +964,18 @@ const StreamingPlanCard: React.FC<{ message: ChatMessage }> = ({ message }) => {
   return (
     <div className="bg-ao-surface border border-ao-hairline rounded-lg overflow-hidden shadow-sm">
       <div className="h-[2px] w-full bg-amber-500 animate-pulse" />
-      <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-[13.5px]">
-        <div className="flex items-center gap-2 min-w-0">
+      <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 text-[13.5px]">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
           <Loader2 className="w-4 h-4 animate-spin text-amber-500 shrink-0" />
           <span className="font-medium text-ao-primary truncate">
             {message.senderName || '皇冠主控'} · 正在思考并拆解当前任务...
           </span>
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0 ml-auto">
           <button
             type="button"
             onClick={() => setShowThinking((v) => !v)}
-            className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+            className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 whitespace-nowrap cursor-pointer"
           >
             <span>{showThinking ? '隐藏思考过程' : '查看思考过程'}</span>
             <ChevronDown
@@ -985,7 +985,7 @@ const StreamingPlanCard: React.FC<{ message: ChatMessage }> = ({ message }) => {
           <button
             type="button"
             onClick={() => selectThread(SUPERVISOR_STREAM_THREAD_ID, true, true, 'terminal')}
-            className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer"
+            className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 whitespace-nowrap cursor-pointer"
           >
             <Terminal className="w-3.5 h-3.5 text-ao-accent" />
             <span>实时终端</span>
@@ -1078,17 +1078,19 @@ const PlanApprovalCard: React.FC<{
     <div className="bg-ao-surface border border-ao-hairline rounded-lg overflow-hidden shadow-sm">
       <div className="h-[2px] w-full" style={{ backgroundColor: topLineColor }} />
 
-      {/* 卡片顶栏 */}
-      <div className="px-3.5 py-2.5 border-b border-ao-hairline flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0 text-[13.5px]">
-          <Puzzle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-          <span className="text-ao-primary font-medium truncate">
-            {plan.skillName ? `已挂载 [${plan.skillName}]` : '主控执行方案书'}
+      {/* 卡片顶栏：采用弹性换行布局，避免多徽章与右侧操作区在窄宽下重叠或裁切 */}
+      <div className="px-3.5 py-2.5 border-b border-ao-hairline flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 flex-1 text-[13.5px]">
+          <span className="inline-flex items-center gap-1.5 min-w-0 max-w-full">
+            <Puzzle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+            <span className="text-ao-primary font-medium truncate">
+              {plan.skillName ? `已挂载 [${plan.skillName}]` : '主控执行方案书'}
+            </span>
           </span>
           {plan.prerequisiteSkills && plan.prerequisiteSkills.length > 0 && (
             <span
               title={`本轮前置技能：${plan.prerequisiteSkills.join('、')}`}
-              className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/12 border border-amber-500/30 text-[10.5px] text-amber-700 dark:text-amber-300 font-medium"
+              className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/12 border border-amber-500/30 text-[10.5px] text-amber-700 dark:text-amber-300 font-medium whitespace-nowrap"
             >
               <ShieldCheck className="w-3 h-3 shrink-0" />
               <span>
@@ -1099,12 +1101,12 @@ const PlanApprovalCard: React.FC<{
               </span>
             </span>
           )}
-          <span className="text-ao-muted">·</span>
-          <span style={{ color: topLineColor }} className="font-medium shrink-0">
+          <span className="text-ao-muted shrink-0">·</span>
+          <span style={{ color: topLineColor }} className="font-medium shrink-0 whitespace-nowrap">
             {statusText}
           </span>
           {plan.revisionCount > 0 && (
-            <span className="text-[10.5px] px-1.5 py-0.2 rounded bg-ao-elevated border border-ao-hairline text-ao-secondary font-mono-tabular">
+            <span className="text-[10.5px] px-1.5 py-0.2 rounded bg-ao-elevated border border-ao-hairline text-ao-secondary font-mono-tabular shrink-0 whitespace-nowrap">
               v{plan.revisionCount + 1}
             </span>
           )}
@@ -1125,12 +1127,12 @@ const PlanApprovalCard: React.FC<{
             />
           )}
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 shrink-0 ml-auto whitespace-nowrap">
           {hasDetails && plan.proposedTasks.length > 0 && (
             <button
               type="button"
               onClick={() => setShowDetails((v) => !v)}
-              className="text-[12px] text-ao-muted hover:text-ao-primary flex items-center gap-0.5 cursor-pointer"
+              className="text-[12px] text-ao-muted hover:text-ao-primary flex items-center gap-0.5 whitespace-nowrap cursor-pointer"
             >
               <span>{showDetails ? '收起思考详情' : '查看思考与方案详情'}</span>
               <ChevronDown
@@ -1138,7 +1140,7 @@ const PlanApprovalCard: React.FC<{
               />
             </button>
           )}
-          <span className="text-[12px] text-ao-muted font-mono-tabular">
+          <span className="text-[12px] text-ao-muted font-mono-tabular whitespace-nowrap">
             {formatTimeHms(message.timestamp)}
           </span>
         </div>
@@ -1157,12 +1159,12 @@ const PlanApprovalCard: React.FC<{
               return (
                 <div key={task.id} className="px-3 py-2 flex items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 text-[13.5px]">
-                      <span className="text-ao-muted font-mono-tabular text-[12px]">
+                    <div className="flex flex-wrap sm:flex-nowrap items-center gap-x-2 gap-y-1 text-[13.5px]">
+                      <span className="text-ao-muted font-mono-tabular text-[12px] shrink-0">
                         #{index + 1}
                       </span>
                       <span
-                        className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded border text-[10.5px] font-mono-tabular shrink-0"
+                        className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded border text-[10.5px] font-mono-tabular shrink-0 whitespace-nowrap"
                         style={{
                           color: cliTheme.brandColor,
                           backgroundColor: cliTheme.softBg,
@@ -1172,7 +1174,9 @@ const PlanApprovalCard: React.FC<{
                         <CliBrandIcon agentIdOrName={task.agentId || task.agentName} size={11} />
                         <span>{task.agentName || task.agentId}</span>
                       </span>
-                      <span className="text-ao-primary font-medium truncate">{task.title}</span>
+                      <span className="text-ao-primary font-medium min-w-0 flex-1 break-words">
+                        {task.title}
+                      </span>
                     </div>
                     {task.targetFiles.length > 0 && (
                       <div className="mt-1 flex flex-wrap gap-1 pl-6">

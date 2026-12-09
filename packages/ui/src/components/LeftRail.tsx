@@ -99,10 +99,10 @@ export const LeftRail: React.FC = () => {
       data-testid="left-space-rail"
       data-expanded={leftRailExpanded ? 'true' : 'false'}
       aria-label="左侧空间工作导轨"
-      className={`shrink-0 bg-ao-rail border-r border-ao-hairline py-2 flex flex-col justify-between gap-2 select-none relative z-30 transition-[width] duration-200 ease-out ${
+      className={`shrink-0 bg-ao-rail border-r border-ao-hairline py-2 flex flex-col justify-between gap-2 select-none transition-[width] duration-200 ease-out ${
         leftRailExpanded
-          ? 'w-[260px] items-stretch px-2.5 overflow-hidden'
-          : 'w-[52px] items-center px-0 overflow-visible'
+          ? 'w-[260px] max-w-[82vw] items-stretch px-2.5 overflow-hidden relative z-30 max-md:absolute max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:shadow-ao-drawer'
+          : 'w-[52px] items-center px-0 overflow-visible relative z-30'
       }`}
     >
       {leftRailExpanded ? (

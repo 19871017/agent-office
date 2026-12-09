@@ -277,7 +277,7 @@ export const TopBar: React.FC = () => {
                   />
                 )}
                 <item.Icon className="w-3 h-3 shrink-0 opacity-80" />
-                <span>{item.label}</span>
+                <span className="hidden lg:inline">{item.label}</span>
                 {isFloating && (
                   <PictureInPicture2
                     className="w-2.5 h-2.5 text-sky-500 shrink-0"

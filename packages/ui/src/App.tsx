@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { AlertCircle, RefreshCw, X } from 'lucide-react';
 import { AttachmentPreviewModal } from './components/AttachmentPreviewModal';
@@ -31,11 +31,19 @@ import {
  * - FloatingWorkspaceWindow：可拖动、随时关闭的工作台与办公室多视图浮窗
  * - WorkStatusFooter (26px)：极简 IDE 底部状态栏（MCP 心跳 + 各 Agent 模型与用量遥测）
  */
+const LEFT_RAIL_AUTO_COLLAPSE_WIDTH = 1280;
+const LEFT_RAIL_DOCKED_STAGE_COLLAPSE_WIDTH = 1440;
+const INSPECTOR_DOCK_MIN_WIDTH = 1440;
+const MIN_CENTER_CHAT_WIDTH = 560;
+
 export const App: React.FC = () => {
   const bootstrapped = useOfficeStore((s) => s.bootstrapped);
   const loading = useOfficeStore((s) => s.loading);
   const inspectorOpen = useOfficeStore((s) => s.inspectorOpen);
   const inspectorWidthPx = useOfficeStore((s) => s.inspectorWidthPx);
+  const leftRailExpanded = useOfficeStore((s) => s.leftRailExpanded);
+  const stageFloatOpen = useOfficeStore((s) => s.stageFloatOpen);
+  const stageDisplayMode = useOfficeStore((s) => s.stageDisplayMode);
   const errorBanner = useOfficeStore((s) => s.errorBanner);
 
   const bootstrap = useOfficeStore((s) => s.bootstrap);
@@ -44,6 +52,7 @@ export const App: React.FC = () => {
   const closeStageFloat = useOfficeStore((s) => s.closeStageFloat);
   const setInspectorOpen = useOfficeStore((s) => s.setInspectorOpen);
   const setInspectorWidthPx = useOfficeStore((s) => s.setInspectorWidthPx);
+  const setLeftRailExpanded = useOfficeStore((s) => s.setLeftRailExpanded);
   const setCommandPaletteOpen = useOfficeStore((s) => s.setCommandPaletteOpen);
   const toggleCommandPalette = useOfficeStore((s) => s.toggleCommandPalette);
   const toggleLeftRail = useOfficeStore((s) => s.toggleLeftRail);
@@ -52,9 +61,24 @@ export const App: React.FC = () => {
   const createSession = useOfficeStore((s) => s.createSession);
 
   const [resizingInspector, setResizingInspector] = useState(false);
-  const [isDesktopDock, setIsDesktopDock] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1440,
   );
+  const autoCollapsedLeftRailRef = useRef(false);
+  const prevShouldAutoCollapseRef = useRef<boolean | null>(null);
+
+  const isStageDocked = stageFloatOpen && stageDisplayMode === 'docked';
+  const shouldAutoCollapseLeftRail =
+    viewportWidth < LEFT_RAIL_AUTO_COLLAPSE_WIDTH ||
+    (isStageDocked && viewportWidth < LEFT_RAIL_DOCKED_STAGE_COLLAPSE_WIDTH);
+
+  // 右侧监视栏停靠预算：仅在超宽屏、未开启侧边停靠工作台且中央聊天列至少保留 560px 时停靠，其余情况自动降级为滑出抽屉
+  const leftRailOccupiedPx = leftRailExpanded && viewportWidth >= 768 ? 260 : 52;
+  const canDockInspector =
+    viewportWidth >= INSPECTOR_DOCK_MIN_WIDTH &&
+    !isStageDocked &&
+    viewportWidth - leftRailOccupiedPx - inspectorWidthPx >= MIN_CENTER_CHAT_WIDTH;
+  const isMobileLeftRailOverlay = viewportWidth < 768 && leftRailExpanded;
 
   useEffect(() => {
     initDesktopEnvironment();
@@ -99,12 +123,39 @@ export const App: React.FC = () => {
     void bootstrap();
   }, [bootstrap]);
 
-  // 监听响应式断点：桌面端使用非遮挡停靠分栏，窄屏降级为浮层抽屉
+  // 实时监听窗口尺寸，用于驱动左侧栏自动收起与右侧监视栏抽屉降级
   useEffect(() => {
-    const onResize = () => setIsDesktopDock(window.innerWidth >= 1024);
+    const onResize = () => setViewportWidth(window.innerWidth);
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+
+  // 自适应收起/恢复左侧栏：进入中小视口或停靠工作台挤压区时自动收起，不覆盖用户宽屏偏好；拉宽后自动恢复
+  useEffect(() => {
+    const prev = prevShouldAutoCollapseRef.current;
+    prevShouldAutoCollapseRef.current = shouldAutoCollapseLeftRail;
+
+    if (shouldAutoCollapseLeftRail) {
+      if (prev !== true && useOfficeStore.getState().leftRailExpanded) {
+        autoCollapsedLeftRailRef.current = true;
+        setLeftRailExpanded(false, false);
+      }
+      return;
+    }
+
+    if (prev === true && autoCollapsedLeftRailRef.current) {
+      autoCollapsedLeftRailRef.current = false;
+      let savedPref: string | null = null;
+      try {
+        savedPref = window.localStorage.getItem('ao.leftRail.expanded');
+      } catch {
+        savedPref = null;
+      }
+      if (savedPref !== 'false') {
+        setLeftRailExpanded(true, false);
+      }
+    }
+  }, [shouldAutoCollapseLeftRail, setLeftRailExpanded]);
 
   // 实时监听系统深浅色切换（跟随系统模式）
   useEffect(() => {
@@ -255,13 +306,20 @@ export const App: React.FC = () => {
         </div>
       ) : (
         <main className="relative flex-1 min-h-0 flex overflow-hidden">
-          {/* 1. 左侧 56px 极窄空间导轨 */}
+          {/* 1. 左侧可折叠空间导轨（极窄屏展开时作为浮层抽屉覆盖，避免挤压主聊天窗） */}
+          {isMobileLeftRailOverlay && (
+            <div
+              aria-hidden="true"
+              onClick={() => setLeftRailExpanded(false, false)}
+              className="absolute inset-0 z-30 bg-black/25 dark:bg-black/40 backdrop-blur-[1px]"
+            />
+          )}
           <LeftRail />
 
           {/* 2. 中央主作业区：全高纯净主聊天窗（主 Agent 对话与工作任务反馈） */}
           <div
             data-testid="center-cockpit-column"
-            className="flex-1 min-w-[300px] flex flex-col overflow-hidden bg-ao-canvas"
+            className="flex-1 min-w-0 flex flex-col overflow-hidden bg-ao-canvas"
           >
             <GroupChat />
           </div>
@@ -269,11 +327,12 @@ export const App: React.FC = () => {
           {/* 2.5. 按需侧边铺满工作台（首次点击顶栏视图时在此自适应铺满，二次点击可拉出为独立浮窗） */}
           <DockedWorkspacePanel />
 
-          {/* 3. 右侧停靠式遥测与代码监视栏（桌面端 Flex 停靠不遮挡节点；窄屏降级滑出） */}
-          {isDesktopDock ? (
+          {/* 3. 右侧停靠式遥测与代码监视栏（超宽屏且空间充足时停靠；中小屏或空间不足时自动降级为滑出抽屉） */}
+          {canDockInspector ? (
             inspectorOpen && (
               <aside
                 data-testid="docked-telemetry-inspector"
+                data-mode="docked"
                 style={{ width: `${inspectorWidthPx}px` }}
                 className={`relative shrink-0 h-full bg-ao-surface border-l border-ao-hairline flex flex-col min-h-0 ${
                   resizingInspector ? '' : 'transition-[width] duration-200 ease-out'
@@ -295,17 +354,33 @@ export const App: React.FC = () => {
           ) : (
             <AnimatePresence>
               {inspectorOpen && (
-                <motion.aside
-                  key="inspector-drawer"
-                  data-testid="docked-telemetry-inspector"
-                  initial={{ x: 540, opacity: 0.6 }}
-                  animate={{ x: 0, opacity: 1 }}
-                  exit={{ x: 540, opacity: 0 }}
-                  transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-                  className="absolute top-0 right-0 bottom-0 z-30 w-full sm:w-[460px] max-w-[94vw] bg-ao-glass backdrop-blur-md border-l border-ao-hairline shadow-ao-drawer flex flex-col min-h-0"
-                >
-                  <InspectorPane />
-                </motion.aside>
+                <>
+                  <motion.div
+                    key="inspector-drawer-backdrop"
+                    data-testid="inspector-drawer-backdrop"
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    exit={{ opacity: 0 }}
+                    transition={{ duration: 0.16 }}
+                    onClick={() => setInspectorOpen(false)}
+                    className="absolute inset-0 z-30 bg-black/20 dark:bg-black/35 backdrop-blur-[1px]"
+                  />
+                  <motion.aside
+                    key="inspector-drawer"
+                    data-testid="docked-telemetry-inspector"
+                    data-mode="drawer"
+                    initial={{ x: 540, opacity: 0.6 }}
+                    animate={{ x: 0, opacity: 1 }}
+                    exit={{ x: 540, opacity: 0 }}
+                    transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                    style={{
+                      width: `${Math.min(inspectorWidthPx, Math.max(320, viewportWidth - 48))}px`,
+                    }}
+                    className="absolute top-0 right-0 bottom-0 z-40 max-w-[94vw] bg-ao-glass backdrop-blur-md border-l border-ao-hairline shadow-ao-drawer flex flex-col min-h-0"
+                  >
+                    <InspectorPane />
+                  </motion.aside>
+                </>
               )}
             </AnimatePresence>
           )}
