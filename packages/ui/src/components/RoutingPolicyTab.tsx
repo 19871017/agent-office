@@ -112,6 +112,13 @@ export const RoutingPolicyTab: React.FC = () => {
   const [workerTimeoutSeconds, setWorkerTimeoutSeconds] = useState(
     routingPolicy.workerTimeoutSeconds ?? 600,
   );
+  const [workerConcurrency, setWorkerConcurrency] = useState(
+    routingPolicy.workerConcurrency ?? 3,
+  );
+  const workspacePath = activeSession?.workspacePath ?? '';
+  const [approvedVerificationChecks, setApprovedVerificationChecks] = useState<
+    Array<'test' | 'typecheck' | 'build'>
+  >(routingPolicy.approvedVerificationChecksByWorkspace?.[workspacePath] ?? []);
   const [supervisorPreferredModel, setSupervisorPreferredModel] = useState(
     routingPolicy.supervisorPreferredModel ?? '',
   );
@@ -161,6 +168,12 @@ export const RoutingPolicyTab: React.FC = () => {
     setMaxTokensPerModel(routingPolicy.maxTokensPerModel ?? 0);
     setWorkerCliOnly(routingPolicy.workerCliOnly ?? true);
     setWorkerTimeoutSeconds(routingPolicy.workerTimeoutSeconds ?? 600);
+    setWorkerConcurrency(routingPolicy.workerConcurrency ?? 3);
+    setApprovedVerificationChecks(
+      workspacePath
+        ? routingPolicy.approvedVerificationChecksByWorkspace?.[workspacePath] ?? []
+        : [],
+    );
     setSupervisorPreferredModel(routingPolicy.supervisorPreferredModel ?? '');
     setSupervisorSystemPrompt(
       routingPolicy.supervisorSystemPrompt ?? DEFAULT_SUPERVISOR_SYSTEM_PROMPT,
@@ -179,7 +192,7 @@ export const RoutingPolicyTab: React.FC = () => {
       setFbModelId(routingPolicy.manualFallback.modelId);
       setFbLabel(routingPolicy.manualFallback.label ?? '');
     }
-  }, [routingPolicy]);
+  }, [routingPolicy, workspacePath]);
 
   const cliAgents = useMemo(() => agents.filter((a) => a.kind === 'cli'), [agents]);
   const selectedProvider = useMemo(
@@ -205,6 +218,15 @@ export const RoutingPolicyTab: React.FC = () => {
       maxTokensPerModel,
       workerCliOnly,
       workerTimeoutSeconds,
+      workerConcurrency,
+      ...(workspacePath
+        ? {
+            approvedVerificationChecksByWorkspace: {
+              ...routingPolicy.approvedVerificationChecksByWorkspace,
+              [workspacePath]: approvedVerificationChecks,
+            },
+          }
+        : {}),
       supervisorPreferredModel: supervisorPreferredModel.trim() || undefined,
       supervisorSystemPrompt:
         supervisorSystemPrompt.trim() || DEFAULT_SUPERVISOR_SYSTEM_PROMPT,
@@ -243,6 +265,9 @@ export const RoutingPolicyTab: React.FC = () => {
     maxTokensPerModel,
     workerCliOnly,
     workerTimeoutSeconds,
+    workerConcurrency,
+    workspacePath,
+    approvedVerificationChecks,
     supervisorPreferredModel,
     fbKind,
     fbProviderId,
@@ -446,6 +471,59 @@ export const RoutingPolicyTab: React.FC = () => {
             checked={workerCliOnly}
             onChange={setWorkerCliOnly}
           />
+
+          {/* 单任务超时保护：直观分段按钮 */}
+          <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-[12.5px] font-medium text-ao-primary">子 Agent 并行数</div>
+              <div className="text-[11px] text-ao-muted mt-0.5">同时执行的子任务数量，范围 1–6</div>
+            </div>
+            <input
+              aria-label="子 Agent 并行数"
+              type="number"
+              min={1}
+              max={6}
+              step={1}
+              value={workerConcurrency}
+              onChange={(event) => {
+                const value = Number(event.target.value);
+                if (Number.isFinite(value)) {
+                  setWorkerConcurrency(Math.max(1, Math.min(6, Math.round(value))));
+                }
+              }}
+              className="w-20 h-8 px-2 rounded-lg bg-ao-surface border border-ao-hairline text-[12px] text-ao-primary"
+            />
+          </div>
+
+          <div className="px-4 py-3 border-t border-ao-hairline">
+            <div className="text-[12.5px] font-medium text-ao-primary">自动验证批准 · 当前工作区</div>
+            <div className="mt-1 text-[11px] text-ao-muted break-all">
+              {workspacePath || '请先打开一个工作区'}
+            </div>
+            <p className="mt-2 text-[11px] text-amber-700 dark:text-amber-300">
+              启用的检查会在隔离 worktree 中对提议的候选代码运行项目脚本。未勾选任何检查时，不会自动合并代码。
+            </p>
+            <div className="mt-3 flex flex-wrap gap-x-5 gap-y-2">
+              {(['test', 'typecheck', 'build'] as const).map((check) => (
+                <label key={check} className="inline-flex items-center gap-2 text-[12px] text-ao-primary">
+                  <input
+                    type="checkbox"
+                    checked={approvedVerificationChecks.includes(check)}
+                    disabled={!workspacePath}
+                    onChange={(event) => {
+                      setApprovedVerificationChecks((current) =>
+                        event.target.checked
+                          ? [...current, check]
+                          : current.filter((item) => item !== check),
+                      );
+                    }}
+                    className="w-3.5 h-3.5 rounded accent-emerald-500"
+                  />
+                  {check}
+                </label>
+              ))}
+            </div>
+          </div>
 
           {/* 单任务超时保护：直观分段按钮 */}
           <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">

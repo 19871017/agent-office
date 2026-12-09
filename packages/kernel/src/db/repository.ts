@@ -694,6 +694,32 @@ export class KernelRepository {
   // Thread Nodes
   // ============================================================================
 
+  saveManagedRun(runId: string, state: {
+    sessionId: string; workspace: string; phase: string; threadIds: string[]; goal: string;
+    candidateBranch?: string; candidatePath?: string; candidateSha?: string; originalSha?: string; summary?: string;
+  }): void {
+    this.db.prepare('INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)')
+      .run(`orchestration_run:${runId}`, JSON.stringify(state), Date.now());
+  }
+
+  recoverManagedRuns(): void {
+    const rows = this.db.prepare("SELECT key, value_json FROM app_settings WHERE key GLOB 'orchestration_run:*'").all() as DbRow[];
+    for (const row of rows) {
+      const run = safeParseJson<Parameters<KernelRepository['saveManagedRun']>[1] | null>(row.value_json, null);
+      if (!run || !['PREPARING', 'RUNNING', 'REVIEWING', 'PUBLISHING'].includes(run.phase) || !this.getSessionById(run.sessionId)) continue;
+      for (const id of run.threadIds) {
+        const thread = this.getThreadById(id);
+        if (thread?.sessionId === run.sessionId && thread.status !== 'FAILED') {
+          this.updateThread(id, { status: 'FAILED', latestLine: '执行中断，需核对候选，未自动重跑' });
+        }
+      }
+      const note = `本轮执行因重启而中断，未自动重跑。${run.candidateBranch ? `候选分支：${run.candidateBranch}。` : ''}${run.candidatePath ? `候选工作树：${run.candidatePath}。` : ''}${run.phase === 'PUBLISHING' ? '重启前有合入操作，请先核对实际 Git 提交。' : ''}`;
+      this.saveManagedRun(asString(row.key).slice('orchestration_run:'.length), { ...run, phase: 'INTERRUPTED', summary: note });
+      this.updateSession(run.sessionId, { planStatus: 'IDLE' });
+      this.addMessage({ sessionId: run.sessionId, senderId: 'system', senderName: '恢复检查', type: 'SYSTEM_EVENT', content: note, attachments: [] });
+    }
+  }
+
   private mapThreadRow(row: DbRow): ThreadNode {
     const targetFiles = safeParseJson<string[]>(row.target_files_json, []);
     const attachments = safeParseJson<Attachment[]>(row.attachments_json, []);
@@ -1246,6 +1272,29 @@ export class KernelRepository {
               ? 0
               : Math.max(30, Math.min(7200, Math.round(parsed.workerTimeoutSeconds)))
             : DEFAULT_MODEL_ROUTING_POLICY.workerTimeoutSeconds,
+        workerConcurrency:
+          typeof parsed.workerConcurrency === 'number' &&
+          Number.isFinite(parsed.workerConcurrency)
+            ? Math.max(1, Math.min(6, Math.round(parsed.workerConcurrency)))
+            : DEFAULT_MODEL_ROUTING_POLICY.workerConcurrency,
+        approvedVerificationChecksByWorkspace:
+          parsed.approvedVerificationChecksByWorkspace &&
+          typeof parsed.approvedVerificationChecksByWorkspace === 'object' &&
+          !Array.isArray(parsed.approvedVerificationChecksByWorkspace)
+            ? Object.fromEntries(
+                Object.entries(parsed.approvedVerificationChecksByWorkspace).flatMap(
+                  ([workspacePath, checks]) => {
+                    if (!workspacePath.trim() || !Array.isArray(checks)) return [];
+                    const validChecks = Array.from(
+                      new Set(checks.filter((check): check is 'test' | 'typecheck' | 'build' =>
+                        check === 'test' || check === 'typecheck' || check === 'build'
+                      )),
+                    );
+                    return validChecks.length > 0 ? [[workspacePath, validChecks]] : [];
+                  },
+                ),
+              )
+            : DEFAULT_MODEL_ROUTING_POLICY.approvedVerificationChecksByWorkspace,
         supervisorSystemPrompt:
           typeof parsed.supervisorSystemPrompt === 'string' &&
           parsed.supervisorSystemPrompt.trim()
@@ -1301,6 +1350,28 @@ export class KernelRepository {
               patch.workerTimeoutSeconds <= 0
                 ? 0
                 : Math.max(30, Math.min(7200, Math.round(patch.workerTimeoutSeconds))),
+          }
+        : {}),
+      ...(patch.workerConcurrency !== undefined && Number.isFinite(patch.workerConcurrency)
+        ? {
+            workerConcurrency: Math.max(1, Math.min(6, Math.round(patch.workerConcurrency))),
+          }
+        : {}),
+      ...(patch.approvedVerificationChecksByWorkspace !== undefined
+        ? {
+            approvedVerificationChecksByWorkspace: Object.fromEntries(
+              Object.entries(patch.approvedVerificationChecksByWorkspace).flatMap(
+                ([workspacePath, checks]) => {
+                  if (!workspacePath.trim() || !Array.isArray(checks)) return [];
+                  const validChecks = Array.from(
+                    new Set(checks.filter((check) =>
+                      check === 'test' || check === 'typecheck' || check === 'build'
+                    )),
+                  );
+                  return validChecks.length > 0 ? [[workspacePath, validChecks]] : [];
+                },
+              ),
+            ),
           }
         : {}),
       ...(patch.supervisorPreferredModel !== undefined

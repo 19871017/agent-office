@@ -66,6 +66,10 @@ export interface ModelRoutingPolicy {
   workerCliOnly: boolean;
   /** 子 Agent 单任务超时保护秒数（默认 600 秒 = 10 分钟；设为 0 表示不限时） */
   workerTimeoutSeconds: number;
+  /** 最大并行子 Agent 数量（默认 3，范围 1–6） */
+  workerConcurrency?: number;
+  /** 按工作区显式批准的自动验证脚本 */
+  approvedVerificationChecksByWorkspace?: Record<string, Array<'test' | 'typecheck' | 'build'>>;
   /** 可选：手工指定主控偏好的旗舰模型 ID */
   supervisorPreferredModel?: string;
   /** 皇冠主控管理者人设（规划与直答的系统提示词） */
@@ -87,6 +91,8 @@ export const DEFAULT_MODEL_ROUTING_POLICY: ModelRoutingPolicy = {
   maxTokensPerModel: 0,
   workerCliOnly: true,
   workerTimeoutSeconds: 600,
+  workerConcurrency: 3,
+  approvedVerificationChecksByWorkspace: {},
   supervisorSystemPrompt: DEFAULT_SUPERVISOR_SYSTEM_PROMPT,
   workerDispatchPreface: DEFAULT_WORKER_DISPATCH_PREFACE,
   manualFallback: null,
