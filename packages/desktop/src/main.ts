@@ -242,6 +242,8 @@ function createMainWindow(urlToLoad: string): BrowserWindow {
 }
 
 function registerIpcHandlers(): void {
+  ipcMain.handle('desktop:get-app-version', () => app.getVersion());
+
   ipcMain.handle('desktop:select-workspace', async () => {
     const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
     const result = owner

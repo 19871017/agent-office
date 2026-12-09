@@ -21,6 +21,7 @@ contextBridge.exposeInMainWorld('agentOfficeDesktop', {
     ipcRenderer.invoke('desktop:select-workspace'),
   openExternal: (url: string): Promise<void> =>
     ipcRenderer.invoke('desktop:open-external', url),
+  getAppVersion: (): Promise<string> => ipcRenderer.invoke('desktop:get-app-version'),
   onMenuAction: (callback: (action: DesktopMenuAction) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, action: DesktopMenuAction) => {
       callback(action);
