@@ -65,6 +65,16 @@ export interface ProposedTask {
   targetFiles: string[];
   /** 建议执行顺序 */
   estimatedOrder?: number;
+  /** 必须先通过验证的任务 ID */
+  dependsOn?: string[];
+  /** 在任务图中的职责 */
+  role?: 'design' | 'implement' | 'verify' | 'docs';
+  /** 工作区内允许修改的相对路径；空数组表示只读 */
+  writeScope?: string[];
+  /** 可验证的验收要求 */
+  acceptanceCriteria?: string[];
+  /** 验收时预期可见的产物 */
+  expectedArtifacts?: string[];
 }
 
 /**
@@ -75,6 +85,17 @@ export interface PlanPayload {
   planId: string;
   /** 方案当前审批状态 */
   status: 'PENDING' | 'APPROVED' | 'REVISION_REQUESTED' | 'CANCELLED';
+  /** 发起规划的用户消息，而非确认或修订消息 */
+  originMessageId?: string;
+  /** 原始指令和本轮附件的持久化快照 */
+  originalGoal?: string;
+  attachmentIds?: string[];
+  /** 原始请求是否禁用前置技能 */
+  disablePrerequisites?: boolean;
+  /** 生成后应按严格任务图验证的方案版本 */
+  graphVersion?: 1;
+  /** 规划阶段的失败与跳过原因；有阻塞时不产生拟派发任务 */
+  planningDiagnostics?: string[];
   /** 本次规划匹配挂载的 Skill 名称 */
   skillName?: string;
   /** 本次规划生效的前置技能名称列表 */
@@ -674,6 +695,10 @@ export interface UpdateModelRoutingPolicyRequest {
   workerCliOnly?: boolean;
   /** 子 Agent 单任务超时保护秒数（0 表示不限时，>0 范围建议 30~7200 秒） */
   workerTimeoutSeconds?: number;
+  /** 最大并行子 Agent 数量（范围 1–6） */
+  workerConcurrency?: number;
+  /** 按工作区显式批准的自动验证脚本 */
+  approvedVerificationChecksByWorkspace?: Record<string, Array<'test' | 'typecheck' | 'build'>>;
   supervisorPreferredModel?: string;
   /** 皇冠主控管理者人设（规划与直答的系统提示词） */
   supervisorSystemPrompt?: string;

@@ -176,8 +176,10 @@ const DispatchEdgeComponent: React.FC<EdgeProps<DispatchFlowEdge>> = ({
       : status === 'RUNNING'
         ? '并行执行'
         : status === 'REVIEWING'
-          ? '回传验收'
-          : null;
+          ? '正在回传'
+          : status === 'PENDING'
+            ? '等待派发'
+            : null;
 
   return (
     <>

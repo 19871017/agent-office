@@ -922,7 +922,7 @@ const ExecutionFeedbackCard: React.FC<{
                 ) : (
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                 )}
-                <span>{deliveryCheck.passed ? '交付已落地' : '交付待核实'}</span>
+                <span>{deliveryCheck.passed ? '检测到交付产物' : '交付待核实'}</span>
               </span>
               {deliveryCheck.checks
                 .filter((c) => c.required || c.ok)
