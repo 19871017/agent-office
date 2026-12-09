@@ -1,4 +1,4 @@
-# AgentFlagship (`v1.0.0`)
+# AgentFlagship (`v1.0.1`)
 
 > [!IMPORTANT]
 > **版权声明与非商业使用限定（Copyright & Non-Commercial Notice）**
@@ -14,7 +14,7 @@
 
 ## 完整版桌面程序下载
 
-- **macOS (Apple Silicon `arm64`) 完整版安装包**：前往 [GitHub Release v1.0.0](https://github.com/19871017/agent-office/releases/tag/v1.0.0) 下载 `AgentFlagship-1.0.0-arm64.dmg`，双击打开后将 `AgentFlagship.app` 拖入「应用程序（Applications）」文件夹即可使用。
+- **macOS (Apple Silicon `arm64`) 完整版安装包**：前往 [GitHub Release v1.0.1](https://github.com/19871017/agent-office/releases/tag/v1.0.1) 下载 `AgentFlagship-1.0.1-arm64.dmg`，双击打开后将 `AgentFlagship.app` 拖入「应用程序（Applications）」文件夹即可使用。
 - **macOS 首次打开提示说明**：当前个人完整版暂未接入 Apple Developer 商业付费公证签名；如首次启动时系统提示“无法验证开发者”或“已损坏”，在终端执行以下命令移除隔离属性后即可正常打开：
   ```bash
   xattr -cr /Applications/AgentFlagship.app
@@ -22,7 +22,7 @@
 
 ---
 
-## 解决的核心痛点与 v1.0.0 核心特性
+## 解决的核心痛点与 v1.0.1 核心特性
 
 1. **12 款大厂 CLI 预集成与一键 API 预设**
    - 自动扫描本机已安装的 **Claude Code**、**Codex CLI**、**OpenCode**、**Aider**、**Antigravity (`agy`)**、**Grok (`grok`)**、**Cursor**、**Tencent CodeBuddy / WorkBuddy**、**Gemini**、**Qwen Code**、**Kimi Code** 与 **GitHub Copilot**，支持各家原版 App Icon 瓷砖可视化纳管。
@@ -92,7 +92,7 @@ pnpm package:mac      # 一键打包 macOS .app 与 .dmg 安装镜像
 日常 UI/交互优化与 Bug 修复按 `PATCH` 位递增，仅在引入成体系的重大架构或核心引擎特性时晋升 `MINOR` 位：
 
 - **`v1.0.0`**（✅ 已发布）：**AgentFlagship** 正式版 — 全新旗舰品牌、秒开启动、全局阅读字号优化、极简 2D 链路拓扑、暗标背景画布与 12 款大厂 CLI 协同引擎
-- **`v1.0.1`**：桌面端窗口尺寸与位置持久化、系统托盘快速唤起与运行状态自检
+- **`v1.0.1`**（✅ 当前版本）：正式版后续体验修复 — 任务总结极简折叠、工作汇报一问一答化、底部状态栏静默聚合、12 款 CLI 品牌补强与左侧折叠按钮就近迁移
 - **`v1.1.0`**：多项目并行工作台（多标签工作区同时驻留调度）与可视化 Skill / MCP 插件工作流生态
 
 ---
