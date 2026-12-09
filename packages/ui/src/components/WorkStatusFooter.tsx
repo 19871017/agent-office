@@ -1,5 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { Crown, Loader2, RefreshCw } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronUp, Crown, Loader2, RefreshCw, X } from 'lucide-react';
 import type { AgentInfo, AgentModelQuota, ThreadNode } from '@agent-office/shared';
 import { useOfficeStore } from '../store/useOfficeStore';
 import { CliBrandIcon, getCliTheme } from '../utils/cliTheme';
@@ -22,12 +22,6 @@ interface AgentQuotaItem {
   isBusy: boolean;
 }
 
-interface TooltipAnchorState {
-  item: AgentQuotaItem;
-  centerX: number;
-  topY: number;
-}
-
 const ACTIVE_AGENT_STATUSES = new Set([
   'RUNNING',
   'REWORKING',
@@ -42,11 +36,12 @@ const ACTIVE_THREAD_STATUSES = new Set([
   'REWORKING',
 ]);
 
+const MAX_INLINE_BUSY_CHIPS = 2;
+
 /**
- * 工作窗口底部极简 IDE 状态栏（26px）：
- * - 左区承接 MCP / 内核实时连接呼吸灯（断线可点击重连）与运行态计数
- * - 中区扁平呈现各个 Agent 当前模型与实时已用 Token，悬停弹出 fixed 详情浮卡
- * - 点击状态项聚焦关联工作线程或向输入框插入 @Agent 点名
+ * 工作窗口底部极简 IDE 状态栏（30px）：
+ * - 左区：MCP 连接态呼吸灯（断线可点击重连）+ 活跃 Agent 自动冒泡（空闲时仅展示主指挥极简摘要）
+ * - 右区：聚合监控入口（点击向上弹出完整 Agent 列表与 Token 明细 Popover）+ 快捷刷新按钮
  */
 export const WorkStatusFooter: React.FC = () => {
   const agents = useOfficeStore((s) => s.agents);
@@ -60,8 +55,34 @@ export const WorkStatusFooter: React.FC = () => {
   const selectThread = useOfficeStore((s) => s.selectThread);
   const refreshAgentQuotas = useOfficeStore((s) => s.refreshAgentQuotas);
 
-  const [hovered, setHovered] = useState<TooltipAnchorState | null>(null);
-  const hoverClearTimer = useRef<number | null>(null);
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!popoverOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        popoverRef.current?.contains(target) ||
+        triggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setPopoverOpen(false);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPopoverOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [popoverOpen]);
 
   const items = useMemo<AgentQuotaItem[]>(() => {
     const mapped = agents.map((agent) => {
@@ -88,7 +109,6 @@ export const WorkStatusFooter: React.FC = () => {
       };
     });
 
-    // 若全部已离线则展示全部以便用户感知配置，否则隐藏未安装且无历史线程的离线项保持精简
     const hasReady = mapped.some((i) => i.agent.installed || i.isBusy || i.latestThread);
     const visible = hasReady
       ? mapped.filter((i) => i.agent.installed || i.isBusy || Boolean(i.latestThread))
@@ -102,37 +122,17 @@ export const WorkStatusFooter: React.FC = () => {
     });
   }, [agents, customAgents, providers, ptyBuffers, threads]);
 
-  const busyCount = items.filter((i) => i.isBusy).length;
+  const busyItems = useMemo(() => items.filter((i) => i.isBusy), [items]);
+  const busyCount = busyItems.length;
   const readyCount = items.filter((i) => i.agent.installed).length;
+  const totalUsedTokens = useMemo(
+    () => items.reduce((sum, item) => sum + (item.quota.usedTokens ?? 0), 0),
+    [items],
+  );
+  const primaryIdleItem = items[0] ?? null;
 
-  const openTooltipForEl = (item: AgentQuotaItem, el: HTMLElement) => {
-    if (hoverClearTimer.current !== null) {
-      window.clearTimeout(hoverClearTimer.current);
-      hoverClearTimer.current = null;
-    }
-    const rect = el.getBoundingClientRect();
-    const minCenter = 152;
-    const maxCenter =
-      typeof window !== 'undefined' ? Math.max(minCenter, window.innerWidth - 152) : rect.left;
-    const centerX = Math.min(maxCenter, Math.max(minCenter, rect.left + rect.width / 2));
-    setHovered({
-      item,
-      centerX,
-      topY: rect.top,
-    });
-  };
-
-  const scheduleTooltipClose = () => {
-    if (hoverClearTimer.current !== null) {
-      window.clearTimeout(hoverClearTimer.current);
-    }
-    hoverClearTimer.current = window.setTimeout(() => {
-      setHovered(null);
-      hoverClearTimer.current = null;
-    }, 80);
-  };
-
-  const handleChipClick = (item: AgentQuotaItem) => {
+  const handleItemClick = (item: AgentQuotaItem) => {
+    setPopoverOpen(false);
     const targetThread = item.activeThread ?? item.latestThread;
     if (targetThread) {
       selectThread(targetThread.id, true, true, 'terminal');
@@ -144,11 +144,6 @@ export const WorkStatusFooter: React.FC = () => {
       }),
     );
   };
-
-  const hoveredTone = hovered
-    ? getUsageVisualTone(hovered.item.quota.usedTokens, hovered.item.isBusy)
-    : null;
-  const hoveredReset = hovered ? formatResetCountdown(hovered.item.quota.resetAt) : null;
 
   const syncMeta =
     wsStatus === 'connected'
@@ -162,14 +157,14 @@ export const WorkStatusFooter: React.FC = () => {
       data-testid="work-status-footer"
       className="h-[30px] shrink-0 bg-ao-rail border-t border-ao-hairline px-3 flex items-center justify-between gap-2 text-[12px] select-none z-20"
     >
-      {/* 左侧：MCP 连接态呼吸灯 + 活跃进程计数 */}
-      <div className="flex items-center gap-2 shrink-0">
+      {/* 左侧：MCP 连接态 + 活跃冒泡（空闲时仅显示主指挥极简摘要） */}
+      <div className="flex items-center gap-2 min-w-0 flex-1">
         {wsStatus === 'disconnected' ? (
           <button
             type="button"
             onClick={() => void bootstrap()}
             title="连接已断开，点击重新连接调度内核"
-            className="h-[22px] px-1.5 rounded hover:bg-ao-hover flex items-center gap-1.5 text-[12px] font-medium cursor-pointer transition-colors"
+            className="h-[22px] px-1.5 rounded hover:bg-ao-hover flex items-center gap-1.5 text-[12px] font-medium cursor-pointer transition-colors shrink-0"
             style={{ color: syncMeta.color }}
           >
             <span
@@ -180,7 +175,7 @@ export const WorkStatusFooter: React.FC = () => {
           </button>
         ) : (
           <div
-            className="flex items-center gap-1.5 text-[12px] text-ao-secondary font-medium"
+            className="flex items-center gap-1.5 text-[12px] text-ao-secondary font-medium shrink-0"
             title={`调度内核状态: ${syncMeta.text}`}
           >
             <span
@@ -191,121 +186,142 @@ export const WorkStatusFooter: React.FC = () => {
           </div>
         )}
 
-        <span className="h-3.5 w-[1px] bg-ao-hairline hidden sm:inline-block" aria-hidden="true" />
+        <span className="h-3.5 w-[1px] bg-ao-hairline shrink-0 hidden sm:inline-block" aria-hidden="true" />
 
-        <span className="hidden sm:inline text-[12px] font-mono-tabular text-ao-muted">
-          运行 {busyCount}/{readyCount}
-        </span>
-      </div>
-
-      {/* 中央 Agent 模型与实时已用 Token 扁平遥测条 */}
-      <div className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar">
-        {items.length === 0 ? (
-          <span className="text-[12px] text-ao-muted font-mono-tabular">
-            暂无已注册的 Agent 成员
-          </span>
-        ) : (
-          items.map((item) => {
-            const { agent, quota, isBusy } = item;
-            const theme = getCliTheme(agent.id || agent.name, agent.kind);
-            const tone = getUsageVisualTone(quota.usedTokens, isBusy);
-            const usedLabel = formatUsedTokensLabel(quota.usedTokens);
-
-            return (
-              <button
-                key={agent.id}
-                type="button"
-                data-testid={`footer-agent-quota-${agent.id}`}
-                data-active={isBusy ? 'true' : 'false'}
-                data-quota-level={tone.level}
-                onClick={() => handleChipClick(item)}
-                onMouseEnter={(e) => openTooltipForEl(item, e.currentTarget)}
-                onMouseLeave={scheduleTooltipClose}
-                onFocus={(e) => openTooltipForEl(item, e.currentTarget)}
-                onBlur={scheduleTooltipClose}
-                className="h-[22px] px-2 rounded hover:bg-ao-hover transition-colors flex items-center gap-1.5 shrink-0 cursor-pointer"
-                style={{
-                  backgroundColor: isBusy ? theme.softBg : undefined,
-                }}
-              >
-                {/* 品牌图标 + 活跃状态指示 */}
-                <span className="relative flex items-center justify-center shrink-0">
-                  <CliBrandIcon
-                    agentIdOrName={agent.id || agent.name}
-                    kind={agent.kind}
-                    size={12}
-                  />
-                  {isBusy && (
+        {/* 活跃自动冒泡 / 空闲静默摘要 */}
+        <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
+          {busyCount > 0 ? (
+            <>
+              {busyItems.slice(0, MAX_INLINE_BUSY_CHIPS).map((item) => {
+                const { agent, quota } = item;
+                const theme = getCliTheme(agent.id || agent.name, agent.kind);
+                return (
+                  <button
+                    key={agent.id}
+                    type="button"
+                    data-testid={`footer-busy-chip-${agent.id}`}
+                    onClick={() => handleItemClick(item)}
+                    title={`点击定位 ${agent.displayName} 实时终端`}
+                    className="h-[22px] px-2 rounded flex items-center gap-1.5 min-w-0 max-w-[240px] cursor-pointer transition-colors hover:brightness-95"
+                    style={{ backgroundColor: theme.softBg }}
+                  >
+                    <CliBrandIcon
+                      agentIdOrName={agent.id || agent.name}
+                      kind={agent.kind}
+                      size={12}
+                    />
                     <Loader2
-                      className="w-3 h-3 animate-spin ml-0.5 shrink-0"
+                      className="w-3 h-3 animate-spin shrink-0"
                       style={{ color: theme.brandColor }}
                     />
-                  )}
-                </span>
-
-                {/* Agent 名称 + 皇冠 */}
-                <span className="text-[12px] font-medium text-ao-primary flex items-center gap-0.5 shrink-0">
-                  <span>{agent.displayName}</span>
-                  {agent.isSupervisor && (
-                    <Crown className="w-3 h-3 text-amber-500 shrink-0" />
-                  )}
-                </span>
-
-                {isBusy && (
-                  <span
-                    className="px-1 py-[1px] rounded text-[10px] font-medium leading-none shrink-0"
-                    style={{
-                      color: theme.brandColor,
-                    }}
-                  >
-                    使用中
-                  </span>
-                )}
-
-                <span className="text-ao-muted text-[11px]">·</span>
-
-                {/* 当前使用模型 */}
-                <span
-                  data-testid={`footer-agent-model-${agent.id}`}
-                  className="text-[12px] font-mono-tabular text-ao-secondary truncate max-w-[126px]"
-                  title={quota.modelId}
+                    <span className="text-[12px] font-medium text-ao-primary truncate">
+                      {agent.displayName}
+                    </span>
+                    <span className="text-ao-muted text-[11px] shrink-0">·</span>
+                    <span className="text-[11.5px] font-mono-tabular text-ao-secondary truncate">
+                      {formatShortModelName(quota.modelId)}
+                    </span>
+                  </button>
+                );
+              })}
+              {busyCount > MAX_INLINE_BUSY_CHIPS && (
+                <button
+                  type="button"
+                  onClick={() => setPopoverOpen((v) => !v)}
+                  className="h-[22px] px-1.5 rounded bg-ao-elevated hover:bg-ao-hover text-[11px] font-mono-tabular text-ao-secondary shrink-0 cursor-pointer transition-colors"
                 >
-                  {formatShortModelName(quota.modelId)}
-                </span>
-
-                {(item.activeThread?.thinkingLevel ??
-                  item.latestThread?.thinkingLevel ??
-                  quota.thinkingLevel) && (
-                  <ThinkingLevelBadge
-                    level={
-                      (item.activeThread?.thinkingLevel ??
-                        item.latestThread?.thinkingLevel ??
-                        quota.thinkingLevel)!
-                    }
-                    compact
-                    reason={
-                      item.activeThread?.thinkingReason ?? item.latestThread?.thinkingReason
-                    }
-                    testId={`footer-agent-thinking-${agent.id}`}
-                  />
+                  +{busyCount - MAX_INLINE_BUSY_CHIPS} 运行中
+                </button>
+              )}
+            </>
+          ) : primaryIdleItem ? (
+            <button
+              type="button"
+              onClick={() => setPopoverOpen((v) => !v)}
+              title="点击展开全部 Agent 监控面板"
+              className="h-[22px] px-1.5 rounded hover:bg-ao-hover flex items-center gap-1.5 min-w-0 max-w-[280px] text-ao-secondary hover:text-ao-primary cursor-pointer transition-colors"
+            >
+              <CliBrandIcon
+                agentIdOrName={primaryIdleItem.agent.id || primaryIdleItem.agent.name}
+                kind={primaryIdleItem.agent.kind}
+                size={12}
+              />
+              <span className="font-medium text-ao-primary truncate flex items-center gap-1">
+                <span className="truncate">{primaryIdleItem.agent.displayName}</span>
+                {primaryIdleItem.agent.isSupervisor && (
+                  <Crown className="w-3 h-3 text-amber-500 shrink-0" />
                 )}
-
-                {/* 实时已用 Token 文本 */}
-                <span
-                  data-testid={`footer-agent-usage-${agent.id}`}
-                  className="text-[12px] font-mono-tabular font-medium shrink-0"
-                  style={{ color: tone.color }}
-                >
-                  {usedLabel}
-                </span>
-              </button>
-            );
-          })
-        )}
+              </span>
+              <span className="text-ao-muted text-[11px] shrink-0">·</span>
+              <span className="text-[11.5px] font-mono-tabular text-ao-muted truncate">
+                {formatShortModelName(primaryIdleItem.quota.modelId)}
+              </span>
+            </button>
+          ) : (
+            <span className="text-[12px] text-ao-muted font-mono-tabular truncate">
+              暂无已注册的 Agent 成员
+            </span>
+          )}
+        </div>
       </div>
 
-      {/* 右侧手动刷新按钮 */}
+      {/* 右侧：聚合监控触发器 + 快捷刷新 */}
       <div className="flex items-center gap-1 shrink-0">
+        <button
+          ref={triggerRef}
+          type="button"
+          data-testid="footer-agents-popover-trigger"
+          aria-expanded={popoverOpen}
+          onClick={() => setPopoverOpen((v) => !v)}
+          title="展开/收起全部 Agent 运行与用量面板"
+          className={`h-[22px] px-2 rounded flex items-center gap-1.5 text-[12px] transition-colors cursor-pointer ${
+            popoverOpen
+              ? 'bg-ao-hover text-ao-primary'
+              : 'hover:bg-ao-hover text-ao-secondary hover:text-ao-primary'
+          }`}
+        >
+          {/* 微缩品牌图标栈（最多 3 个） */}
+          {items.length > 0 && (
+            <span className="hidden md:flex items-center -space-x-1 mr-0.5">
+              {items.slice(0, 3).map((item) => (
+                <span
+                  key={item.agent.id}
+                  className="w-4 h-4 rounded-full bg-ao-surface border border-ao-hairline flex items-center justify-center"
+                >
+                  <CliBrandIcon
+                    agentIdOrName={item.agent.id || item.agent.name}
+                    kind={item.agent.kind}
+                    size={10}
+                  />
+                </span>
+              ))}
+            </span>
+          )}
+
+          <span className="font-mono-tabular font-medium">
+            {busyCount > 0 ? (
+              <span className="text-ao-accent">运行 {busyCount}/{readyCount}</span>
+            ) : (
+              <span>{readyCount} 就绪</span>
+            )}
+          </span>
+
+          {totalUsedTokens > 0 && (
+            <>
+              <span className="text-ao-muted text-[11px] hidden sm:inline">·</span>
+              <span className="hidden sm:inline font-mono-tabular text-ao-muted">
+                {formatUsedTokensLabel(totalUsedTokens)}
+              </span>
+            </>
+          )}
+
+          <ChevronUp
+            className={`w-3.5 h-3.5 text-ao-muted transition-transform duration-150 ${
+              popoverOpen ? 'rotate-180 text-ao-primary' : ''
+            }`}
+          />
+        </button>
+
         <button
           type="button"
           data-testid="refresh-quotas-btn"
@@ -313,127 +329,163 @@ export const WorkStatusFooter: React.FC = () => {
           title="刷新各 Agent 当前模型与实时 Token 用量"
           disabled={refreshingQuotas}
           onClick={() => void refreshAgentQuotas()}
-          className="h-[22px] px-2 rounded hover:bg-ao-hover text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 transition-colors disabled:opacity-50 cursor-pointer"
+          className="h-[22px] w-[22px] rounded hover:bg-ao-hover text-ao-secondary hover:text-ao-primary flex items-center justify-center transition-colors disabled:opacity-50 cursor-pointer"
         >
           <RefreshCw className={`w-3 h-3 ${refreshingQuotas ? 'animate-spin text-ao-accent' : ''}`} />
-          <span className="hidden md:inline">刷新用量</span>
         </button>
       </div>
 
-      {/* 悬停遥测详情浮卡（fixed 定位，防止被底部滚动条裁切） */}
-      {hovered && hoveredTone && (
+      {/* 向上弹出的 Agent 实时监控面板（Popover） */}
+      {popoverOpen && (
         <div
-          data-testid="footer-quota-tooltip"
-          onMouseEnter={() => {
-            if (hoverClearTimer.current !== null) {
-              window.clearTimeout(hoverClearTimer.current);
-              hoverClearTimer.current = null;
-            }
-          }}
-          onMouseLeave={scheduleTooltipClose}
-          style={{
-            left: `${hovered.centerX}px`,
-            top: `${Math.max(12, hovered.topY - 8)}px`,
-            transform: 'translate(-50%, -100%)',
-          }}
-          className="fixed z-50 w-[304px] rounded-lg bg-ao-surface border border-ao-strong shadow-ao-modal p-3 text-[12.5px] pointer-events-auto"
+          ref={popoverRef}
+          data-testid="footer-agents-popover"
+          className="fixed bottom-[36px] right-3 z-50 w-[392px] max-w-[calc(100vw-24px)] rounded-xl bg-ao-surface border border-ao-strong shadow-ao-modal overflow-hidden flex flex-col"
         >
-          <div className="flex items-center justify-between gap-2 pb-2 border-b border-ao-hairline">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <CliBrandIcon
-                agentIdOrName={hovered.item.agent.id || hovered.item.agent.name}
-                kind={hovered.item.agent.kind}
-                size={13}
-              />
-              <span className="font-semibold text-ao-primary truncate">
-                {hovered.item.agent.displayName}
+          {/* 面板顶栏 */}
+          <div className="px-3.5 py-2.5 border-b border-ao-hairline flex items-center justify-between gap-2 bg-ao-rail/60">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[12.5px] font-semibold text-ao-primary">
+                Agent 运行与用量
               </span>
-              <span className="px-1 py-0.2 rounded bg-ao-elevated border border-ao-hairline text-[9.5px] font-mono-tabular text-ao-muted uppercase">
-                {hovered.item.agent.kind}
+              <span className="px-1.5 py-0.5 rounded bg-ao-elevated border border-ao-hairline text-[10.5px] font-mono-tabular text-ao-secondary">
+                运行 {busyCount}/{readyCount}
               </span>
-            </div>
-            <span
-              className="text-[10.5px] font-medium shrink-0"
-              style={{ color: hoveredTone.color }}
-            >
-              {hoveredTone.statusText}
-            </span>
-          </div>
-
-          <div className="mt-2 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-ao-muted shrink-0">当前模型</span>
-              <span className="font-mono-tabular text-ao-primary truncate">
-                {hovered.item.quota.modelId}
-              </span>
-            </div>
-
-            {(hovered.item.activeThread?.thinkingLevel ??
-              hovered.item.latestThread?.thinkingLevel ??
-              hovered.item.quota.thinkingLevel) && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-ao-muted shrink-0">思考强度</span>
-                <ThinkingLevelBadge
-                  level={
-                    (hovered.item.activeThread?.thinkingLevel ??
-                      hovered.item.latestThread?.thinkingLevel ??
-                      hovered.item.quota.thinkingLevel)!
-                  }
-                  reason={
-                    hovered.item.activeThread?.thinkingReason ??
-                    hovered.item.latestThread?.thinkingReason
-                  }
-                />
-              </div>
-            )}
-
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-ao-muted shrink-0">累计已用</span>
-              <span
-                className="font-mono-tabular font-semibold"
-                style={{ color: hoveredTone.color }}
-              >
-                {formatUsedTokensLabel(hovered.item.quota.usedTokens)}
-              </span>
-            </div>
-
-            {(hovered.item.quota.promptTokens !== undefined ||
-              hovered.item.quota.completionTokens !== undefined) && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-ao-muted shrink-0">输入 / 输出</span>
-                <span className="font-mono-tabular text-ao-secondary">
-                  {formatTokenCount(hovered.item.quota.promptTokens ?? 0)} /{' '}
-                  {formatTokenCount(hovered.item.quota.completionTokens ?? 0)}
+              {totalUsedTokens > 0 && (
+                <span className="text-[11px] font-mono-tabular text-ao-muted truncate">
+                  共 {formatUsedTokensLabel(totalUsedTokens)}
                 </span>
-              </div>
-            )}
-
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-ao-muted shrink-0">额度模式</span>
-              <span className="font-mono-tabular text-ao-secondary">
-                {hovered.item.quota.unlimited !== false ? '无限额 · 实时累计' : '限额监测'}
-              </span>
+              )}
             </div>
-
-            {hoveredReset && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-ao-muted shrink-0">窗口重置</span>
-                <span className="font-mono-tabular text-ao-secondary">{hoveredReset}</span>
-              </div>
-            )}
-
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-ao-muted shrink-0">数据来源</span>
-              <span className="text-ao-secondary">
-                {getQuotaSourceLabel(hovered.item.quota.source)}
-              </span>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                disabled={refreshingQuotas}
+                onClick={() => void refreshAgentQuotas()}
+                title="刷新用量"
+                className="h-6 px-1.5 rounded hover:bg-ao-hover text-[11px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${refreshingQuotas ? 'animate-spin text-ao-accent' : ''}`} />
+                <span>刷新</span>
+              </button>
+              <button
+                type="button"
+                aria-label="关闭面板"
+                onClick={() => setPopoverOpen(false)}
+                className="h-6 w-6 rounded hover:bg-ao-hover text-ao-muted hover:text-ao-primary flex items-center justify-center cursor-pointer transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           </div>
 
-          <div className="mt-2 pt-1.5 border-t border-ao-hairline text-[11.5px] text-ao-muted">
-            {hovered.item.activeThread || hovered.item.latestThread
-              ? '点击此状态项可立即定位至该 Agent 实时终端'
-              : `点击可快捷插入 @${hovered.item.agent.name}`}
+          {/* 面板列表 */}
+          <div className="max-h-[360px] overflow-y-auto divide-y divide-ao-hairline/70">
+            {items.length === 0 ? (
+              <div className="px-4 py-6 text-center text-[12px] text-ao-muted">
+                暂无已注册的 Agent 成员
+              </div>
+            ) : (
+              items.map((item) => {
+                const { agent, quota, isBusy } = item;
+                const theme = getCliTheme(agent.id || agent.name, agent.kind);
+                const tone = getUsageVisualTone(quota.usedTokens, isBusy);
+                const usedLabel = formatUsedTokensLabel(quota.usedTokens);
+                const thinkingLevel =
+                  item.activeThread?.thinkingLevel ??
+                  item.latestThread?.thinkingLevel ??
+                  quota.thinkingLevel;
+                const thinkingReason =
+                  item.activeThread?.thinkingReason ?? item.latestThread?.thinkingReason;
+                const resetLabel = formatResetCountdown(quota.resetAt);
+
+                return (
+                  <button
+                    key={agent.id}
+                    type="button"
+                    data-testid={`footer-agent-quota-${agent.id}`}
+                    data-active={isBusy ? 'true' : 'false'}
+                    data-quota-level={tone.level}
+                    onClick={() => handleItemClick(item)}
+                    className="w-full px-3.5 py-2.5 text-left hover:bg-ao-hover/80 transition-colors cursor-pointer flex flex-col gap-1.5"
+                    style={{
+                      backgroundColor: isBusy ? theme.softBg : undefined,
+                    }}
+                  >
+                    {/* 第一行：身份 + 状态 + 累计 Token */}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <CliBrandIcon
+                          agentIdOrName={agent.id || agent.name}
+                          kind={agent.kind}
+                          size={14}
+                        />
+                        <span className="text-[12.5px] font-semibold text-ao-primary truncate">
+                          {agent.displayName}
+                        </span>
+                        {agent.isSupervisor && (
+                          <Crown className="w-3 h-3 text-amber-500 shrink-0" />
+                        )}
+                        {isBusy ? (
+                          <span
+                            className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded text-[10px] font-medium shrink-0"
+                            style={{ color: theme.brandColor }}
+                          >
+                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                            使用中
+                          </span>
+                        ) : !agent.installed ? (
+                          <span className="px-1.5 py-[1px] rounded bg-ao-elevated text-[10px] text-ao-muted shrink-0">
+                            未安装
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <span
+                        data-testid={`footer-agent-usage-${agent.id}`}
+                        className="text-[12px] font-mono-tabular font-semibold shrink-0"
+                        style={{ color: tone.color }}
+                      >
+                        {usedLabel}
+                      </span>
+                    </div>
+
+                    {/* 第二行：模型 + 思考强度 + 输入/输出或来源 */}
+                    <div className="flex items-center justify-between gap-2 pl-5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          data-testid={`footer-agent-model-${agent.id}`}
+                          className="text-[11.5px] font-mono-tabular text-ao-secondary truncate"
+                          title={quota.modelId}
+                        >
+                          {formatShortModelName(quota.modelId)}
+                        </span>
+                        {thinkingLevel && (
+                          <ThinkingLevelBadge
+                            level={thinkingLevel}
+                            compact
+                            reason={thinkingReason}
+                            testId={`footer-agent-thinking-${agent.id}`}
+                          />
+                        )}
+                      </div>
+
+                      <span className="text-[10.5px] font-mono-tabular text-ao-muted shrink-0">
+                        {quota.promptTokens !== undefined || quota.completionTokens !== undefined
+                          ? `入 ${formatTokenCount(quota.promptTokens ?? 0)} / 出 ${formatTokenCount(quota.completionTokens ?? 0)}`
+                          : resetLabel ?? getQuotaSourceLabel(quota.source)}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          {/* 面板底栏提示 */}
+          <div className="px-3.5 py-2 border-t border-ao-hairline bg-ao-rail/40 text-[11px] text-ao-muted flex items-center justify-between">
+            <span>点击任意 Agent 定位终端或插入 @点名</span>
+            <span className="font-mono-tabular">ESC 关闭</span>
           </div>
         </div>
       )}
