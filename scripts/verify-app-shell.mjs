@@ -25,11 +25,11 @@ const {
   fetchBuildInfo,
 } = await import('../packages/ui/src/utils/update.ts');
 
-assert.equal(normalizeAppVersion('v1.0.1'), '1.0.1');
+assert.equal(normalizeAppVersion('v1.0.2'), '1.0.2');
 assert.equal(normalizeAppVersion(' 1.2.3-beta.1 '), '1.2.3-beta.1');
 assert.ok(compareAppVersions('1.0.2', '1.0.1') > 0);
 assert.ok(compareAppVersions('1.1.0', '1.0.9') > 0);
-assert.ok(compareAppVersions('1.0.1', '1.0.1') === 0);
+assert.ok(compareAppVersions('1.0.2', '1.0.2') === 0);
 assert.ok(compareAppVersions('1.0.0', '1.0.1') < 0);
 
 const latestRelease = await checkForAppUpdate({
@@ -76,14 +76,14 @@ const buildInfo = await fetchBuildInfo(async () => ({
   ok: true,
   status: 200,
   json: async () => ({
-    version: 'v1.0.1',
+    version: 'v1.0.2',
     buildTime: '2026-12-09T10:00:00.000Z',
     gitCommit: 'abc1234',
     channel: 'stable',
   }),
 }));
 assert.deepEqual(buildInfo, {
-  version: '1.0.1',
+  version: '1.0.2',
   buildTime: '2026-12-09T10:00:00.000Z',
   gitCommit: 'abc1234',
   channel: 'stable',

@@ -1,4 +1,4 @@
-import { app, contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer } from 'electron';
 
 export type DesktopMenuAction =
   | 'new-session'
@@ -17,12 +17,11 @@ const platform: 'macos' | 'windows' | 'linux' =
 
 contextBridge.exposeInMainWorld('agentOfficeDesktop', {
   platform,
-  appVersion: app.getVersion(),
   selectWorkspaceDirectory: (): Promise<string | null> =>
     ipcRenderer.invoke('desktop:select-workspace'),
   openExternal: (url: string): Promise<void> =>
     ipcRenderer.invoke('desktop:open-external', url),
-  getAppVersion: (): string => app.getVersion(),
+  getAppVersion: (): Promise<string> => ipcRenderer.invoke('desktop:get-app-version'),
   onMenuAction: (callback: (action: DesktopMenuAction) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, action: DesktopMenuAction) => {
       callback(action);

@@ -17,7 +17,7 @@ export interface AgentOfficeDesktopBridge {
   selectWorkspaceDirectory?: () => Promise<string | null>;
   openExternal?: (url: string) => Promise<void>;
   onMenuAction?: (cb: (action: DesktopMenuAction) => void) => () => void;
-  getAppVersion?: () => string | null;
+  getAppVersion?: () => Promise<string | null>;
 }
 
 declare global {
@@ -55,12 +55,13 @@ export function isMacPlatform(): boolean {
 }
 
 /** 获取 Electron 主进程暴露的应用版本；浏览器预览返回 null。 */
-export function getAppVersion(): string | null {
+export async function getAppVersion(): Promise<string | null> {
   if (typeof window === 'undefined') return null;
-  const bridgeVersion = window.agentOfficeDesktop?.appVersion;
-  if (typeof bridgeVersion === 'string' && bridgeVersion.trim()) return bridgeVersion.trim();
+  const getVersion = window.agentOfficeDesktop?.getAppVersion;
+  if (typeof getVersion !== 'function') return null;
   try {
-    return window.agentOfficeDesktop?.getAppVersion?.() ?? null;
+    const value = await getVersion();
+    return typeof value === 'string' && value.trim() ? value.trim() : null;
   } catch {
     return null;
   }

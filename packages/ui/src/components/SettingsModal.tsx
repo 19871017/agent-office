@@ -1513,13 +1513,13 @@ const UpdateTab: React.FC = () => {
   });
   const [checking, setChecking] = useState(false);
   const [buildInfo, setBuildInfo] = useState<BuildInfo | null>(null);
-  const currentVersion = useMemo(
-    () => normalizeAppVersion(getAppVersion() || '1.0.1'),
-    [],
-  );
+  const [currentVersion, setCurrentVersion] = useState(normalizeAppVersion('1.0.2'));
 
   useEffect(() => {
     let cancelled = false;
+    void getAppVersion().then((version) => {
+      if (!cancelled && version) setCurrentVersion(normalizeAppVersion(version));
+    });
     void fetchBuildInfo().then((info) => {
       if (!cancelled) setBuildInfo(info);
     });
