@@ -660,7 +660,45 @@ function useSmoothStreamText(targetText: string, isStreaming: boolean): string {
   return targetText.slice(0, shownLen);
 }
 
-/** 工作任务汇报与模型原生回答卡片（支持实时流式展开、全文折叠、交付核验条与媒体预览） */
+/**
+ * 将后端拼接的“系统任务总结头 + #### 💬 执行说明与回答 + 真正正文”拆分：
+ * 台前直接呈现真正回答正文，系统总结与子任务清单收进可展开的过程详情。
+ */
+function splitFeedbackSummaryAndBody(report: string): {
+  processSummary: string;
+  answerBody: string;
+} {
+  const trimmed = report.trim();
+  if (!trimmed) return { processSummary: '', answerBody: '' };
+
+  // 匹配后端 orchestrator 拼接的标准分隔锚点（---\n#### 💬 ...）
+  const headingRegex = /(?:^|\n)(?:---\s*\n+)?####\s*💬[^\n]*\n?/;
+  const match = headingRegex.exec(trimmed);
+  if (!match || match.index === undefined) {
+    return { processSummary: '', answerBody: trimmed };
+  }
+
+  const before = trimmed.slice(0, match.index).trim();
+  const matchedHeading = match[0];
+  const after = trimmed.slice(match.index + matchedHeading.length).trim();
+
+  if (!after) {
+    return { processSummary: '', answerBody: trimmed };
+  }
+
+  // 若存在多个子任务回答块（仍有后续 #### 💬），保留首块标题便于区分不同 Agent
+  const hasMultipleAnswers = /(?:^|\n)####\s*💬/.test(after);
+  const answerBody = hasMultipleAnswers
+    ? `${matchedHeading.replace(/^\s*---\s*/, '').trim()}\n\n${after}`
+    : after;
+
+  return {
+    processSummary: before,
+    answerBody,
+  };
+}
+
+/** 工作任务汇报与模型原生回答卡片（极简模式：正文直出，核验与工程入口折叠按需展开） */
 const ExecutionFeedbackCard: React.FC<{
   message: ChatMessage;
 }> = ({ message }) => {
@@ -670,6 +708,7 @@ const ExecutionFeedbackCard: React.FC<{
   const activeSession = useOfficeStore((s) => s.activeSession);
   const threads = useOfficeStore((s) => s.threads);
   const [expanded, setExpanded] = useState(false);
+  const [showProcess, setShowProcess] = useState(false);
   const [showStreamingRawCode, setShowStreamingRawCode] = useState(false);
 
   const isStreaming = Boolean(message.streaming);
@@ -738,12 +777,19 @@ const ExecutionFeedbackCard: React.FC<{
       message.content.includes('未能通过') ||
       message.content.includes('⚠️'));
   const cleanedReport = sanitizeSupervisorReport(message.content, isStreaming);
-  const smoothReport = useSmoothStreamText(cleanedReport, isStreaming);
+  const { processSummary, answerBody } = useMemo(
+    () =>
+      isStreaming
+        ? { processSummary: '', answerBody: cleanedReport }
+        : splitFeedbackSummaryAndBody(cleanedReport),
+    [cleanedReport, isStreaming],
+  );
+  const smoothReport = useSmoothStreamText(answerBody, isStreaming);
   const streamSplit = useMemo(
     () => splitStreamingCodeFence(smoothReport, isStreaming),
     [smoothReport, isStreaming],
   );
-  const isLongReport = !isStreaming && cleanedReport.length > 700;
+  const isLongReport = !isStreaming && answerBody.length > 700;
   const barColor = isStreaming ? '#38BDF8' : hasWarning ? '#F59E0B' : '#10B981';
   const terminalThreadId =
     message.linkedThreadId ||
@@ -759,143 +805,156 @@ const ExecutionFeedbackCard: React.FC<{
     [deliveryCheck?.landedAssets],
   );
 
+  const hasProcessDrawer =
+    Boolean(processSummary) ||
+    Boolean(deliveryCheck && !isStreaming) ||
+    Boolean(message.linkedThreadId && !isStreaming) ||
+    Boolean(terminalThreadId);
+
   return (
     <div
       data-testid={`feedback-card-${message.id}`}
-      className="bg-ao-surface border border-ao-hairline rounded-lg overflow-hidden shadow-sm"
+      className="bg-ao-surface border border-ao-hairline rounded-xl overflow-hidden shadow-xs"
     >
-      <div
-        className={`h-[2px] w-full ${isStreaming ? 'animate-pulse' : ''}`}
-        style={{ backgroundColor: barColor }}
-      />
-      <div className="px-3.5 py-2.5 border-b border-ao-hairline flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 flex-1 text-[13.5px]">
-          <Crown className="w-4 h-4 text-amber-500 shrink-0" />
+      {/* 极简顶栏：只保留回复者、状态与时间，工程按钮与核验详情折叠至「过程与工具」 */}
+      <div className="px-3.5 py-2 border-b border-ao-hairline/70 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 flex-1 text-[13px]">
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${isStreaming ? 'animate-pulse' : ''}`}
+            style={{ backgroundColor: barColor }}
+          />
           <span className="font-semibold text-ao-primary break-words">
-            {message.senderName || '主控 Agent'} · 工作任务汇报
+            {message.senderName || '主控 Agent'}
           </span>
-          {isStreaming && (
-            <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full bg-sky-500/12 border border-sky-500/30 text-[11.5px] text-sky-600 dark:text-sky-300 font-medium shrink-0 whitespace-nowrap">
-              <span className="w-1.5 h-1.5 rounded-full bg-sky-500 animate-pulse" />
-              <span>流式输出中</span>
+          {isStreaming ? (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full bg-sky-500/12 border border-sky-500/30 text-[11px] text-sky-600 dark:text-sky-300 font-medium shrink-0 whitespace-nowrap">
+              <span>回复中</span>
             </span>
-          )}
-          <span className="text-[12px] text-ao-muted font-mono-tabular shrink-0 whitespace-nowrap">
+          ) : hasWarning ? (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full bg-amber-500/12 border border-amber-500/30 text-[11px] text-amber-700 dark:text-amber-300 font-medium shrink-0 whitespace-nowrap">
+              <span>需关注</span>
+            </span>
+          ) : null}
+          <span className="text-[11.5px] text-ao-muted font-mono-tabular shrink-0 whitespace-nowrap">
             {formatTimeHms(message.timestamp)}
           </span>
         </div>
-        <div className="flex flex-wrap items-center gap-1.5 shrink-0 ml-auto">
+        <div className="flex items-center gap-1.5 shrink-0 ml-auto">
           {isLongReport && (
             <button
               type="button"
               onClick={() => setExpanded((v) => !v)}
-              className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              className="h-6 px-2 rounded-md bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 whitespace-nowrap cursor-pointer"
             >
               <span>{expanded ? '收起' : '展开全文'}</span>
               <ChevronDown
-                className={`w-3.5 h-3.5 transition-transform ${expanded ? 'rotate-180' : ''}`}
+                className={`w-3 h-3 transition-transform ${expanded ? 'rotate-180' : ''}`}
               />
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => openStageFloat('2d')}
-            className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 whitespace-nowrap cursor-pointer"
-          >
-            <LayoutGrid className="w-3.5 h-3.5 text-ao-accent" />
-            <span>2D 路由</span>
-          </button>
-          {message.linkedThreadId && !isStreaming && (
+          {hasProcessDrawer && (
             <button
               type="button"
-              data-testid="feedback-open-worktree-btn"
-              onClick={() => selectThread(message.linkedThreadId!, true, true, 'receipt')}
-              className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-emerald-600 dark:text-emerald-400 hover:text-ao-primary flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              onClick={() => setShowProcess((v) => !v)}
+              className="h-6 px-2 rounded-md bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[11.5px] text-ao-muted hover:text-ao-primary flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              title="查看执行过程、交付核验与终端入口"
             >
-              <Check className="w-3.5 h-3.5" />
-              <span>代码工作树</span>
-            </button>
-          )}
-          {terminalThreadId && (
-            <button
-              type="button"
-              data-testid="feedback-open-terminal-btn"
-              onClick={() => selectThread(terminalThreadId, true, true, 'terminal')}
-              className="h-7 px-2.5 rounded bg-ao-canvas hover:bg-ao-active border border-ao-hairline text-[12px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 whitespace-nowrap cursor-pointer"
-            >
-              <Terminal className="w-3.5 h-3.5 text-ao-accent" />
-              <span>实时终端</span>
+              <span>{showProcess ? '收起过程' : '过程与工具'}</span>
+              <ChevronDown
+                className={`w-3 h-3 transition-transform ${showProcess ? 'rotate-180' : ''}`}
+              />
             </button>
           )}
         </div>
       </div>
-      {deliveryCheck && !isStreaming && (
-        <div
-          data-testid={`delivery-check-bar-${message.id}`}
-          className="px-3.5 py-1.5 border-b border-ao-hairline bg-ao-canvas/70 flex flex-wrap items-center gap-1.5 text-[11px]"
-        >
-          <span
-            className={`inline-flex items-center gap-1 font-medium ${
-              deliveryCheck.passed
-                ? 'text-emerald-600 dark:text-emerald-400'
-                : 'text-amber-600 dark:text-amber-400'
-            }`}
-            title={deliveryCheck.summary}
-          >
-            {deliveryCheck.passed ? (
-              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-            ) : (
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+
+      {/* 可展开的「过程与工具」抽屉（默认收起，保持主界面清爽） */}
+      {showProcess && hasProcessDrawer && (
+        <div className="px-3.5 py-2.5 border-b border-ao-hairline bg-ao-canvas/70 space-y-2 text-[11.5px]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => openStageFloat('2d')}
+              className="h-6 px-2 rounded bg-ao-surface hover:bg-ao-active border border-ao-hairline text-[11.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 whitespace-nowrap cursor-pointer"
+            >
+              <LayoutGrid className="w-3 h-3 text-ao-accent" />
+              <span>2D 路由</span>
+            </button>
+            {message.linkedThreadId && !isStreaming && (
+              <button
+                type="button"
+                data-testid="feedback-open-worktree-btn"
+                onClick={() => selectThread(message.linkedThreadId!, true, true, 'receipt')}
+                className="h-6 px-2 rounded bg-ao-surface hover:bg-ao-active border border-ao-hairline text-[11.5px] text-emerald-600 dark:text-emerald-400 hover:text-ao-primary flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              >
+                <Check className="w-3 h-3" />
+                <span>代码工作树</span>
+              </button>
             )}
-            <span>{deliveryCheck.passed ? '交付已落地' : '交付待核实'}</span>
-          </span>
-          {deliveryCheck.checks
-            .filter((c) => c.required || c.ok)
-            .map((c) => (
+            {terminalThreadId && (
+              <button
+                type="button"
+                data-testid="feedback-open-terminal-btn"
+                onClick={() => selectThread(terminalThreadId, true, true, 'terminal')}
+                className="h-6 px-2 rounded bg-ao-surface hover:bg-ao-active border border-ao-hairline text-[11.5px] text-ao-secondary hover:text-ao-primary flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              >
+                <Terminal className="w-3 h-3 text-ao-accent" />
+                <span>实时终端</span>
+              </button>
+            )}
+          </div>
+
+          {deliveryCheck && !isStreaming && (
+            <div
+              data-testid={`delivery-check-bar-${message.id}`}
+              className="flex flex-wrap items-center gap-1.5 text-[11px]"
+            >
               <span
-                key={c.kind}
-                title={c.detail}
-                className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border text-[10.5px] font-mono-tabular ${
-                  c.ok
-                    ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
-                    : 'bg-amber-500/12 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                className={`inline-flex items-center gap-1 font-medium ${
+                  deliveryCheck.passed
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-amber-600 dark:text-amber-400'
                 }`}
+                title={deliveryCheck.summary}
               >
-                <span>{c.ok ? '✓' : '✕'}</span>
-                <span>{c.label}</span>
-                {typeof c.count === 'number' && c.count > 0 && <span>({c.count})</span>}
-              </span>
-            ))}
-          {previewableAssets.map((asset) => {
-            const assetUrl = buildWorkspaceAssetUrl(
-              asset.path,
-              activeSession?.id,
-              message.linkedThreadId,
-            );
-            if (!assetUrl) return null;
-            return (
-              <a
-                key={asset.path}
-                href={assetUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                title={`点击在新窗口预览工作区文件：${asset.path}`}
-                className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded border border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 text-[10.5px] font-mono-tabular"
-              >
-                {asset.kind === 'image' ? (
-                  <ImageIcon className="w-3 h-3 shrink-0" />
+                {deliveryCheck.passed ? (
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                 ) : (
-                  <Eye className="w-3 h-3 shrink-0" />
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                 )}
-                <span className="max-w-[140px] truncate">{asset.path}</span>
-                <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-80" />
-              </a>
-            );
-          })}
+                <span>{deliveryCheck.passed ? '交付已落地' : '交付待核实'}</span>
+              </span>
+              {deliveryCheck.checks
+                .filter((c) => c.required || c.ok)
+                .map((c) => (
+                  <span
+                    key={c.kind}
+                    title={c.detail}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border text-[10.5px] font-mono-tabular ${
+                      c.ok
+                        ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-amber-500/12 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    <span>{c.ok ? '✓' : '✕'}</span>
+                    <span>{c.label}</span>
+                    {typeof c.count === 'number' && c.count > 0 && <span>({c.count})</span>}
+                  </span>
+                ))}
+            </div>
+          )}
+
+          {processSummary && (
+            <div className="pt-1.5 border-t border-ao-hairline/70 ao-markdown text-[11.5px] text-ao-secondary">
+              <ReactMarkdown remarkPlugins={[remarkGfm]}>{processSummary}</ReactMarkdown>
+            </div>
+          )}
         </div>
       )}
+
+      {/* 核心回答正文区 */}
       <div
-        className={`px-3.5 py-2.5 ao-markdown text-[12.5px] overflow-y-auto ${
+        className={`px-3.5 py-3 ao-markdown text-[13px] overflow-y-auto ${
           expanded || isStreaming ? 'max-h-none' : 'max-h-[460px]'
         }`}
       >
@@ -951,6 +1010,36 @@ const ExecutionFeedbackCard: React.FC<{
           </>
         )}
       </div>
+      {previewableAssets.length > 0 && !isStreaming && (
+        <div className="px-3.5 py-2 border-t border-ao-hairline/70 bg-ao-canvas/40 flex flex-wrap items-center gap-1.5">
+          {previewableAssets.map((asset) => {
+            const assetUrl = buildWorkspaceAssetUrl(
+              asset.path,
+              activeSession?.id,
+              message.linkedThreadId,
+            );
+            if (!assetUrl) return null;
+            return (
+              <a
+                key={asset.path}
+                href={assetUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={`点击在新窗口预览工作区文件：${asset.path}`}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 text-[11px] font-mono-tabular"
+              >
+                {asset.kind === 'image' ? (
+                  <ImageIcon className="w-3 h-3 shrink-0" />
+                ) : (
+                  <Eye className="w-3 h-3 shrink-0" />
+                )}
+                <span className="max-w-[160px] truncate">{asset.path}</span>
+                <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-80" />
+              </a>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };
@@ -1018,6 +1107,7 @@ const PlanApprovalCard: React.FC<{
   const [feedback, setFeedback] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
+  const [cardExpanded, setCardExpanded] = useState(false);
 
   const cleanedPlanMarkdown = useMemo(
     () => sanitizePlanMarkdownForDisplay(plan.planMarkdown),
@@ -1036,12 +1126,50 @@ const PlanApprovalCard: React.FC<{
 
   const statusText =
     plan.status === 'APPROVED'
-      ? '已批准 · 正在派发'
+      ? '已批准'
       : plan.status === 'REVISION_REQUESTED'
-        ? '已提交修订意见'
+        ? '已提交修订'
         : plan.status === 'CANCELLED'
-          ? '方案已取消'
-          : '方案待确认';
+          ? '已取消'
+          : '待确认';
+
+  // 非待确认状态的方案书默认收起为单行极简胶囊，避免与下方正式回答形成双卡堆叠
+  if (!isPending && !cardExpanded) {
+    return (
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-ao-canvas/80 border border-ao-hairline/80 text-[12px]">
+        <div className="flex items-center gap-2 min-w-0">
+          <span
+            className="w-1.5 h-1.5 rounded-full shrink-0"
+            style={{ backgroundColor: topLineColor }}
+          />
+          <span className="text-ao-secondary font-medium truncate">
+            {plan.skillName ? `执行方案 [${plan.skillName}]` : '执行方案'}
+          </span>
+          <span style={{ color: topLineColor }} className="shrink-0 font-medium">
+            · {statusText}
+          </span>
+          {plan.proposedTasks.length > 0 && (
+            <span className="text-ao-muted font-mono-tabular shrink-0">
+              ({plan.proposedTasks.length} 项任务)
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setCardExpanded(true)}
+            className="text-[11.5px] text-ao-muted hover:text-ao-primary flex items-center gap-0.5 cursor-pointer whitespace-nowrap"
+          >
+            <span>展开方案</span>
+            <ChevronDown className="w-3 h-3" />
+          </button>
+          <span className="text-[11px] text-ao-muted font-mono-tabular whitespace-nowrap">
+            {formatTimeHms(message.timestamp)}
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   const handleApprove = async () => {
     setSubmitting(true);
@@ -1128,6 +1256,16 @@ const PlanApprovalCard: React.FC<{
           )}
         </div>
         <div className="flex items-center gap-2 shrink-0 ml-auto whitespace-nowrap">
+          {!isPending && (
+            <button
+              type="button"
+              onClick={() => setCardExpanded(false)}
+              className="text-[12px] text-ao-muted hover:text-ao-primary flex items-center gap-0.5 whitespace-nowrap cursor-pointer"
+            >
+              <span>收起方案</span>
+              <ChevronDown className="w-3.5 h-3.5 rotate-180" />
+            </button>
+          )}
           {hasDetails && plan.proposedTasks.length > 0 && (
             <button
               type="button"
@@ -1950,54 +2088,58 @@ export const GroupChat: React.FC = () => {
           {isEmptyState ? (
             <div className="flex-1 min-h-[120px]" />
           ) : (
-            <div className="py-5 space-y-5">
-              {mainChatMessages.map((msg) => {
-                // 1. 用户指令条目
+            <div className="py-5 space-y-4">
+              {mainChatMessages.map((msg, msgIndex) => {
+                // 1. 用户指令条目：右对齐主题色气泡，与左侧 Agent 回复形成清晰「一问一答」视觉分区
                 if (msg.type === 'USER_TEXT') {
                   return (
                     <div
                       key={msg.id}
-                      className="pl-3.5 border-l-2 border-ao-strong space-y-1.5"
+                      className={`flex flex-col items-end ${
+                        msgIndex > 0 ? 'pt-4 border-t border-ao-hairline/50' : ''
+                      }`}
                     >
-                      <div className="flex items-center gap-2">
-                        <span className="text-[12px] font-mono-tabular font-semibold text-ao-secondary uppercase tracking-wider">
-                          USER
-                        </span>
-                        <span className="text-[12px] text-ao-muted font-mono-tabular">
-                          {formatTimeHms(msg.timestamp)}
-                        </span>
-                        {msg.skillUsed && (
-                          <span className="text-[11.5px] px-1.5 py-0.2 rounded bg-ao-elevated border border-ao-hairline text-amber-700 dark:text-amber-300 font-mono-tabular">
-                            /skill:{msg.skillUsed}
+                      <div className="max-w-[84%] rounded-2xl rounded-tr-sm px-4 py-2.5 bg-ao-accent/10 border border-ao-accent/25 space-y-1.5">
+                        <div className="flex items-center justify-end gap-2">
+                          {msg.skillUsed && (
+                            <span className="text-[11px] px-1.5 py-0.2 rounded bg-ao-elevated border border-ao-hairline text-amber-700 dark:text-amber-300 font-mono-tabular">
+                              /skill:{msg.skillUsed}
+                            </span>
+                          )}
+                          <span className="text-[11px] font-semibold text-ao-accent">
+                            我
                           </span>
+                          <span className="text-[11px] text-ao-muted font-mono-tabular">
+                            {formatTimeHms(msg.timestamp)}
+                          </span>
+                        </div>
+                        <div className="text-[14.5px] text-ao-primary leading-[1.65] whitespace-pre-wrap break-words">
+                          {renderFormattedText(msg.content)}
+                        </div>
+
+                        {msg.attachments && msg.attachments.length > 0 && (
+                          <div className="pt-1 flex flex-wrap justify-end gap-1.5">
+                            {msg.attachments.map((att) => (
+                              <button
+                                key={att.id}
+                                type="button"
+                                onClick={() => setPreviewAttachment(att)}
+                                className="h-7 px-2.5 rounded-md bg-ao-surface hover:bg-ao-elevated border border-ao-hairline hover:border-ao-strong flex items-center gap-1.5 text-[11.5px] text-ao-secondary hover:text-ao-primary transition-colors cursor-pointer"
+                              >
+                                {att.kind === 'image' ? (
+                                  <ImageIcon className="w-3.5 h-3.5 text-emerald-500" />
+                                ) : (
+                                  <FileText className="w-3.5 h-3.5 text-ao-muted" />
+                                )}
+                                <span className="truncate max-w-[180px]">{att.originalName}</span>
+                                <span className="text-[10.5px] text-ao-muted font-mono-tabular">
+                                  {formatBytes(att.size)}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
                         )}
                       </div>
-                      <div className="text-[15px] text-ao-primary leading-[1.7] whitespace-pre-wrap break-words">
-                        {renderFormattedText(msg.content)}
-                      </div>
-
-                      {msg.attachments && msg.attachments.length > 0 && (
-                        <div className="pt-1 flex flex-wrap gap-1.5">
-                          {msg.attachments.map((att) => (
-                            <button
-                              key={att.id}
-                              type="button"
-                              onClick={() => setPreviewAttachment(att)}
-                              className="h-7 px-2.5 rounded-md bg-ao-surface hover:bg-ao-elevated border border-ao-hairline hover:border-ao-strong flex items-center gap-1.5 text-[11.5px] text-ao-secondary hover:text-ao-primary transition-colors cursor-pointer"
-                            >
-                              {att.kind === 'image' ? (
-                                <ImageIcon className="w-3.5 h-3.5 text-emerald-500" />
-                              ) : (
-                                <FileText className="w-3.5 h-3.5 text-ao-muted" />
-                              )}
-                              <span className="truncate max-w-[180px]">{att.originalName}</span>
-                              <span className="text-[10.5px] text-ao-muted font-mono-tabular">
-                                {formatBytes(att.size)}
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
                     </div>
                   );
                 }
@@ -2011,19 +2153,7 @@ export const GroupChat: React.FC = () => {
                   (msg.type === 'PLAN_APPROVAL_CARD' || msg.type === 'SUPERVISOR_PLAN') &&
                   msg.planPayload
                 ) {
-                  const sender = agentMap.get(msg.senderId);
-                  return (
-                    <div key={msg.id} className="space-y-1.5">
-                      <div className="flex items-center gap-1.5 text-[11.5px]">
-                        <Crown className="w-3.5 h-3.5 text-amber-500" />
-                        <span className="font-medium text-ao-primary">
-                          {msg.senderName || sender?.displayName || '皇冠主控'}
-                        </span>
-                        <span className="text-ao-muted">提交执行方案</span>
-                      </div>
-                      <PlanApprovalCard message={msg} plan={msg.planPayload} />
-                    </div>
-                  );
+                  return <PlanApprovalCard key={msg.id} message={msg} plan={msg.planPayload} />;
                 }
 
                 // 3. 主 Agent 工作任务完成汇报卡片（保留完整模型回答与代码块，支持展开全文）
