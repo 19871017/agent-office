@@ -158,6 +158,150 @@ export const BUILTIN_CLI_LIST: readonly BuiltinCliDefinition[] = [
     description: 'GitHub 官方独立终端编程 Agent，直接复用 GitHub Copilot 订阅与仓库协同流',
     roleTag: 'GitHub 协同工程师',
   },
+  {
+    id: 'goose',
+    name: 'goose',
+    displayName: 'Goose',
+    packageName: 'block-goose-cli',
+    installCommand:
+      process.platform === 'win32'
+        ? 'powershell -NoProfile -Command "irm https://github.com/aaif-goose/goose/releases/download/stable/download_cli.ps1 | iex"'
+        : 'curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash',
+    binaryName: 'goose',
+    description: 'Block / Linux Foundation 开源可扩展终端 Agent，支持多模型与 MCP 工具生态',
+    roleTag: '开源自动化工程师',
+  },
+  {
+    id: 'amp',
+    name: 'amp',
+    displayName: 'Amp',
+    packageName: '@ampcode/cli',
+    installCommand:
+      process.platform === 'win32'
+        ? 'npm install -g @ampcode/cli'
+        : 'curl -fsSL https://ampcode.com/install.sh | bash',
+    binaryName: 'amp',
+    description: 'Sourcegraph 官方编码智能体 CLI，擅长深度代码库检索、自主研究与复杂重构',
+    roleTag: '深度检索工程师',
+  },
+  {
+    id: 'droid',
+    name: 'droid',
+    displayName: 'Factory Droid',
+    packageName: 'factory-droid-cli',
+    installCommand:
+      process.platform === 'win32'
+        ? 'powershell -NoProfile -Command "irm https://app.factory.ai/cli/windows | iex"'
+        : 'curl -fsSL https://app.factory.ai/cli | sh',
+    binaryName: 'droid',
+    description: 'Factory AI 自主终端研发智能体，专注从需求拆解到 PR 交付的端到端工程流',
+    roleTag: '自主研发工程师',
+  },
+  {
+    id: 'kiro',
+    name: 'kiro',
+    displayName: 'Kiro CLI',
+    packageName: 'kiro-cli',
+    installCommand:
+      process.platform === 'win32'
+        ? 'powershell -NoProfile -Command "irm \'https://cli.kiro.dev/install.ps1\' | iex"'
+        : 'curl -fsSL https://cli.kiro.dev/install | bash',
+    binaryName: 'kiro-cli',
+    binaryAliases: ['kiro', 'q'],
+    description: 'AWS Kiro 规范驱动终端智能体，擅长结构化 Spec 设计、任务追踪与多文件生成',
+    roleTag: '规范架构工程师',
+  },
+  {
+    id: 'cline',
+    name: 'cline',
+    displayName: 'Cline CLI',
+    packageName: 'cline',
+    installCommand: 'npm install -g cline',
+    binaryName: 'cline',
+    description: '高人气开源自主编码助手 Cline 官方终端版，支持多模型供应商与全自主文件编辑',
+    roleTag: '自主编码工程师',
+  },
+  {
+    id: 'kilo',
+    name: 'kilo',
+    displayName: 'Kilo Code CLI',
+    packageName: '@kilocode/cli',
+    installCommand: 'npm install -g @kilocode/cli',
+    binaryName: 'kilo',
+    binaryAliases: ['kilocode'],
+    description: '开源多模型终端编码 Agent，支持架构/编码/调试多模式协同与灵活模型路由',
+    roleTag: '多模式开发工程师',
+  },
+  {
+    id: 'vibe',
+    name: 'vibe',
+    displayName: 'Mistral Vibe',
+    packageName: 'mistral-vibe',
+    installCommand:
+      process.platform === 'win32'
+        ? 'uv tool install mistral-vibe'
+        : 'curl -LsSf https://mistral.ai/vibe/install.sh | bash',
+    binaryName: 'vibe',
+    description: 'Mistral AI 官方开源终端编程 Agent，由 Devstral 驱动，擅长代码库探索与快速迭代',
+    roleTag: '敏捷编码工程师',
+  },
+  {
+    id: 'auggie',
+    name: 'auggie',
+    displayName: 'Auggie CLI',
+    packageName: '@augmentcode/auggie',
+    installCommand: 'npm install -g @augmentcode/auggie',
+    binaryName: 'auggie',
+    description: 'Augment Code 官方终端智能体，搭载深层上下文引擎，擅长大型仓库审查与测试修复',
+    roleTag: '仓库上下文专家',
+  },
+  {
+    id: 'continue',
+    name: 'continue',
+    displayName: 'Continue CLI',
+    packageName: '@continuedev/cli',
+    installCommand: 'npm install -g @continuedev/cli',
+    binaryName: 'cn',
+    binaryAliases: ['continue'],
+    description: 'Continue.dev 开源终端编码 Agent（cn），支持自定义模型规则、headless 流水线与协同',
+    roleTag: '开源协同工程师',
+  },
+  {
+    id: 'crush',
+    name: 'crush',
+    displayName: 'Crush',
+    packageName: '@charmland/crush',
+    installCommand: 'npm install -g @charmland/crush',
+    binaryName: 'crush',
+    description: 'Charmbracelet 出品的终端原生 AI 编码智能体，兼具极致 TUI 交互与多模型/LSP 支持',
+    roleTag: '终端交互工程师',
+  },
+  {
+    id: 'openhands',
+    name: 'openhands',
+    displayName: 'OpenHands CLI',
+    packageName: 'openhands',
+    installCommand: 'uv tool install openhands',
+    binaryName: 'openhands',
+    description: '原 OpenDevin 开源软件工程智能体 CLI，擅长端到端问题修复、命令执行与沙箱验证',
+    roleTag: '软件工程智能体',
+  },
+  {
+    id: 'rovodev',
+    name: 'rovodev',
+    displayName: 'Rovo Dev CLI',
+    packageName: 'acli',
+    installCommand:
+      process.platform === 'darwin'
+        ? 'brew install atlassian/tap/acli'
+        : process.platform === 'win32'
+          ? 'winget install Atlassian.ACLI'
+          : 'curl -LO https://acli.atlassian.com/linux/latest/acli_linux_amd64/acli && chmod +x acli && sudo mv acli /usr/local/bin/',
+    binaryName: 'acli',
+    binaryAliases: ['rovodev'],
+    description: 'Atlassian 官方终端研发智能体（acli rovodev），深度衔接 Jira/Bitbucket 研发工作流',
+    roleTag: '研发效能工程师',
+  },
 ];
 
 export interface AgentRuntimeOverlay {
@@ -224,6 +368,10 @@ export class CliScanner {
     dirs.add(path.join(home, '.cursor', 'bin'));
     dirs.add(path.join(home, '.codebuddy', 'bin'));
     dirs.add(path.join(home, '.kimi', 'bin'));
+    dirs.add(path.join(home, '.amp', 'bin'));
+    dirs.add(path.join(home, '.factory', 'bin'));
+    dirs.add(path.join(home, '.kiro', 'bin'));
+    dirs.add(path.join(home, '.cargo', 'bin'));
 
     // 探测 nvm 安装的各版本 node bin 目录
     const nvmDir = path.join(home, '.nvm', 'versions', 'node');
