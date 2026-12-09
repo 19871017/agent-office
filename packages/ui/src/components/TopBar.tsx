@@ -9,8 +9,6 @@ import {
   FolderGit2,
   FolderOpen,
   Network,
-  PanelLeftClose,
-  PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   PictureInPicture2,
@@ -38,7 +36,7 @@ const VIEW_MODE_TABS: ReadonlyArray<{
 
 /**
  * 顶部 40px 沉浸式桌面标题栏（预留 Electron 拖拽区与 macOS 交通灯安全区）：
- * - 左区：侧栏开关(⌘B) + 品牌图标 + 工作区上下文微胶囊 + 扫描刷新
+ * - 左区：品牌图标 + 工作区上下文微胶囊 + 扫描刷新
  * - 中区：26px 精密工作台视图分段器（2D 拓扑 | 3D 办公室 | 办公列表 | 分屏）
  * - 右区：皇冠主控切换 + 方案确认开关 + 进度微轨 + 急停 + ⌘K + 监视栏开关(⌘J)
  */
@@ -51,11 +49,9 @@ export const TopBar: React.FC = () => {
   const stageFloatOpen = useOfficeStore((s) => s.stageFloatOpen);
   const stageDisplayMode = useOfficeStore((s) => s.stageDisplayMode);
   const inspectorOpen = useOfficeStore((s) => s.inspectorOpen);
-  const leftRailExpanded = useOfficeStore((s) => s.leftRailExpanded);
   const scanningAgents = useOfficeStore((s) => s.scanningAgents);
 
   const toggleInspector = useOfficeStore((s) => s.toggleInspector);
-  const toggleLeftRail = useOfficeStore((s) => s.toggleLeftRail);
   const toggleCommandPalette = useOfficeStore((s) => s.toggleCommandPalette);
   const setHistoryDrawerOpen = useOfficeStore((s) => s.setHistoryDrawerOpen);
   const scanAgents = useOfficeStore((s) => s.scanAgents);
@@ -172,24 +168,8 @@ export const TopBar: React.FC = () => {
 
   return (
     <header className="h-[44px] shrink-0 bg-ao-rail border-b border-ao-hairline ao-drag-region ao-macos-traffic-inset px-3 flex items-center justify-between gap-2 select-none relative z-40">
-      {/* 左侧：侧栏开关 + 几何品牌 Logo + 工作区路径微胶囊 + 扫描刷新 */}
+      {/* 左侧：几何品牌 Logo + 工作区路径微胶囊 + 扫描刷新 */}
       <div className="flex items-center gap-1.5 min-w-0 flex-1">
-        <button
-          type="button"
-          data-testid="rail-expand-toggle"
-          aria-label="折叠或展开左侧栏"
-          aria-expanded={leftRailExpanded}
-          onClick={toggleLeftRail}
-          title={leftRailExpanded ? '折叠左侧栏 (⌘B)' : '展开左侧栏 (⌘B)'}
-          className="ao-no-drag h-[28px] w-[28px] rounded-md text-ao-muted hover:text-ao-primary hover:bg-ao-hover flex items-center justify-center transition-colors shrink-0 cursor-pointer"
-        >
-          {leftRailExpanded ? (
-            <PanelLeftClose className="w-4 h-4" />
-          ) : (
-            <PanelLeftOpen className="w-4 h-4" />
-          )}
-        </button>
-
         <div className="ao-no-drag flex items-center gap-1.5 min-w-0">
           {/* AgentFlagship 旗舰工作站品牌 Logo */}
           <img
@@ -277,7 +257,7 @@ export const TopBar: React.FC = () => {
                   />
                 )}
                 <item.Icon className="w-3 h-3 shrink-0 opacity-80" />
-                <span>{item.label}</span>
+                <span className="hidden lg:inline">{item.label}</span>
                 {isFloating && (
                   <PictureInPicture2
                     className="w-2.5 h-2.5 text-sky-500 shrink-0"

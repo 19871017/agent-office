@@ -68,10 +68,14 @@ function readInitialSceneQuality(): MagpieQuality {
 
 function readInitialLeftRailExpanded(): boolean {
   try {
+    // 中小视口（< 1280px）默认自动收起左侧栏，优先保障中央聊天区宽度
+    if (typeof window !== 'undefined' && window.innerWidth < 1280) {
+      return false;
+    }
     const saved = window.localStorage.getItem('ao.leftRail.expanded');
     if (saved === 'true') return true;
     if (saved === 'false') return false;
-    return typeof window !== 'undefined' ? window.innerWidth >= 1180 : true;
+    return true;
   } catch {
     return false;
   }
@@ -378,7 +382,7 @@ export interface OfficeStoreState {
   setSettingsTab: (tab: SettingsTab) => void;
   setPreviewAttachment: (att: Attachment | null) => void;
   setThinkingMode: (mode: ThinkingMode) => void;
-  setLeftRailExpanded: (expanded: boolean) => void;
+  setLeftRailExpanded: (expanded: boolean, persist?: boolean) => void;
   toggleLeftRail: () => void;
   selectThread: (
     threadId: string | null,
@@ -1073,11 +1077,13 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
     }
     set({ thinkingMode });
   },
-  setLeftRailExpanded: (leftRailExpanded) => {
-    try {
-      window.localStorage.setItem('ao.leftRail.expanded', String(leftRailExpanded));
-    } catch {
-      // ignore
+  setLeftRailExpanded: (leftRailExpanded, persist = true) => {
+    if (persist) {
+      try {
+        window.localStorage.setItem('ao.leftRail.expanded', String(leftRailExpanded));
+      } catch {
+        // ignore
+      }
     }
     set({ leftRailExpanded });
   },

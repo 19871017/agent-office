@@ -9,6 +9,8 @@ import {
   Monitor,
   Moon,
   Network,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Puzzle,
   Settings,
@@ -50,6 +52,7 @@ export const LeftRail: React.FC = () => {
 
   const setHistoryDrawerOpen = useOfficeStore((s) => s.setHistoryDrawerOpen);
   const toggleCommandPalette = useOfficeStore((s) => s.toggleCommandPalette);
+  const toggleLeftRail = useOfficeStore((s) => s.toggleLeftRail);
   const openSettings = useOfficeStore((s) => s.openSettings);
   const setThemeMode = useOfficeStore((s) => s.setThemeMode);
   const requestInsertMention = useOfficeStore((s) => s.requestInsertMention);
@@ -87,6 +90,23 @@ export const LeftRail: React.FC = () => {
   );
 
   const ThemeIcon = themeMode === 'system' ? Monitor : themeMode === 'light' ? Sun : Moon;
+  const railExpandToggle = (
+    <button
+      type="button"
+      data-testid="rail-expand-toggle"
+      aria-label="折叠或展开左侧栏"
+      aria-expanded={leftRailExpanded}
+      onClick={toggleLeftRail}
+      title={leftRailExpanded ? '折叠左侧栏 (⌘B)' : '展开左侧栏 (⌘B)'}
+      className="h-8 w-8 rounded-lg text-ao-muted hover:text-ao-primary hover:bg-ao-hover flex items-center justify-center transition-colors cursor-pointer shrink-0"
+    >
+      {leftRailExpanded ? (
+        <PanelLeftClose className="w-4 h-4" />
+      ) : (
+        <PanelLeftOpen className="w-4 h-4" />
+      )}
+    </button>
+  );
   const themeLabel =
     themeMode === 'system'
       ? `外观主题：跟随系统（${resolvedTheme === 'dark' ? '深色' : '浅色'}）`
@@ -99,14 +119,17 @@ export const LeftRail: React.FC = () => {
       data-testid="left-space-rail"
       data-expanded={leftRailExpanded ? 'true' : 'false'}
       aria-label="左侧空间工作导轨"
-      className={`shrink-0 bg-ao-rail border-r border-ao-hairline py-2 flex flex-col justify-between gap-2 select-none relative z-30 transition-[width] duration-200 ease-out ${
+      className={`shrink-0 bg-ao-rail border-r border-ao-hairline py-2 flex flex-col justify-between gap-2 select-none transition-[width] duration-200 ease-out ${
         leftRailExpanded
-          ? 'w-[260px] items-stretch px-2.5 overflow-hidden'
-          : 'w-[52px] items-center px-0 overflow-visible'
+          ? 'w-[260px] max-w-[82vw] items-stretch px-2.5 overflow-hidden relative z-30 max-md:absolute max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:shadow-ao-drawer'
+          : 'w-[52px] items-center px-0 overflow-visible relative z-30'
       }`}
     >
       {leftRailExpanded ? (
         <>
+          {/* 展开态：侧栏折叠入口置于新建会话正上方 */}
+          <div className="flex justify-end shrink-0">{railExpandToggle}</div>
+
           {/* 展开态顶部快捷动作行：新建会话 + 记忆与历史 */}
           <div className="flex items-center gap-1.5 shrink-0">
             <button
@@ -402,6 +425,9 @@ export const LeftRail: React.FC = () => {
         <>
           {/* 收起态 (52px) 极窄原生图标导轨 */}
           <div className="flex flex-col gap-1.5 min-h-0 flex-1 w-full items-center">
+            {/* 折叠态：展开入口置于新建会话正上方 */}
+            {railExpandToggle}
+
             <button
               type="button"
               onClick={() => void createSession()}

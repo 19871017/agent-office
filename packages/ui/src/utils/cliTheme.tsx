@@ -14,6 +14,18 @@ export type CliBrandKey =
   | 'copilot'
   | 'gemini'
   | 'deepseek'
+  | 'goose'
+  | 'amp'
+  | 'droid'
+  | 'kiro'
+  | 'cline'
+  | 'kilo'
+  | 'vibe'
+  | 'auggie'
+  | 'continue'
+  | 'crush'
+  | 'openhands'
+  | 'rovodev'
   | 'api';
 
 export interface CliThemeMeta {
@@ -186,6 +198,150 @@ const CLI_THEME_MAP: Record<CliBrandKey, CliThemeMeta> = {
     badgeLabel: 'API',
     displayTag: 'DeepSeek',
   },
+  goose: {
+    key: 'goose',
+    brandColor: '#18181B',
+    softBg: 'rgba(24, 24, 27, 0.14)',
+    borderTint: 'rgba(24, 24, 27, 0.34)',
+    tileBg: '#0A0A0C',
+    tileFg: '#FFFFFF',
+    tileBorder: 'rgba(255, 255, 255, 0.18)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.10)',
+    badgeLabel: 'CLI',
+    displayTag: 'Goose',
+  },
+  amp: {
+    key: 'amp',
+    brandColor: '#F34E3F',
+    softBg: 'rgba(243, 78, 63, 0.14)',
+    borderTint: 'rgba(243, 78, 63, 0.34)',
+    tileBg: '#F34E3F',
+    tileFg: '#FFFFFF',
+    tileBorder: 'rgba(255, 255, 255, 0.16)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.18)',
+    badgeLabel: 'CLI',
+    displayTag: 'Amp',
+  },
+  droid: {
+    key: 'droid',
+    brandColor: '#EF6F2E',
+    softBg: 'rgba(239, 111, 46, 0.14)',
+    borderTint: 'rgba(239, 111, 46, 0.34)',
+    tileBg: '#EF6F2E',
+    tileFg: '#FFFFFF',
+    tileBorder: 'rgba(255, 255, 255, 0.16)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.18)',
+    badgeLabel: 'CLI',
+    displayTag: 'Factory Droid',
+  },
+  kiro: {
+    key: 'kiro',
+    brandColor: '#790ECB',
+    softBg: 'rgba(121, 14, 203, 0.14)',
+    borderTint: 'rgba(121, 14, 203, 0.34)',
+    tileBg: '#790ECB',
+    tileFg: '#FFFFFF',
+    tileBorder: 'rgba(255, 255, 255, 0.16)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.18)',
+    badgeLabel: 'CLI',
+    displayTag: 'Kiro CLI',
+  },
+  cline: {
+    key: 'cline',
+    brandColor: '#3B82F6',
+    softBg: 'rgba(59, 130, 246, 0.14)',
+    borderTint: 'rgba(59, 130, 246, 0.34)',
+    tileBg: '#0B0F19',
+    tileFg: '#FFFFFF',
+    tileBorder: 'rgba(255, 255, 255, 0.18)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.10)',
+    badgeLabel: 'CLI',
+    displayTag: 'Cline CLI',
+  },
+  kilo: {
+    key: 'kilo',
+    brandColor: '#EAB308',
+    softBg: 'rgba(234, 179, 8, 0.16)',
+    borderTint: 'rgba(234, 179, 8, 0.36)',
+    tileBg: '#F5D90A',
+    tileFg: '#111111',
+    tileBorder: 'rgba(17, 17, 17, 0.14)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.32)',
+    badgeLabel: 'CLI',
+    displayTag: 'Kilo Code',
+  },
+  vibe: {
+    key: 'vibe',
+    brandColor: '#FA500F',
+    softBg: 'rgba(250, 80, 15, 0.14)',
+    borderTint: 'rgba(250, 80, 15, 0.34)',
+    tileBg: '#121214',
+    tileFg: '#FFFFFF',
+    tileBorder: 'rgba(255, 255, 255, 0.16)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.08)',
+    badgeLabel: 'CLI',
+    displayTag: 'Mistral Vibe',
+  },
+  auggie: {
+    key: 'auggie',
+    brandColor: '#10D589',
+    softBg: 'rgba(16, 213, 137, 0.14)',
+    borderTint: 'rgba(16, 213, 137, 0.34)',
+    tileBg: '#0B1215',
+    tileFg: '#10D589',
+    tileBorder: 'rgba(16, 213, 137, 0.28)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(16, 213, 137, 0.14)',
+    badgeLabel: 'CLI',
+    displayTag: 'Auggie CLI',
+  },
+  continue: {
+    key: 'continue',
+    brandColor: '#6366F1',
+    softBg: 'rgba(99, 102, 241, 0.14)',
+    borderTint: 'rgba(99, 102, 241, 0.34)',
+    tileBg: '#111827',
+    tileFg: '#FFFFFF',
+    tileBorder: 'rgba(255, 255, 255, 0.18)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.10)',
+    badgeLabel: 'CLI',
+    displayTag: 'Continue CLI',
+  },
+  crush: {
+    key: 'crush',
+    brandColor: '#FF5F87',
+    softBg: 'rgba(255, 95, 135, 0.14)',
+    borderTint: 'rgba(255, 95, 135, 0.34)',
+    tileBg: '#1A1025',
+    tileFg: '#FF5F87',
+    tileBorder: 'rgba(255, 95, 135, 0.28)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 95, 135, 0.16)',
+    badgeLabel: 'CLI',
+    displayTag: 'Crush',
+  },
+  openhands: {
+    key: 'openhands',
+    brandColor: '#F5B73B',
+    softBg: 'rgba(245, 183, 59, 0.14)',
+    borderTint: 'rgba(245, 183, 59, 0.34)',
+    tileBg: '#18181B',
+    tileFg: '#F5B73B',
+    tileBorder: 'rgba(245, 183, 59, 0.28)',
+    tileShadow: '0 1px 3px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(245, 183, 59, 0.14)',
+    badgeLabel: 'CLI',
+    displayTag: 'OpenHands',
+  },
+  rovodev: {
+    key: 'rovodev',
+    brandColor: '#0052CC',
+    softBg: 'rgba(0, 82, 204, 0.14)',
+    borderTint: 'rgba(0, 82, 204, 0.34)',
+    tileBg: '#FFFFFF',
+    tileFg: '#0052CC',
+    tileBorder: 'rgba(15, 23, 42, 0.14)',
+    tileShadow: '0 1px 3px rgba(15, 23, 42, 0.18)',
+    badgeLabel: 'CLI',
+    displayTag: 'Rovo Dev',
+  },
   api: {
     key: 'api',
     brandColor: '#6366F1',
@@ -259,6 +415,20 @@ export function getCliTheme(agentIdOrName?: string | null, kind?: 'cli' | 'api')
     return kind === 'cli'
       ? { ...CLI_THEME_MAP.deepseek, badgeLabel: 'CLI' }
       : CLI_THEME_MAP.deepseek;
+  }
+  if (token.includes('goose')) return CLI_THEME_MAP.goose;
+  if (token === 'amp' || token.includes('ampcode')) return CLI_THEME_MAP.amp;
+  if (token.includes('droid') || token.includes('factory')) return CLI_THEME_MAP.droid;
+  if (token.includes('kiro')) return CLI_THEME_MAP.kiro;
+  if (token.includes('cline')) return CLI_THEME_MAP.cline;
+  if (token.includes('kilo')) return CLI_THEME_MAP.kilo;
+  if (token.includes('vibe') || token.includes('mistral')) return CLI_THEME_MAP.vibe;
+  if (token.includes('auggie') || token.includes('augment')) return CLI_THEME_MAP.auggie;
+  if (token.includes('continue') || token === 'cn') return CLI_THEME_MAP.continue;
+  if (token.includes('crush') || token.includes('charmland')) return CLI_THEME_MAP.crush;
+  if (token.includes('openhands') || token.includes('opendevin')) return CLI_THEME_MAP.openhands;
+  if (token.includes('rovodev') || token.includes('rovo') || token === 'acli') {
+    return CLI_THEME_MAP.rovodev;
   }
   if (kind === 'api') return CLI_THEME_MAP.api;
   if (kind === 'cli') {
@@ -638,6 +808,274 @@ export const CliBrandIcon: React.FC<CliBrandIconProps> = ({
           fill={fillColor}
           d="M18.65 5.45c.88-.55 1.98-.12 2.25.88c.28 1.04-.31 2.13-1.36 2.38c-.47.11-.91.38-1.15.8c-.44 2.4-1.36 4.7-3.04 6.53C13.38 18.2 10.6 19.2 7.6 18.92c-2.54-.23-4.64-1.7-5.32-3.98c-.44-1.46-.14-3.11.79-4.3c.72-.93 1.88-1.48 3.09-1.43c.97.04 1.84.56 2.35 1.38c.32.51.84.82 1.44.82c.98 0 1.72-.9 1.56-1.88c-.21-1.26-.88-2.37-1.91-3.12c2.16-.87 4.6-.72 6.55.44c.78.47 1.46 1.08 1.99 1.81c.13-.91.69-1.72 1.51-2.21ZM7.45 12.8a1.15 1.15 0 1 0 0 2.3a1.15 1.15 0 0 0 0-2.3Z"
         />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'goose') {
+    // Goose (Block)：纯黑底 + 极简几何展翼鹅首轮廓
+    const fillColor = color ?? (onTile ? theme.tileFg : 'var(--ao-text-primary)');
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          fill={fillColor}
+          d="M17.2 4.2c-2.2 0-3.9 1.4-4.5 3.4l-1.4 4.7c-.4 1.3-1.6 2.2-3 2.2H4.2c-.5 0-.8.5-.5.9c1.5 2.4 4.2 4 7.3 4c4.3 0 7.8-3.2 8.2-7.4l.4-3.6h1.6c.4 0 .7-.4.5-.8l-.9-1.7c-.7-1.1-2-1.7-3.6-1.7Zm-1.1 3.1a1 1 0 1 1 0 2a1 1 0 0 1 0-2Z"
+        />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'amp') {
+    // Amp (Sourcegraph)：朱红底 + 官方闪电脉冲 A 几何标
+    const fillColor = color ?? (onTile ? theme.tileFg : theme.brandColor);
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          fill={fillColor}
+          d="M13.2 2.5L4.5 14h6.1l-1.8 7.5L19.5 10h-6.1l-.2-7.5Z"
+        />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'droid') {
+    // Factory Droid：活力橙底 + 官方机械六边形同心核心标
+    const fillColor = color ?? (onTile ? theme.tileFg : theme.brandColor);
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          fill={fillColor}
+          fillRule="evenodd"
+          clipRule="evenodd"
+          d="M12 2.2L20.5 7.1v9.8L12 21.8L3.5 16.9V7.1L12 2.2Zm0 3.4L6.5 8.8v6.4l5.5 3.2l5.5-3.2V8.8L12 5.6Zm0 3.4a3 3 0 1 1 0 6a3 3 0 0 1 0-6Z"
+        />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'kiro') {
+    // Kiro CLI (AWS)：电光紫底 + 官方精灵幽灵轮廓标
+    const fillColor = color ?? (onTile ? theme.tileFg : theme.brandColor);
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          fill={fillColor}
+          fillRule="evenodd"
+          clipRule="evenodd"
+          d="M12 2.5c-4.4 0-7.6 3.3-7.6 7.8v8.4c0 .8.9 1.3 1.6.8l2.2-1.6l2.3 1.7c.5.4 1.1.4 1.6 0l1.9-1.4l1.9 1.4c.5.4 1.1.4 1.6 0l1.6-1.2c.3-.2.5-.6.5-1v-7.1c0-4.5-3.2-7.8-7.6-7.8Zm-2.5 6.8a1.35 1.35 0 1 1 0 2.7a1.35 1.35 0 0 1 0-2.7Zm5 0a1.35 1.35 0 1 1 0 2.7a1.35 1.35 0 0 1 0-2.7Z"
+        />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'cline') {
+    // Cline CLI：深空黑底 + 官方极简机器人双目天线轮廓标
+    const strokeColor = color ?? (onTile ? theme.tileFg : 'var(--ao-text-primary)');
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          d="M12 3.2V6.2M5.2 9.2C5.2 7.5 6.5 6.2 8.2 6.2H15.8C17.5 6.2 18.8 7.5 18.8 9.2V16.2C18.8 17.9 17.5 19.2 15.8 19.2H8.2C6.5 19.2 5.2 17.9 5.2 16.2V9.2Z"
+          stroke={strokeColor}
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <circle cx="9.4" cy="12.6" r="1.4" fill={strokeColor} />
+        <circle cx="14.6" cy="12.6" r="1.4" fill={strokeColor} />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'kilo') {
+    // Kilo Code CLI：亮黄底 + 官方纯黑几何 K 块标
+    const fillColor = color ?? (onTile ? theme.tileFg : theme.brandColor);
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          fill={fillColor}
+          d="M5 4h3.8v6.8L15.2 4h4.6l-6.6 7.4L20 20h-4.7l-4.9-6.2l-1.6 1.7V20H5V4Z"
+        />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'vibe') {
+    // Mistral Vibe：官方经典五阶暖色像素矩阵 M 标
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <rect x="3" y="4" width="3.6" height="3.2" fill={color ?? '#FFD800'} />
+        <rect x="17.4" y="4" width="3.6" height="3.2" fill={color ?? '#FFD800'} />
+        <rect x="3" y="7.2" width="7.2" height="3.2" fill={color ?? '#FFAF00'} />
+        <rect x="13.8" y="7.2" width="7.2" height="3.2" fill={color ?? '#FFAF00'} />
+        <rect x="3" y="10.4" width="18" height="3.2" fill={color ?? '#FF8205'} />
+        <rect x="3" y="13.6" width="3.6" height="3.2" fill={color ?? '#FA500F'} />
+        <rect x="10.2" y="13.6" width="3.6" height="3.2" fill={color ?? '#FA500F'} />
+        <rect x="17.4" y="13.6" width="3.6" height="3.2" fill={color ?? '#FA500F'} />
+        <rect x="3" y="16.8" width="5.4" height="3.2" fill={color ?? '#E10500'} />
+        <rect x="15.6" y="16.8" width="5.4" height="3.2" fill={color ?? '#E10500'} />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'auggie') {
+    // Auggie CLI (Augment Code)：墨绿底 + 官方翠绿折角 A 几何标
+    const fillColor = color ?? (onTile ? theme.tileFg : theme.brandColor);
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          fill={fillColor}
+          d="M12 3L3.5 19.5h3.8l2-4.1h5.4l2 4.1h3.8L12 3Zm0 6.4l1.7 3.5h-3.4L12 9.4Z"
+        />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'continue') {
+    // Continue CLI：深灰黑底 + 官方双折角前进箭头 >> 标
+    const strokeColor = color ?? (onTile ? theme.tileFg : 'var(--ao-text-primary)');
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          d="M5.5 6.5L11 12L5.5 17.5M12.5 6.5L18 12L12.5 17.5"
+          stroke={strokeColor}
+          strokeWidth="2.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'crush') {
+    // Crush (Charmbracelet)：暗紫底 + 霓虹粉紫渐变几何菱晶标
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        {!color && (
+          <defs>
+            <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#FF5F87" />
+              <stop offset="100%" stopColor="#A855F7" />
+            </linearGradient>
+          </defs>
+        )}
+        <path
+          fill={color ?? `url(#${gradId})`}
+          d="M12 2.2L20.8 12L12 21.8L3.2 12L12 2.2Zm0 4.4L7.4 12L12 17.4L16.6 12L12 6.6Z"
+          fillRule="evenodd"
+          clipRule="evenodd"
+        />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'openhands') {
+    // OpenHands CLI：炭黑底 + 官方琥珀金双环掌托标
+    const strokeColor = color ?? (onTile ? theme.tileFg : theme.brandColor);
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path
+          d="M6.5 13.5V8.8a1.3 1.3 0 0 1 2.6 0v3.2M9.1 12V6.8a1.3 1.3 0 0 1 2.6 0v5.2m0-4.2a1.3 1.3 0 0 1 2.6 0v4.2m0-2.7a1.3 1.3 0 0 1 2.6 0v4.8c0 3.2-2.3 5.7-5.5 5.7c-2.8 0-4.9-1.9-5.6-4.5l-.8-2.8a1.2 1.2 0 0 1 1.5-1.5"
+          stroke={strokeColor}
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+
+  if (theme.key === 'rovodev') {
+    // Rovo Dev CLI (Atlassian)：白底 + 官方四色几何星形标
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        aria-hidden="true"
+        className={className}
+      >
+        <path d="M12 2.5L14.8 9.2L12 12L9.2 9.2L12 2.5Z" fill={color ?? '#0052CC'} />
+        <path d="M21.5 12L14.8 14.8L12 12L14.8 9.2L21.5 12Z" fill={color ?? '#FFAB00'} />
+        <path d="M12 21.5L9.2 14.8L12 12L14.8 14.8L12 21.5Z" fill={color ?? '#36B37E'} />
+        <path d="M2.5 12L9.2 9.2L12 12L9.2 14.8L2.5 12Z" fill={color ?? '#6554C0'} />
       </svg>
     );
   }
